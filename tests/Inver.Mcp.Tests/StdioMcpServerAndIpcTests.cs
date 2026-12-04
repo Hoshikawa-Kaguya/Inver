@@ -1,0 +1,278 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Inver.Core.Configuration;
+using Inver.Core.Domain;
+using Inver.Git;
+using Inver.Mcp;
+using Inver.Security;
+using Xunit;
+
+namespace Inver.Mcp.Tests;
+
+public sealed class StdioMcpServerAndIpcTests : IDisposable
+{
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private readonly string _sandboxDir;
+    private readonly GitCommandRunner _git;
+
+    public StdioMcpServerAndIpcTests()
+    {
+        _sandboxDir = Path.Combine(Path.GetTempPath(), "inver-mcp-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_sandboxDir);
+        _git = new GitCommandRunner();
+    }
+
+    [Fact]
+    public async Task StdioMcpServer_EndToEndProtocol_EnforcesAllGuardsAndEvidenceLifecycle()
+    {
+        (LocalConfig config, VaultRepository vault, string repoPath, ManagedProjectEntry project, string wtPath) =
+            await CreateProjectSetupAsync();
+
+        // 添加一条加密凭据以测试防泄漏精确匹配与 inver_secret_list 脱敏边界。
+        byte[] vdk = RandomNumberGenerator.GetBytes(SecretEnvelope.VDK_BYTE_LENGTH);
+        string realSecretValue = "inver_mcp_secret_value_778899";
+        _ = await ProjectSecretManager.AddOrUpdateAsync(
+            wtPath,
+            project.Id,
+            "service.token",
+            Utf8NoBom.GetBytes(realSecretValue),
+            vdk);
+
+        CrossPlatformKeyStore keyStore = new(config.VaultPath, forceFileFallback: true);
+        ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore);
+        ContextToolService toolService = new(config, vault, new SecretLeakScanner(), secretHook);
+
+        // 构造真实 JSON-RPC 2.0 请求流覆盖 initialize -> tools/list -> 关键工具全链路。
+        string longStateLines = string.Join('\n', Enumerable.Range(1, 160).Select(i => $"- line {i}"));
+        string[] requests =
+        [
+            BuildRpc(1, "initialize", new { protocolVersion = "2024-11-05" }),
+            BuildRpc(2, "tools/list", new { }),
+            BuildRpc(3, "tools/call", new { name = "inver_bootstrap", arguments = new { projectPath = repoPath } }),
+            BuildRpc(4, "tools/call", new { name = "inver_write", arguments = new { projectPath = repoPath, relativePath = "notes/leak.md", content = $"泄漏: {realSecretValue}" } }),
+            BuildRpc(5, "tools/call", new { name = "inver_write", arguments = new { projectPath = repoPath, relativePath = "STATE.md", content = longStateLines } }),
+            BuildRpc(6, "tools/call", new { name = "inver_read", arguments = new { projectPath = repoPath, relativePath = "secrets-plain/service.token" } }),
+            BuildRpc(7, "tools/call", new { name = "inver_secret_list", arguments = new { projectPath = repoPath } }),
+            BuildRpc(8, "tools/call", new { name = "inver_phase_update", arguments = new { projectPath = repoPath, phaseId = "phase-1", title = "核心验证" } }),
+            BuildRpc(9, "tools/call", new { name = "inver_evidence_register", arguments = new { projectPath = repoPath, relativePath = "verify.log", phaseId = "phase-1", purpose = "冒烟日志", content = "PASS 100%" } }),
+            BuildRpc(10, "tools/call", new { name = "inver_phase_close", arguments = new { projectPath = repoPath, phaseId = "phase-1" } }),
+            BuildRpc(11, "tools/call", new { name = "inver_evidence_demote", arguments = new { projectPath = repoPath, relativePath = "evidence/verify.log" } }),
+            BuildRpc(12, "tools/call", new { name = "inver_phase_close", arguments = new { projectPath = repoPath, phaseId = "phase-1" } }),
+            BuildRpc(13, "tools/call", new { name = "inver_write", arguments = new { projectPath = repoPath, relativePath = "plans/p1.md", content = "# 阶段计划\n关键字: 逆元装置\n" } }),
+            BuildRpc(14, "tools/call", new { name = "inver_search", arguments = new { projectPath = repoPath, query = "逆元装置" } }),
+            BuildRpc(15, "tools/call", new { name = "inver_archive", arguments = new { projectPath = repoPath, sourceRelativePath = "plans/p1.md" } }),
+            BuildRpc(16, "tools/call", new { name = "inver_sync_status", arguments = new { projectPath = repoPath } }),
+        ];
+
+        using StringReader input = new(string.Join('\n', requests) + "\n");
+        using StringWriter output = new();
+        StdioMcpServer server = new(toolService, input, output);
+        await server.RunAsync();
+
+        Dictionary<int, JsonObject> responses = output.ToString()
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => JsonNode.Parse(line)!.AsObject()) // SAFE: 服务端输出标准 JSON-RPC。
+            .ToDictionary(obj => obj["id"]!.GetValue<int>());
+
+        Assert.Equal(requests.Length, responses.Count);
+
+        // 1 & 2: 初始化握手与 13 个工具声明。
+        Assert.Equal("inver", responses[1]["result"]!["serverInfo"]!["name"]!.GetValue<string>());
+        Assert.Equal(13, responses[2]["result"]!["tools"]!.AsArray().Count);
+
+        // 3: bootstrap 返回 STATE.md 与项目信息。
+        (bool err3, string text3) = ExtractToolResponse(responses[3]);
+        Assert.False(err3);
+        Assert.Contains("Projects/McpDemo", text3, StringComparison.Ordinal);
+
+        // 4: 写入已知明文凭据必须硬拦截且绝不暴露完整明文。
+        (bool err4, string text4) = ExtractToolResponse(responses[4]);
+        Assert.True(err4);
+        Assert.Contains("KnownProjectSecretMatch", text4, StringComparison.Ordinal);
+        Assert.DoesNotContain(realSecretValue, text4, StringComparison.Ordinal);
+
+        // 5: STATE.md 超过 150 行必须给出精简警告。
+        (bool err5, string text5) = ExtractToolResponse(responses[5]);
+        Assert.False(err5);
+        Assert.Contains("超过推荐上限", text5, StringComparison.Ordinal);
+
+        // 6: inver_read 严禁读取 secrets-plain。
+        (bool err6, _) = ExtractToolResponse(responses[6]);
+        Assert.True(err6);
+
+        // 7: inver_secret_list 只返回索引与路径，绝不包含明文。
+        (bool err7, string text7) = ExtractToolResponse(responses[7]);
+        Assert.False(err7);
+        Assert.Contains("service.token", text7, StringComparison.Ordinal);
+        Assert.DoesNotContain(realSecretValue, text7, StringComparison.Ordinal);
+
+        // 8-12: 活跃证据阶段收尾硬约束：未处置前拒绝关闭 -> demote 移入本地 scratch -> 关闭成功。
+        Assert.False(ExtractToolResponse(responses[8]).IsError);
+        Assert.False(ExtractToolResponse(responses[9]).IsError);
+
+        (bool err10, string text10) = ExtractToolResponse(responses[10]);
+        Assert.True(err10);
+        Assert.Contains("verify.log", text10, StringComparison.Ordinal);
+
+        Assert.False(ExtractToolResponse(responses[11]).IsError);
+        Assert.True(File.Exists(Path.Combine(wtPath, ContextSpaceLayout.SCRATCH_DIR_NAME, "demoted", "verify.log")));
+        Assert.False(File.Exists(Path.Combine(wtPath, ContextSpaceLayout.EVIDENCE_DIR_NAME, "verify.log")));
+
+        Assert.False(ExtractToolResponse(responses[12]).IsError);
+
+        // 13-16: 写入、检索、归档与只读同步状态。
+        Assert.False(ExtractToolResponse(responses[13]).IsError);
+        (bool err14, string text14) = ExtractToolResponse(responses[14]);
+        Assert.False(err14);
+        Assert.Contains("plans/p1.md", text14, StringComparison.Ordinal);
+
+        Assert.False(ExtractToolResponse(responses[15]).IsError);
+        Assert.True(File.Exists(Path.Combine(wtPath, ContextSpaceLayout.ARCHIVE_DIR_NAME, "plans", "p1.md")));
+
+        (bool err16, string text16) = ExtractToolResponse(responses[16]);
+        Assert.False(err16);
+        Assert.Contains("NeedPush", text16, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task TuiIpcCoordinator_FocusesExistingTuiWithoutRelaunch_And_LaunchesOnceWhenAbsent()
+    {
+        string vaultDir = Path.Combine(_sandboxDir, "ipc-vault");
+        Directory.CreateDirectory(vaultDir);
+
+        LocalConfig config = new()
+        {
+            VaultPath = vaultDir,
+            AutoLaunchTui = AutoLaunchTuiMode.Always,
+        };
+
+        int launchCount = 0;
+        string? launchedFocusId = null;
+        TuiIpcCoordinator coordinator = new(
+            vaultDir,
+            (_, focusId) =>
+            {
+                launchCount++;
+                launchedFocusId = focusId;
+            });
+
+        // 1. TUI 未运行时，首次调用拉起一次；同会话第二次调用不再重复拉起。
+        TuiEnsureOutcome first = await coordinator.EnsureTuiRunningAsync(config, "proj-1", false, "inver");
+        TuiEnsureOutcome second = await coordinator.EnsureTuiRunningAsync(config, "proj-1", false, "inver");
+
+        Assert.Equal(TuiEnsureOutcome.LaunchedNewInstance, first);
+        Assert.Equal(TuiEnsureOutcome.SkippedAlreadyLaunchedInSession, second);
+        Assert.Equal(1, launchCount);
+        Assert.Equal("proj-1", launchedFocusId);
+
+        // 2. 启动真实本机 IPC 服务端模拟已打开的 Inver TUI：新协调器应直接通知聚焦而绝不启动新窗。
+        TaskCompletionSource<TuiIpcMessage> receivedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using TuiIpcServer server = new(vaultDir, msg => receivedTcs.TrySetResult(msg));
+        server.Start();
+
+        int secondLaunchCount = 0;
+        TuiIpcCoordinator secondCoordinator = new(vaultDir, (_, _) => secondLaunchCount++);
+
+        TuiEnsureOutcome focused = await secondCoordinator.EnsureTuiRunningAsync(config, "proj-2", false, "inver");
+        TuiIpcMessage received = await receivedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(TuiEnsureOutcome.FocusedExistingInstance, focused);
+        Assert.Equal(0, secondLaunchCount);
+        Assert.Equal("focus", received.Command);
+        Assert.Equal("proj-2", received.ProjectId);
+        Assert.True(received.Refresh);
+    }
+
+    public void Dispose()
+    {
+        ForceDeleteDirectory(_sandboxDir);
+    }
+
+    private async Task<(LocalConfig Config, VaultRepository Vault, string RepoPath, ManagedProjectEntry Project, string WorktreePath)>
+        CreateProjectSetupAsync()
+    {
+        string devRoot = Path.Combine(_sandboxDir, "dev");
+        string repoPath = Path.Combine(devRoot, "Projects", "McpDemo");
+        Directory.CreateDirectory(repoPath);
+
+        (await _git.RunAsync(["init", "-b", "main", repoPath])).EnsureSuccess("初始化测试仓库");
+        await File.WriteAllTextAsync(Path.Combine(repoPath, "README.md"), "# McpDemo\n", Utf8NoBom);
+        (await _git.RunAsync(["-C", repoPath, "add", "README.md"])).EnsureSuccess("暂存");
+        (await _git.RunAsync([
+            "-C", repoPath,
+            "-c", "user.name=Test",
+            "-c", "user.email=test@local",
+            "commit", "-m", "chore: init",
+        ])).EnsureSuccess("提交");
+
+        LocalConfig config = new()
+        {
+            DeviceId = "dev-mcp",
+            DeviceName = "McpBox",
+            DevRoot = devRoot,
+            VaultPath = Path.Combine(_sandboxDir, "vault"),
+            Mode = VaultMode.Local,
+        };
+
+        VaultRepository vault = new(config, _git);
+        await vault.InitializeVaultAsync();
+        ManagedProjectEntry project = await vault.RegisterProjectAsync("Projects/McpDemo");
+        (string wtPath, _) = await vault.InitializeProjectSpaceAsync(project.Id);
+
+        return (config, vault, repoPath, project, wtPath);
+    }
+
+    private static string BuildRpc(int id, string method, object parameters)
+    {
+        return JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id,
+            method,
+            @params = parameters,
+        });
+    }
+
+    private static (bool IsError, string Text) ExtractToolResponse(JsonObject rpcResponse)
+    {
+        JsonObject result = rpcResponse["result"]!.AsObject(); // SAFE: tools/call 始终返回 result 对象。
+        bool isError = result["isError"]!.GetValue<bool>();
+        string text = result["content"]![0]!["text"]!.GetValue<string>();
+        return (isError, text);
+    }
+
+    private static void ForceDeleteDirectory(string path)
+    {
+        if (!Directory.Exists(path))
+        {
+            return;
+        }
+
+        foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+        {
+            try
+            {
+                File.SetAttributes(file, FileAttributes.Normal);
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+
+        try
+        {
+            Directory.Delete(path, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+}
