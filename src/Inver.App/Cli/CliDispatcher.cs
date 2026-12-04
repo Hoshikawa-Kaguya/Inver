@@ -7,6 +7,7 @@ using Inver.Core.Domain;
 using Inver.Core.Paths;
 using Inver.Core.Sync;
 using Inver.Git;
+using Inver.Rules;
 using Inver.Security;
 
 namespace Inver.App.Cli;
@@ -26,6 +27,7 @@ public sealed class CliDispatcher
     private readonly RepoInspector _repoInspector;
     private readonly SyncCommands _syncCommands;
     private readonly SecretCommands _secretCommands;
+    private readonly McpCommand _mcpCommand;
 
     /// <summary>
     /// 初始化命令行分发器。
@@ -36,6 +38,7 @@ public sealed class CliDispatcher
         _repoInspector = new RepoInspector(_git);
         _syncCommands = new SyncCommands(_git, _repoInspector);
         _secretCommands = new SecretCommands(_git, _repoInspector);
+        _mcpCommand = new McpCommand(_git, _repoInspector);
     }
 
     /// <summary>
@@ -74,6 +77,8 @@ public sealed class CliDispatcher
                 "alert" => await _syncCommands.RunAlertAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
                 "conflict" => await _syncCommands.RunConflictAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
                 "secret" => await _secretCommands.RunAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
+                "rules" => await RulesCommands.RunAsync(rest, cancellationToken),
+                "mcp" => await _mcpCommand.RunAsync(await LoadRequiredConfigAsync(cancellationToken), cancellationToken),
                 _ => PrintUnknownCommand(args[0]),
             };
         }
@@ -125,6 +130,8 @@ public sealed class CliDispatcher
         Console.WriteLine("  alert <list|record>         查看或写入跨机同步告警（Sync Alert）");
         Console.WriteLine("  conflict <list|resolve>     查看三方上下文冲突并按策略解决");
         Console.WriteLine("  secret <subcommand>         管理 E2EE 加密凭据、解锁系统密钥链与轮换主口令");
+        Console.WriteLine("  rules <status|inject|eject> 管理 Antigravity / Claude Code / Codex 规则挂载与 MCP 注册");
+        Console.WriteLine("  mcp                         启动内置 stdio MCP Server（供各 AI Agent 自动调用）");
         Console.WriteLine("  --version, -v               显示版本号");
         Console.WriteLine("  --help, -h                  显示帮助");
     }
@@ -137,12 +144,23 @@ public sealed class CliDispatcher
         hasFatal |= PrintGitCheck(gitVersion);
         hasFatal |= await PrintLocalConfigCheckAsync(cancellationToken);
 
-        Console.WriteLine("--- 本机 AI Agent CLI 探测 ---");
+        Console.WriteLine("--- 本机 AI Agent CLI 与规则挂载探测 ---");
+        IReadOnlyList<AgentBindingStatus> bindingStatuses = await new AgentBindingService().InspectAsync(cancellationToken: cancellationToken);
+        Dictionary<string, AgentBindingStatus> bindingByBinary = bindingStatuses
+            .ToDictionary(item => item.Target.CliBinaryName, StringComparer.OrdinalIgnoreCase);
+
         foreach (string binary in SupportedAgentBinaries)
         {
             string? resolvedPath = FindExecutableInPath(binary);
-            string status = resolvedPath is null ? "[未安装]" : $"[已就绪] {resolvedPath}";
-            Console.WriteLine($"  {binary,-8} : {status}");
+            string cliStatus = resolvedPath is null ? "[未安装]" : $"[已就绪] {resolvedPath}";
+            string bindingNote = bindingByBinary.TryGetValue(binary, out AgentBindingStatus? binding)
+                ? $"规则={(binding.RulesInstalled ? $"v{binding.RulesVersion}" : "未挂载")}, MCP={(binding.McpRegistered ? "已注册" : "未注册")}"
+                : string.Empty;
+            Console.WriteLine($"  {binary,-8} : {cliStatus}");
+            if (!string.IsNullOrEmpty(bindingNote))
+            {
+                Console.WriteLine($"             挂载状态: {bindingNote}");
+            }
         }
 
         return hasFatal ? EXIT_ERROR : EXIT_OK;
