@@ -1,0 +1,359 @@
+using System.Text;
+using Inver.Core.Configuration;
+using Inver.Core.Domain;
+using Inver.Core.Paths;
+using Inver.Core.Sync;
+using Inver.Git;
+using Xunit;
+
+namespace Inver.Git.Tests;
+
+public sealed class VaultRepositoryIntegrationTests : IDisposable
+{
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    private readonly string _sandboxDir;
+    private readonly GitCommandRunner _git;
+
+    public VaultRepositoryIntegrationTests()
+    {
+        _sandboxDir = Path.Combine(Path.GetTempPath(), "inver-git-int-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_sandboxDir);
+        _git = new GitCommandRunner();
+    }
+
+    [Fact]
+    public async Task LocalOnlyVault_CreatesTrulyIsolatedOrphanBranchesAndIgnoresScratch()
+    {
+        string devRoot = Path.Combine(_sandboxDir, "dev");
+        string repoA = Path.Combine(devRoot, "Projects", "Alpha");
+        string repoB = Path.Combine(devRoot, "Projects", "Beta");
+        await CreateLocalRepoWithInitialCommitAsync(repoA);
+        await CreateLocalRepoWithInitialCommitAsync(repoB);
+
+        LocalConfig config = new()
+        {
+            DeviceId = "dev-local",
+            DeviceName = "Local-Box",
+            DevRoot = devRoot,
+            VaultPath = Path.Combine(_sandboxDir, "vault-local"),
+            Mode = VaultMode.Local,
+        };
+
+        VaultRepository vault = new(config, _git);
+        await vault.InitializeVaultAsync();
+
+        ManagedProjectEntry entryA = await vault.RegisterProjectAsync("Projects/Alpha");
+        ManagedProjectEntry entryB = await vault.RegisterProjectAsync("Projects/Beta");
+
+        (string worktreeA, ProjectManifest manifestA) = await vault.InitializeProjectSpaceAsync(entryA.Id);
+        (string worktreeB, ProjectManifest manifestB) = await vault.InitializeProjectSpaceAsync(entryB.Id);
+
+        Assert.NotNull(manifestA.Anchor);
+        Assert.NotNull(manifestB.Anchor);
+        Assert.True(File.Exists(Path.Combine(worktreeA, ContextSpaceLayout.STATE_FILE_NAME)));
+        Assert.True(File.Exists(Path.Combine(worktreeB, ContextSpaceLayout.STATE_FILE_NAME)));
+
+        // 验证三条分支均为真正孤儿分支，彼此无任何共同祖先。
+        GitCommandResult mergeBaseAB = await _git.RunAsync(
+            ["--git-dir", vault.Paths.BareRepoPath, "merge-base", entryA.Branch, entryB.Branch]);
+        GitCommandResult mergeBaseAMeta = await _git.RunAsync(
+            ["--git-dir", vault.Paths.BareRepoPath, "merge-base", entryA.Branch, ProjectIdGenerator.META_BRANCH_NAME]);
+
+        Assert.False(mergeBaseAB.IsSuccess);
+        Assert.False(mergeBaseAMeta.IsSuccess);
+
+        // 验证 scratch 与 secrets-plain 写入文件不会污染工作树或进入 Git 跟踪。
+        await File.WriteAllTextAsync(Path.Combine(worktreeA, ContextSpaceLayout.SCRATCH_DIR_NAME, "dump.bin"), "ignored", Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(worktreeA, ContextSpaceLayout.SECRETS_PLAIN_DIR_NAME, "api.key"), "secret", Utf8NoBom);
+
+        bool committed = await vault.CommitProjectContextAsync(entryA.Id, "不应提交被忽略文件");
+        Assert.False(committed);
+    }
+
+    [Fact]
+    public async Task TwoDevices_ConcurrentPushOnDifferentProjects_HasZeroCrossProjectConflict()
+    {
+        string remoteVaultBare = Path.Combine(_sandboxDir, "remote-vault.git");
+        string remoteRepoABare = Path.Combine(_sandboxDir, "remote-alpha.git");
+        string remoteRepoBBare = Path.Combine(_sandboxDir, "remote-beta.git");
+        await InitBareRepoAsync(remoteVaultBare);
+        await InitBareRepoAsync(remoteRepoABare);
+        await InitBareRepoAsync(remoteRepoBBare);
+
+        string devRoot1 = Path.Combine(_sandboxDir, "dev1");
+        string devRoot2 = Path.Combine(_sandboxDir, "dev2");
+
+        await CreateRepoPushedToRemoteAsync(Path.Combine(devRoot1, "Projects", "Alpha"), remoteRepoABare);
+        await CreateRepoPushedToRemoteAsync(Path.Combine(devRoot1, "Projects", "Beta"), remoteRepoBBare);
+        await CloneRepoAsync(remoteRepoABare, Path.Combine(devRoot2, "Projects", "Alpha"));
+        await CloneRepoAsync(remoteRepoBBare, Path.Combine(devRoot2, "Projects", "Beta"));
+
+        LocalConfig config1 = new()
+        {
+            DeviceId = "dev-1",
+            DeviceName = "Desktop-1",
+            DevRoot = devRoot1,
+            VaultPath = Path.Combine(_sandboxDir, "vault-1"),
+            VaultRemote = remoteVaultBare,
+            Mode = VaultMode.Synced,
+        };
+        LocalConfig config2 = new()
+        {
+            DeviceId = "dev-2",
+            DeviceName = "Laptop-2",
+            DevRoot = devRoot2,
+            VaultPath = Path.Combine(_sandboxDir, "vault-2"),
+            VaultRemote = remoteVaultBare,
+            Mode = VaultMode.Synced,
+        };
+
+        VaultRepository vault1 = new(config1, _git);
+        await vault1.InitializeVaultAsync();
+        ManagedProjectEntry projA = await vault1.RegisterProjectAsync("Projects/Alpha");
+        ManagedProjectEntry projB = await vault1.RegisterProjectAsync("Projects/Beta");
+        (string wt1A, _) = await vault1.InitializeProjectSpaceAsync(projA.Id);
+        _ = await vault1.InitializeProjectSpaceAsync(projB.Id);
+
+        // 设备 2 全新接入同一个基准远端，应自动带出全部工程注册表并检出 Beta 工作树。
+        VaultRepository vault2 = new(config2, _git);
+        await vault2.InitializeVaultAsync();
+        VaultRegistry reg2 = await vault2.LoadRegistryAsync();
+        Assert.Equal(2, reg2.Projects.Count);
+
+        string wt2B = await vault2.EnsureProjectWorktreeAsync(projB);
+
+        // 两台设备并行分别修改工程 A 与工程 B 的上下文并推送，不应产生任何冲突。
+        await File.WriteAllTextAsync(Path.Combine(wt1A, ContextSpaceLayout.NOTES_DIR_NAME, "dev1.md"), "# Dev1 note\n", Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(wt2B, ContextSpaceLayout.NOTES_DIR_NAME, "dev2.md"), "# Dev2 note\n", Utf8NoBom);
+
+        bool pushedA = await vault1.CommitProjectContextAsync(projA.Id, "dev1 更新 Alpha 上下文", pushIfSynced: true);
+        bool pushedB = await vault2.CommitProjectContextAsync(projB.Id, "dev2 更新 Beta 上下文", pushIfSynced: true);
+
+        Assert.True(pushedA);
+        Assert.True(pushedB);
+
+        FourWayStatus status2A = await vault2.InspectFourWayStatusAsync(projA, fetchRemotes: true);
+        Assert.Equal(SyncHealth.NeedPull, status2A.Health);
+    }
+
+    [Fact]
+    public async Task FourWayInspection_DetectsMissingAnchor_And_SyncAlertAcrossDevices()
+    {
+        string remoteVaultBare = Path.Combine(_sandboxDir, "remote-vault-alert.git");
+        string remoteRepoBare = Path.Combine(_sandboxDir, "remote-demo-alert.git");
+        await InitBareRepoAsync(remoteVaultBare);
+        await InitBareRepoAsync(remoteRepoBare);
+
+        string devRootA = Path.Combine(_sandboxDir, "devA");
+        string devRootB = Path.Combine(_sandboxDir, "devB");
+        string repoA = Path.Combine(devRootA, "Projects", "Demo");
+        string repoB = Path.Combine(devRootB, "Projects", "Demo");
+
+        await CreateRepoPushedToRemoteAsync(repoA, remoteRepoBare);
+        await CloneRepoAsync(remoteRepoBare, repoB);
+
+        LocalConfig configA = new()
+        {
+            DeviceId = "dev-a",
+            DeviceName = "Desktop-A",
+            DevRoot = devRootA,
+            VaultPath = Path.Combine(_sandboxDir, "vaultA"),
+            VaultRemote = remoteVaultBare,
+            Mode = VaultMode.Synced,
+        };
+        LocalConfig configB = new()
+        {
+            DeviceId = "dev-b",
+            DeviceName = "Laptop-B",
+            DevRoot = devRootB,
+            VaultPath = Path.Combine(_sandboxDir, "vaultB"),
+            VaultRemote = remoteVaultBare,
+            Mode = VaultMode.Synced,
+        };
+
+        VaultRepository vaultA = new(configA, _git);
+        await vaultA.InitializeVaultAsync();
+        ManagedProjectEntry project = await vaultA.RegisterProjectAsync("Projects/Demo");
+        (string wtA, _) = await vaultA.InitializeProjectSpaceAsync(project.Id);
+
+        // 初始两端全部对齐。
+        VaultRepository vaultB = new(configB, _git);
+        await vaultB.InitializeVaultAsync();
+        string wtB = await vaultB.EnsureProjectWorktreeAsync(project);
+
+        FourWayStatus initialB = await vaultB.InspectFourWayStatusAsync(project, fetchRemotes: true);
+        Assert.Equal(SyncHealth.Aligned, initialB.Health);
+
+        // 模拟设备 A 提交了新代码但忘了 git push，却更新了上下文锚点并推送至基准远端。
+        await CommitFileInRepoAsync(repoA, "feature.txt", "unpushed change", "feat: 未推送提交");
+        RepoInspector inspector = new(_git);
+        RepoGitState unpushedRepoA = await inspector.InspectAsync(repoA);
+        ProjectManifest manifestA = (await ContextSpaceLayout.LoadManifestAsync(wtA))!; // SAFE: 已完成初始化必存在 manifest。
+        manifestA.Anchor = RepoInspector.BuildAnchor(unpushedRepoA, configA.DeviceId, configA.DeviceName);
+        await ContextSpaceLayout.SaveManifestAsync(wtA, manifestA);
+        await vaultA.CommitProjectContextAsync(project.Id, "模拟源机忘 push 代码却推了上下文", pushIfSynced: true);
+
+        // 设备 B 拉取探测时，应精准识别 MissingAnchor！
+        FourWayStatus missingAnchorB = await vaultB.InspectFourWayStatusAsync(project, fetchRemotes: true);
+        Assert.Equal(SyncHealth.MissingAnchor, missingAnchorB.Health);
+        Assert.Equal(false, missingAnchorB.LocalRepo.AnchorExistsInRemote);
+
+        // 模拟设备 B 快进上下文并写入指向设备 A 的跨机 Sync Alert 后推送到基准远端。
+        GitCommandResult ffMerge = await _git.RunAsync(["-C", wtB, "merge", "--ff-only", $"refs/remotes/origin/{project.Branch}"]);
+        ffMerge.EnsureSuccess("设备 B 快进上下文");
+
+        ProjectManifest manifestB = (await ContextSpaceLayout.LoadManifestAsync(wtB))!; // SAFE: 快进后 manifest 必存在。
+        manifestB.SyncAlerts.Add(new SyncAlert
+        {
+            Id = "alert-missing-01",
+            Kind = SyncAlertKind.MissingAnchorCommit,
+            TargetDeviceId = configA.DeviceId,
+            TargetDeviceName = configA.DeviceName,
+            CreatedByDeviceId = configB.DeviceId,
+            CreatedByDeviceName = configB.DeviceName,
+            AnchorCommitSha = unpushedRepoA.HeadSha,
+            Message = "origin 缺失锚点提交，请回到 Desktop-A 补推代码",
+            CreatedAtUtc = DateTimeOffset.UtcNow,
+            Resolved = false,
+        });
+        await ContextSpaceLayout.SaveManifestAsync(wtB, manifestB);
+        await vaultB.CommitProjectContextAsync(project.Id, "设备 B 记录跨机 Sync Alert", pushIfSynced: true);
+
+        // 回到设备 A 执行探测（即使尚未拉取合并工作树），应第一时间命中 AlertIntercepted！
+        FourWayStatus interceptedA = await vaultA.InspectFourWayStatusAsync(project, fetchRemotes: true);
+        Assert.Equal(SyncHealth.AlertIntercepted, interceptedA.Health);
+        Assert.Single(interceptedA.ActiveAlertsForThisDevice);
+        Assert.Equal("alert-missing-01", interceptedA.ActiveAlertsForThisDevice[0].Id);
+    }
+
+    [Fact]
+    public async Task FourWayInspection_DetectsRepoDiverged_And_BranchMismatch()
+    {
+        string remoteVaultBare = Path.Combine(_sandboxDir, "remote-vault-div.git");
+        string remoteRepoBare = Path.Combine(_sandboxDir, "remote-demo-div.git");
+        await InitBareRepoAsync(remoteVaultBare);
+        await InitBareRepoAsync(remoteRepoBare);
+
+        string devRootA = Path.Combine(_sandboxDir, "devDivA");
+        string devRootB = Path.Combine(_sandboxDir, "devDivB");
+        string repoA = Path.Combine(devRootA, "Projects", "Demo");
+        string repoB = Path.Combine(devRootB, "Projects", "Demo");
+
+        await CreateRepoPushedToRemoteAsync(repoA, remoteRepoBare);
+        await CloneRepoAsync(remoteRepoBare, repoB);
+
+        LocalConfig configB = new()
+        {
+            DeviceId = "dev-b",
+            DeviceName = "Laptop-B",
+            DevRoot = devRootB,
+            VaultPath = Path.Combine(_sandboxDir, "vaultDivB"),
+            VaultRemote = remoteVaultBare,
+            Mode = VaultMode.Synced,
+        };
+
+        VaultRepository vaultB = new(configB, _git);
+        await vaultB.InitializeVaultAsync();
+        ManagedProjectEntry project = await vaultB.RegisterProjectAsync("Projects/Demo");
+        _ = await vaultB.InitializeProjectSpaceAsync(project.Id);
+
+        // 设备 A 推送新提交到 origin，同时设备 B 在本地也产生独立提交形成真实分叉。
+        await CommitFileInRepoAsync(repoA, "a.txt", "from A", "feat: A 提交");
+        (await _git.RunAsync(["-C", repoA, "push"])).EnsureSuccess("推送 A 提交");
+
+        await CommitFileInRepoAsync(repoB, "b.txt", "from B", "feat: B 独立提交");
+
+        FourWayStatus diverged = await vaultB.InspectFourWayStatusAsync(project, fetchRemotes: true);
+        Assert.Equal(SyncHealth.RepoDiverged, diverged.Health);
+        Assert.Equal(1, diverged.LocalRepo.AheadCount);
+        Assert.Equal(1, diverged.LocalRepo.BehindCount);
+
+        // 在设备 B 切换到另一分支，应精准命中 BranchMismatch。
+        (await _git.RunAsync(["-C", repoB, "checkout", "-b", "feature/experiment"])).EnsureSuccess("切换新分支");
+        FourWayStatus mismatch = await vaultB.InspectFourWayStatusAsync(project, fetchRemotes: false);
+        Assert.Equal(SyncHealth.BranchMismatch, mismatch.Health);
+    }
+
+    public void Dispose()
+    {
+        ForceDeleteDirectory(_sandboxDir);
+    }
+
+    private async Task InitBareRepoAsync(string barePath)
+    {
+        Directory.CreateDirectory(barePath);
+        (await _git.RunAsync(["init", "--bare", "-b", "main", barePath])).EnsureSuccess("初始化临时裸仓");
+    }
+
+    private async Task CreateLocalRepoWithInitialCommitAsync(string repoPath)
+    {
+        Directory.CreateDirectory(repoPath);
+        (await _git.RunAsync(["init", "-b", "main", repoPath])).EnsureSuccess("初始化临时仓库");
+        await CommitFileInRepoAsync(repoPath, "README.md", "# Demo\n", "chore: initial commit");
+    }
+
+    private async Task CreateRepoPushedToRemoteAsync(string repoPath, string remoteBarePath)
+    {
+        await CreateLocalRepoWithInitialCommitAsync(repoPath);
+        (await _git.RunAsync(["-C", repoPath, "remote", "add", "origin", remoteBarePath])).EnsureSuccess("添加 origin");
+        (await _git.RunAsync(["-C", repoPath, "push", "-u", "origin", "main"])).EnsureSuccess("推送初始分支");
+    }
+
+    private async Task CloneRepoAsync(string remoteBarePath, string targetPath)
+    {
+        string? parent = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(parent))
+        {
+            Directory.CreateDirectory(parent);
+        }
+
+        (await _git.RunAsync(["clone", remoteBarePath, targetPath])).EnsureSuccess("克隆临时仓库");
+    }
+
+    private async Task CommitFileInRepoAsync(string repoPath, string fileName, string content, string message)
+    {
+        await File.WriteAllTextAsync(Path.Combine(repoPath, fileName), content, Utf8NoBom);
+        (await _git.RunAsync(["-C", repoPath, "add", fileName])).EnsureSuccess("暂存文件");
+        (await _git.RunAsync([
+            "-C", repoPath,
+            "-c", "user.name=TestUser",
+            "-c", "user.email=test@inver.local",
+            "commit", "-m", message,
+        ])).EnsureSuccess("提交临时文件");
+    }
+
+    private static void ForceDeleteDirectory(string path)
+    {
+        if (!Directory.Exists(path))
+        {
+            return;
+        }
+
+        // Git 在 .git/objects 下创建只读包文件，清理临时目录前先剥离只读属性。
+        foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+        {
+            try
+            {
+                File.SetAttributes(file, FileAttributes.Normal);
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+
+        try
+        {
+            Directory.Delete(path, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+}

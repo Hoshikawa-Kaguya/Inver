@@ -1,0 +1,211 @@
+namespace Inver.Core.Configuration;
+
+/// <summary>
+/// 仅保存在当前开发机本地的 Inver 运行配置。
+/// </summary>
+public sealed class LocalConfig
+{
+    /// <summary>
+    /// 当前本地配置的模式版本。
+    /// </summary>
+    public const int CURRENT_SCHEMA_VERSION = 1;
+
+    /// <summary>
+    /// 默认扫描开发根目录的最大目录深度。
+    /// </summary>
+    public const int DEFAULT_SCAN_MAX_DEPTH = 4;
+
+    /// <summary>
+    /// 配置文件模式版本。
+    /// </summary>
+    public int SchemaVersion { get; set; } = CURRENT_SCHEMA_VERSION;
+
+    /// <summary>
+    /// 当前设备的唯一稳定标识。
+    /// </summary>
+    public string DeviceId { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 面向界面和同步告警展示的当前设备名称。
+    /// </summary>
+    public string DeviceName { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 本机开发根目录的绝对路径。
+    /// </summary>
+    public string DevRoot { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 本机基准库存储目录的绝对路径。
+    /// </summary>
+    public string VaultPath { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 可选的基准远端 Git 地址；纯本地模式下为 <c>null</c>。
+    /// </summary>
+    public string? VaultRemote { get; set; }
+
+    /// <summary>
+    /// 基准库运行模式（远端同步或纯本地）。
+    /// </summary>
+    public VaultMode Mode { get; set; } = VaultMode.Local;
+
+    /// <summary>
+    /// 执行无头初始化与冲突协助时的默认 AI Agent。
+    /// </summary>
+    public AgentKind DefaultAgent { get; set; } = AgentKind.Antigravity;
+
+    /// <summary>
+    /// 启动 AI Agent 时是否自动拉起 Inver TUI 的策略。
+    /// </summary>
+    public AutoLaunchTuiMode AutoLaunchTui { get; set; } = AutoLaunchTuiMode.Always;
+
+    /// <summary>
+    /// 扫描开发根目录发现未纳管工程的最大层级深度。
+    /// </summary>
+    public int ScanMaxDepth { get; set; } = DEFAULT_SCAN_MAX_DEPTH;
+
+    /// <summary>
+    /// 可选的本机启用工程 ID 白名单；为空列表表示启用注册表中的全部未归档工程。
+    /// </summary>
+    public List<string> EnabledProjects { get; set; } = [];
+
+    /// <summary>
+    /// 体积护栏与静态体检阈值配置。
+    /// </summary>
+    public InverLimits Limits { get; set; } = new();
+}
+
+/// <summary>
+/// 基准库的同步运行模式。
+/// </summary>
+public enum VaultMode
+{
+    /// <summary>
+    /// 关联自定义基准远端以跨设备同步。
+    /// </summary>
+    Synced,
+
+    /// <summary>
+    /// 纯本地保密模式，不关联远端仓库。
+    /// </summary>
+    Local,
+}
+
+/// <summary>
+/// 原生支持的 AI Agent 类型。
+/// </summary>
+public enum AgentKind
+{
+    /// <summary>
+    /// Antigravity CLI（agy）。
+    /// </summary>
+    Antigravity,
+
+    /// <summary>
+    /// Claude Code CLI（claude）。
+    /// </summary>
+    ClaudeCode,
+
+    /// <summary>
+    /// Codex CLI（codex）。
+    /// </summary>
+    Codex,
+}
+
+/// <summary>
+/// 启动 AI Agent 时自动拉起 TUI 窗口的策略。
+/// </summary>
+public enum AutoLaunchTuiMode
+{
+    /// <summary>
+    /// TUI 未运行时始终自动拉起一次。
+    /// </summary>
+    Always,
+
+    /// <summary>
+    /// 仅当前工程存在待同步、冲突或同步告警时拉起。
+    /// </summary>
+    OnAttention,
+
+    /// <summary>
+    /// 关闭自动拉起，仅由用户手动打开 TUI。
+    /// </summary>
+    Off,
+}
+
+/// <summary>
+/// 工程上下文内容治理与静态体检的阈值集合。
+/// </summary>
+public sealed class InverLimits
+{
+    /// <summary>
+    /// 单个活跃证据文件的默认体积上限（5 MiB）。
+    /// </summary>
+    public const long DEFAULT_MAX_EVIDENCE_FILE_BYTES = 5L * 1024L * 1024L;
+
+    /// <summary>
+    /// 单个工程活跃证据目录的默认总体积上限（30 MiB）。
+    /// </summary>
+    public const long DEFAULT_MAX_EVIDENCE_TOTAL_BYTES = 30L * 1024L * 1024L;
+
+    /// <summary>
+    /// 入口文件 STATE.md 的默认推荐最大行数。
+    /// </summary>
+    public const int DEFAULT_MAX_STATE_LINES = 150;
+
+    /// <summary>
+    /// 静态体检低风险档位的默认最大代码行数。
+    /// </summary>
+    public const int DEFAULT_LOW_RISK_MAX_LOC = 20_000;
+
+    /// <summary>
+    /// 静态体检低风险档位的默认最大源码文件数。
+    /// </summary>
+    public const int DEFAULT_LOW_RISK_MAX_FILES = 200;
+
+    /// <summary>
+    /// 静态体检高风险预警的默认最小代码行数。
+    /// </summary>
+    public const int DEFAULT_HIGH_RISK_MIN_LOC = 80_000;
+
+    /// <summary>
+    /// 静态体检高风险预警的默认最小源码文件数。
+    /// </summary>
+    public const int DEFAULT_HIGH_RISK_MIN_FILES = 600;
+
+    /// <summary>
+    /// 单个活跃证据文件允许的最大字节数。
+    /// </summary>
+    public long MaxEvidenceFileBytes { get; set; } = DEFAULT_MAX_EVIDENCE_FILE_BYTES;
+
+    /// <summary>
+    /// 单个工程活跃证据目录允许的最大总字节数。
+    /// </summary>
+    public long MaxEvidenceTotalBytes { get; set; } = DEFAULT_MAX_EVIDENCE_TOTAL_BYTES;
+
+    /// <summary>
+    /// 入口文件 STATE.md 触发精简提醒的行数阈值。
+    /// </summary>
+    public int MaxStateLines { get; set; } = DEFAULT_MAX_STATE_LINES;
+
+    /// <summary>
+    /// 静态体检判定为低风险的最大代码行数。
+    /// </summary>
+    public int LowRiskMaxLoc { get; set; } = DEFAULT_LOW_RISK_MAX_LOC;
+
+    /// <summary>
+    /// 静态体检判定为低风险的最大源码文件数。
+    /// </summary>
+    public int LowRiskMaxFiles { get; set; } = DEFAULT_LOW_RISK_MAX_FILES;
+
+    /// <summary>
+    /// 静态体检触发高 Token 风险预警的最小代码行数。
+    /// </summary>
+    public int HighRiskMinLoc { get; set; } = DEFAULT_HIGH_RISK_MIN_LOC;
+
+    /// <summary>
+    /// 静态体检触发高 Token 风险预警的最小源码文件数。
+    /// </summary>
+    public int HighRiskMinFiles { get; set; } = DEFAULT_HIGH_RISK_MIN_FILES;
+}
