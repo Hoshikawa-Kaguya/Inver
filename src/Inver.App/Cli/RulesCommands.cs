@@ -5,7 +5,7 @@ using Inver.Rules;
 namespace Inver.App.Cli;
 
 /// <summary>
-/// 多 AI Agent 全局规则与 MCP 挂载管理 CLI 子命令处理器（<c>inver rules</c>），支持独立指定中英文提示词版本。
+/// 多 AI Agent 全局规则与 MCP 挂载管理 CLI 子命令处理器（<c>inver rules</c>），支持按语言服务动态指定任意已内置或外置语言版本。
 /// </summary>
 public sealed class RulesCommands
 {
@@ -17,46 +17,51 @@ public sealed class RulesCommands
     /// </summary>
     /// <param name="args">子命令参数。</param>
     /// <param name="cancellationToken">取消令牌。</param>
+    /// <param name="localization">可选语言服务；未提供时使用 <see cref="LocalizationService.Default"/>。</param>
     /// <returns>退出码。</returns>
-    public static async Task<int> RunAsync(string[] args, CancellationToken cancellationToken)
+    public static async Task<int> RunAsync(
+        string[] args,
+        CancellationToken cancellationToken,
+        ILocalizationService? localization = null)
     {
+        ILocalizationService loc = localization ?? LocalizationService.Default;
         if (args.Length == 0)
         {
-            Console.WriteLine(InverLocalizer.Current.Get("rules.usage"));
+            Console.WriteLine(loc.GetString("rules.usage"));
             return EXIT_USAGE;
         }
 
         string sub = args[0].Trim().ToLowerInvariant();
         string[] rest = args.Length > 1 ? args[1..] : [];
 
-        (AgentKind? filter, ResolvedLanguage? ruleLanguage, string? customCommand) = ParseOptions(rest);
-        AgentBindingService service = new();
+        (AgentKind? filter, string? ruleLanguage, string? customCommand) = ParseOptions(rest, loc);
+        AgentBindingService service = new(localization: loc);
 
         return sub switch
         {
-            "status" => await RunStatusAsync(service, filter, ruleLanguage, cancellationToken),
-            "inject" => await RunInjectAsync(service, filter, ruleLanguage, customCommand, cancellationToken),
-            "eject" => await RunEjectAsync(service, filter, cancellationToken),
-            _ => PrintUnknown(sub),
+            "status" => await RunStatusAsync(service, loc, filter, ruleLanguage, cancellationToken),
+            "inject" => await RunInjectAsync(service, loc, filter, ruleLanguage, customCommand, cancellationToken),
+            "eject" => await RunEjectAsync(service, loc, filter, cancellationToken),
+            _ => PrintUnknown(sub, loc),
         };
     }
 
-    private static int PrintUnknown(string sub)
+    private static int PrintUnknown(string sub, ILocalizationService loc)
     {
-        Console.Error.WriteLine(InverLocalizer.Current.Format("rules.unknown_sub", sub));
-        Console.WriteLine(InverLocalizer.Current.Get("rules.usage"));
+        Console.Error.WriteLine(loc.Format("rules.unknown_sub", sub));
+        Console.WriteLine(loc.GetString("rules.usage"));
         return EXIT_USAGE;
     }
 
     private static async Task<int> RunStatusAsync(
         AgentBindingService service,
+        ILocalizationService loc,
         AgentKind? filter,
-        ResolvedLanguage? expectedLanguage,
+        string? expectedLanguage,
         CancellationToken cancellationToken)
     {
-        InverLocalizer loc = InverLocalizer.Current;
         IReadOnlyList<AgentBindingStatus> statuses = await service.InspectAsync(filter, expectedLanguage, cancellationToken);
-        Console.WriteLine(loc.Get("rules.status.header"));
+        Console.WriteLine(loc.GetString("rules.status.header"));
 
         foreach (AgentBindingStatus status in statuses)
         {
@@ -65,11 +70,11 @@ public sealed class RulesCommands
                 ? (status.RulesUpToDate
                     ? loc.Format("rules.state.installed", status.RulesVersion, langLabel)
                     : loc.Format("rules.state.outdated", status.RulesVersion, langLabel))
-                : loc.Get("rules.state.none");
+                : loc.GetString("rules.state.none");
 
             string mcpState = status.McpRegistered
-                ? loc.Get("rules.mcp.registered")
-                : loc.Get("rules.mcp.none");
+                ? loc.GetString("rules.mcp.registered")
+                : loc.GetString("rules.mcp.none");
 
             Console.WriteLine($"  {status.Target.Name,-12} | Rules: {ruleState,-26} | MCP: {mcpState}");
             Console.WriteLine($"               | Rules File : {status.Target.RulesFilePath}");
@@ -84,13 +89,13 @@ public sealed class RulesCommands
 
     private static async Task<int> RunInjectAsync(
         AgentBindingService service,
+        ILocalizationService loc,
         AgentKind? filter,
-        ResolvedLanguage? ruleLanguage,
+        string? ruleLanguage,
         string? customCommand,
         CancellationToken cancellationToken)
     {
-        InverLocalizer loc = InverLocalizer.Current;
-        ResolvedLanguage targetLang = ruleLanguage ?? loc.Language;
+        string targetLang = ruleLanguage ?? loc.CurrentLanguage;
         string inverCommand = string.IsNullOrWhiteSpace(customCommand)
             ? ResolveCurrentInverCommand()
             : customCommand.Trim();
@@ -101,11 +106,11 @@ public sealed class RulesCommands
             targetLang,
             cancellationToken);
 
-        Console.WriteLine(loc.Format("rules.inject.done", LanguageResolver.ToCode(targetLang), inverCommand));
+        Console.WriteLine(loc.Format("rules.inject.done", targetLang, inverCommand));
         foreach (AgentBindingActionResult item in results)
         {
-            string ruleText = item.RulesChanged ? loc.Get("rules.action.updated") : loc.Get("rules.action.uptodate");
-            string mcpText = item.McpChanged ? loc.Get("rules.action.updated") : loc.Get("rules.action.uptodate");
+            string ruleText = item.RulesChanged ? loc.GetString("rules.action.updated") : loc.GetString("rules.action.uptodate");
+            string mcpText = item.McpChanged ? loc.GetString("rules.action.updated") : loc.GetString("rules.action.uptodate");
             Console.WriteLine($"  {item.Target.Name,-12} | Rules: {ruleText} | MCP: {mcpText}");
         }
 
@@ -114,27 +119,29 @@ public sealed class RulesCommands
 
     private static async Task<int> RunEjectAsync(
         AgentBindingService service,
+        ILocalizationService loc,
         AgentKind? filter,
         CancellationToken cancellationToken)
     {
-        InverLocalizer loc = InverLocalizer.Current;
         IReadOnlyList<AgentBindingActionResult> results = await service.EjectAsync(filter, cancellationToken);
-        Console.WriteLine(loc.Get("rules.eject.done"));
+        Console.WriteLine(loc.GetString("rules.eject.done"));
 
         foreach (AgentBindingActionResult item in results)
         {
-            string ruleText = item.RulesChanged ? loc.Get("rules.action.removed") : loc.Get("rules.action.absent");
-            string mcpText = item.McpChanged ? loc.Get("rules.action.removed") : loc.Get("rules.action.absent");
+            string ruleText = item.RulesChanged ? loc.GetString("rules.action.removed") : loc.GetString("rules.action.absent");
+            string mcpText = item.McpChanged ? loc.GetString("rules.action.removed") : loc.GetString("rules.action.absent");
             Console.WriteLine($"  {item.Target.Name,-12} | Rules: {ruleText} | MCP: {mcpText}");
         }
 
         return EXIT_OK;
     }
 
-    private static (AgentKind? Filter, ResolvedLanguage? RuleLanguage, string? CustomCommand) ParseOptions(string[] args)
+    private static (AgentKind? Filter, string? RuleLanguage, string? CustomCommand) ParseOptions(
+        string[] args,
+        ILocalizationService loc)
     {
         AgentKind? filter = null;
-        ResolvedLanguage? ruleLanguage = null;
+        string? ruleLanguage = null;
         string? customCommand = null;
 
         for (int index = 0; index < args.Length; index++)
@@ -156,11 +163,12 @@ public sealed class RulesCommands
                 case "--lang":
                     if (index + 1 >= args.Length)
                     {
-                        throw new ArgumentException("参数 --lang 缺少语言代码（zh / en）。");
+                        string available = string.Join(" / ", loc.AvailableLanguages);
+                        throw new ArgumentException($"参数 --lang 缺少语言代码（可用: {available}）。");
                     }
 
                     index++;
-                    ruleLanguage = LanguageResolver.ParseResolved(args[index]);
+                    ruleLanguage = loc.NormalizeSupportedLanguage(args[index]);
                     break;
 
                 case "--command":

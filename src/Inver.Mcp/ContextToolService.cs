@@ -39,6 +39,12 @@ public sealed class ContextToolService
     private readonly ISecretLeakScanner _leakScanner;
     private readonly IProjectSecretSyncHook _secretHook;
     private readonly TuiIpcCoordinator? _tuiCoordinator;
+    private readonly ILocalizationService _loc;
+
+    /// <summary>
+    /// 当前工具服务使用的多语言服务实例。
+    /// </summary>
+    public ILocalizationService Localization => _loc;
 
     /// <summary>
     /// 初始化 MCP 上下文工具业务服务。
@@ -48,12 +54,14 @@ public sealed class ContextToolService
     /// <param name="leakScanner">明文密钥防泄漏扫描器。</param>
     /// <param name="secretHook">加密凭据已知明文加载回调。</param>
     /// <param name="tuiCoordinator">可选的跨进程 TUI 刷新协调器。</param>
+    /// <param name="localization">可选语言服务；未提供时使用 <see cref="LocalizationService.Default"/>。</param>
     public ContextToolService(
         LocalConfig config,
         VaultRepository vault,
         ISecretLeakScanner leakScanner,
         IProjectSecretSyncHook secretHook,
-        TuiIpcCoordinator? tuiCoordinator = null)
+        TuiIpcCoordinator? tuiCoordinator = null,
+        ILocalizationService? localization = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(vault);
@@ -65,6 +73,7 @@ public sealed class ContextToolService
         _leakScanner = leakScanner;
         _secretHook = secretHook;
         _tuiCoordinator = tuiCoordinator;
+        _loc = localization ?? LocalizationService.Default;
     }
 
     /// <summary>
@@ -172,7 +181,7 @@ public sealed class ContextToolService
 
         if (BlockedReadPrefixes.Contains(topSegment))
         {
-            return McpToolResult.Fail(InverLocalizer.Current.Get("mcp.read_secret_blocked"));
+            return McpToolResult.Fail(_loc.GetString("mcp.read_secret_blocked"));
         }
 
         string fullPath = ContextSpaceLayout.ResolveSafePath(worktreePath, normalized);
@@ -224,7 +233,7 @@ public sealed class ContextToolService
         {
             return McpToolResult.Fail(new
             {
-                error = InverLocalizer.Current.Get("mcp.write_leak_blocked"),
+                error = _loc.GetString("mcp.write_leak_blocked"),
                 findings = leaks,
             });
         }
@@ -248,7 +257,7 @@ public sealed class ContextToolService
         int lineCount = CountLines(normalizedContent);
         string? warning = string.Equals(normalized, ContextSpaceLayout.STATE_FILE_NAME, StringComparison.OrdinalIgnoreCase)
             && lineCount > _config.Limits.MaxStateLines
-            ? InverLocalizer.Current.Format("mcp.state_line_warning", ContextSpaceLayout.STATE_FILE_NAME, lineCount, _config.Limits.MaxStateLines)
+            ? _loc.Format("mcp.state_line_warning", ContextSpaceLayout.STATE_FILE_NAME, lineCount, _config.Limits.MaxStateLines)
             : null;
 
         return McpToolResult.Ok(new
@@ -461,8 +470,8 @@ public sealed class ContextToolService
         {
             return McpToolResult.Fail(new
             {
-                error = InverLocalizer.Current.Format("mcp.phase_close_blocked", cleanId, lingering.Count),
-                actionRequired = InverLocalizer.Current.Get("mcp.phase_close_action"),
+                error = _loc.Format("mcp.phase_close_blocked", cleanId, lingering.Count),
+                actionRequired = _loc.GetString("mcp.phase_close_action"),
                 pendingEvidence = lingering,
             });
         }
@@ -712,7 +721,7 @@ public sealed class ContextToolService
         {
             projectId = project.Id,
             relPath = project.RelPath,
-            note = InverLocalizer.Current.Get("mcp.secret_list_note"),
+            note = _loc.GetString("mcp.secret_list_note"),
             secrets = list.Select(item => new
             {
                 item.Name,

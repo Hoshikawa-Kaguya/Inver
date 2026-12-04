@@ -23,9 +23,9 @@ public sealed class LocalConfig
     public int SchemaVersion { get; set; } = CURRENT_SCHEMA_VERSION;
 
     /// <summary>
-    /// 本机界面、CLI 输出与默认规则提示词的语言偏好（自动 / 简体中文 / 英文）。
+    /// 本机界面、CLI 输出与默认规则提示词的语言偏好（<c>auto</c> 或任意受支持 BCP-47 代码，如 <c>zh-CN</c>、<c>en-US</c>）。
     /// </summary>
-    public AppLanguage Language { get; set; } = AppLanguage.Auto;
+    public string Language { get; set; } = LocalizationService.AUTO_LANGUAGE;
 
     /// <summary>
     /// 当前设备的唯一稳定标识。

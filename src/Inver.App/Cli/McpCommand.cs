@@ -1,5 +1,6 @@
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
+using Inver.Core.Localization;
 using Inver.Core.Sync;
 using Inver.Git;
 using Inver.Mcp;
@@ -16,19 +17,25 @@ public sealed class McpCommand
 
     private readonly GitCommandRunner _git;
     private readonly RepoInspector _repoInspector;
+    private readonly ILocalizationService _localization;
 
     /// <summary>
     /// 初始化 MCP 命令处理器。
     /// </summary>
     /// <param name="git">Git 命令执行器。</param>
     /// <param name="repoInspector">代码仓探测器。</param>
-    public McpCommand(GitCommandRunner git, RepoInspector repoInspector)
+    /// <param name="localization">可选语言服务；未提供时使用 <see cref="LocalizationService.Default"/>。</param>
+    public McpCommand(
+        GitCommandRunner git,
+        RepoInspector repoInspector,
+        ILocalizationService? localization = null)
     {
         ArgumentNullException.ThrowIfNull(git);
         ArgumentNullException.ThrowIfNull(repoInspector);
 
         _git = git;
         _repoInspector = repoInspector;
+        _localization = localization ?? LocalizationService.Default;
     }
 
     /// <summary>
@@ -46,12 +53,12 @@ public sealed class McpCommand
         ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore);
         SecretLeakScanner leakScanner = new();
         TuiIpcCoordinator tuiCoordinator = new(config.VaultPath);
-        ContextToolService toolService = new(config, vault, leakScanner, secretHook, tuiCoordinator);
+        ContextToolService toolService = new(config, vault, leakScanner, secretHook, tuiCoordinator, _localization);
 
         // 异步触发单实例 TUI 检测与独立终端拉起，绝不阻塞或污染 MCP stdio 协议通道。
         _ = Task.Run(() => TryEnsureTuiOnMcpStartupAsync(config, vault, toolService, tuiCoordinator, cancellationToken), cancellationToken);
 
-        StdioMcpServer server = new(toolService, Console.In, Console.Out);
+        StdioMcpServer server = new(toolService, Console.In, Console.Out, _localization);
         await server.RunAsync(cancellationToken);
         return EXIT_OK;
     }

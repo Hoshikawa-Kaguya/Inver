@@ -18,7 +18,7 @@ public static class FourWayStatusEvaluator
     /// <param name="context">工程上下文探测快照。</param>
     /// <param name="currentDeviceId">当前运行设备的唯一标识。</param>
     /// <param name="isLocalOnlyMode">是否运行在纯本地保密模式。</param>
-    /// <param name="localizer">可选本地化器；未提供时使用 <see cref="InverLocalizer.Current"/>。</param>
+    /// <param name="localization">可选语言服务；未提供时使用 <see cref="LocalizationService.Default"/>。</param>
     /// <returns>评估后的完整四方状态。</returns>
     public static FourWayStatus Evaluate(
         ManagedProjectEntry project,
@@ -28,13 +28,13 @@ public static class FourWayStatusEvaluator
         ContextGitState context,
         string currentDeviceId,
         bool isLocalOnlyMode,
-        InverLocalizer? localizer = null)
+        ILocalizationService? localization = null)
     {
         ArgumentNullException.ThrowIfNull(project);
         ArgumentNullException.ThrowIfNull(localRepo);
         ArgumentNullException.ThrowIfNull(context);
 
-        InverLocalizer loc = localizer ?? InverLocalizer.Current;
+        ILocalizationService loc = localization ?? LocalizationService.Default;
 
         List<SyncAlert> unresolvedAlerts = context.Manifest is null
             ? []
@@ -121,7 +121,7 @@ public static class FourWayStatusEvaluator
         ContextGitState context,
         List<SyncAlert> alertsForThisDevice,
         bool isLocalOnlyMode,
-        InverLocalizer loc)
+        ILocalizationService loc)
     {
         RepoAnchor? anchor = context.Manifest?.Anchor;
 
@@ -130,7 +130,7 @@ public static class FourWayStatusEvaluator
         {
             { MissingLocalRepo: true } => (
                 SyncHealth.MissingLocalRepo,
-                loc.Get("status.missing_local_repo.summary"),
+                loc.GetString("status.missing_local_repo.summary"),
                 string.IsNullOrWhiteSpace(project.RepoUrl)
                     ? loc.Format("status.missing_local_repo.action_manual", project.RelPath)
                     : loc.Format("status.missing_local_repo.action_clone", project.RelPath)),
@@ -138,29 +138,29 @@ public static class FourWayStatusEvaluator
             { InvalidRepo: true } => (
                 SyncHealth.InvalidRepo,
                 string.IsNullOrWhiteSpace(localRepo.InvalidReason)
-                    ? loc.Get("status.invalid_repo.default_reason")
+                    ? loc.GetString("status.invalid_repo.default_reason")
                     : localRepo.InvalidReason,
-                loc.Get("status.invalid_repo.action")),
+                loc.GetString("status.invalid_repo.action")),
 
             { PendingInit: true } => (
                 SyncHealth.PendingInit,
-                loc.Get("status.pending_init.summary"),
-                loc.Get("status.pending_init.action")),
+                loc.GetString("status.pending_init.summary"),
+                loc.GetString("status.pending_init.action")),
 
             { HasMergeConflict: true } => (
                 SyncHealth.ContextConflict,
-                loc.Get("status.context_conflict.summary"),
-                loc.Get("status.context_conflict.action")),
+                loc.GetString("status.context_conflict.summary"),
+                loc.GetString("status.context_conflict.action")),
 
             { HasDeviceAlert: true } => (
                 SyncHealth.AlertIntercepted,
                 loc.Format("status.alert_intercepted.summary", alertsForThisDevice.Count, alertsForThisDevice[0].Message),
-                loc.Get("status.alert_intercepted.action")),
+                loc.GetString("status.alert_intercepted.action")),
 
             { MissingAnchor: true } => (
                 SyncHealth.MissingAnchor,
                 loc.Format("status.missing_anchor.summary", anchor?.ShortSha ?? string.Empty, anchor?.DeviceName ?? string.Empty),
-                loc.Get("status.missing_anchor.action")),
+                loc.GetString("status.missing_anchor.action")),
 
             { BranchMismatch: true } => (
                 SyncHealth.BranchMismatch,
@@ -170,22 +170,22 @@ public static class FourWayStatusEvaluator
             { RepoDiverged: true } => (
                 SyncHealth.RepoDiverged,
                 loc.Format("status.repo_diverged.summary", localRepo.AheadCount, localRepo.BehindCount),
-                loc.Get("status.repo_diverged.action")),
+                loc.GetString("status.repo_diverged.action")),
 
             { DirtyConflict: true } => (
                 SyncHealth.DirtyConflict,
-                loc.Get("status.dirty_conflict.summary"),
-                loc.Get("status.dirty_conflict.action")),
+                loc.GetString("status.dirty_conflict.summary"),
+                loc.GetString("status.dirty_conflict.action")),
 
             { ContextDiverged: true } => (
                 SyncHealth.BothChanged,
-                loc.Get("status.both_changed.summary"),
-                loc.Get("status.both_changed.action")),
+                loc.GetString("status.both_changed.summary"),
+                loc.GetString("status.both_changed.action")),
 
             { NeedPull: true } => (
                 SyncHealth.NeedPull,
                 BuildPullSummary(localRepo.BehindCount, context.BehindCount, signals.NeedCheckoutWorktree, loc),
-                loc.Get("status.need_pull.action")),
+                loc.GetString("status.need_pull.action")),
 
             { NeedPush: true } => (
                 SyncHealth.NeedPush,
@@ -194,8 +194,8 @@ public static class FourWayStatusEvaluator
 
             _ => (
                 SyncHealth.Aligned,
-                loc.Get("status.aligned.summary"),
-                loc.Get("status.aligned.action")),
+                loc.GetString("status.aligned.summary"),
+                loc.GetString("status.aligned.action")),
         };
     }
 
@@ -203,7 +203,7 @@ public static class FourWayStatusEvaluator
         int repoBehind,
         int contextBehind,
         bool needCheckoutWorktree,
-        InverLocalizer loc)
+        ILocalizationService loc)
     {
         List<string> parts = [];
         if (repoBehind > 0)
@@ -213,7 +213,7 @@ public static class FourWayStatusEvaluator
 
         string? contextPart = (needCheckoutWorktree, contextBehind > 0) switch
         {
-            (true, _) => loc.Get("status.part.checkout_worktree"),
+            (true, _) => loc.GetString("status.part.checkout_worktree"),
             (false, true) => loc.Format("status.part.context_behind", contextBehind),
             _ => null,
         };
@@ -222,8 +222,7 @@ public static class FourWayStatusEvaluator
             parts.Add(contextPart);
         }
 
-        string separator = loc.Language == ResolvedLanguage.ZhCn ? "；" : "; ";
-        return string.Join(separator, parts);
+        return string.Join(loc.GetString("common.list_separator"), parts);
     }
 
     private static string BuildPushSummary(
@@ -231,12 +230,12 @@ public static class FourWayStatusEvaluator
         ContextGitState context,
         bool anchorBehindHead,
         bool isLocalOnlyMode,
-        InverLocalizer loc)
+        ILocalizationService loc)
     {
         List<string> parts = [];
         if (localRepo.IsDirty)
         {
-            parts.Add(loc.Get("status.part.repo_dirty"));
+            parts.Add(loc.GetString("status.part.repo_dirty"));
         }
 
         if (localRepo.AheadCount > 0)
@@ -246,7 +245,7 @@ public static class FourWayStatusEvaluator
 
         string? contextPart = (context.HasLocalChanges, !isLocalOnlyMode && context.AheadCount > 0) switch
         {
-            (true, _) => loc.Get("status.part.context_dirty"),
+            (true, _) => loc.GetString("status.part.context_dirty"),
             (false, true) => loc.Format("status.part.context_ahead", context.AheadCount),
             _ => null,
         };
@@ -257,21 +256,20 @@ public static class FourWayStatusEvaluator
 
         if (anchorBehindHead)
         {
-            parts.Add(loc.Get("status.part.anchor_behind"));
+            parts.Add(loc.GetString("status.part.anchor_behind"));
         }
 
-        string separator = loc.Language == ResolvedLanguage.ZhCn ? "；" : "; ";
-        return string.Join(separator, parts);
+        return string.Join(loc.GetString("common.list_separator"), parts);
     }
 
-    private static string BuildPushAction(RepoGitState localRepo, bool isLocalOnlyMode, InverLocalizer loc)
+    private static string BuildPushAction(RepoGitState localRepo, bool isLocalOnlyMode, ILocalizationService loc)
     {
         return (localRepo.IsDirty, localRepo.AheadCount > 0, isLocalOnlyMode) switch
         {
-            (true, _, _) => loc.Get("status.push_action.commit"),
-            (false, true, _) => loc.Get("status.push_action.push_code"),
-            (false, false, true) => loc.Get("status.push_action.local_checkpoint"),
-            (false, false, false) => loc.Get("status.push_action.push_context"),
+            (true, _, _) => loc.GetString("status.push_action.commit"),
+            (false, true, _) => loc.GetString("status.push_action.push_code"),
+            (false, false, true) => loc.GetString("status.push_action.local_checkpoint"),
+            (false, false, false) => loc.GetString("status.push_action.push_context"),
         };
     }
 

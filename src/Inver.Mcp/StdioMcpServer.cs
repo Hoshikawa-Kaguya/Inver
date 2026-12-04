@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Inver.Core.Configuration;
+using Inver.Core.Localization;
 
 namespace Inver.Mcp;
 
@@ -18,6 +19,7 @@ public sealed class StdioMcpServer
     private const int JSON_RPC_INTERNAL_ERROR = -32603;
 
     private readonly ContextToolService _toolService;
+    private readonly ILocalizationService _localization;
     private readonly TextReader _input;
     private readonly TextWriter _output;
 
@@ -27,13 +29,16 @@ public sealed class StdioMcpServer
     /// <param name="toolService">上下文工具业务逻辑服务。</param>
     /// <param name="input">标准输入读取器（默认 <see cref="Console.In"/>）。</param>
     /// <param name="output">标准输出写入器（默认 <see cref="Console.Out"/>）。</param>
+    /// <param name="localization">可选语言服务；未提供时继承 <paramref name="toolService"/> 的语言服务。</param>
     public StdioMcpServer(
         ContextToolService toolService,
         TextReader? input = null,
-        TextWriter? output = null)
+        TextWriter? output = null,
+        ILocalizationService? localization = null)
     {
         ArgumentNullException.ThrowIfNull(toolService);
         _toolService = toolService;
+        _localization = localization ?? toolService.Localization;
         _input = input ?? Console.In;
         _output = output ?? Console.Out;
     }
@@ -108,7 +113,7 @@ public sealed class StdioMcpServer
                 "ping" => BuildSuccessResponse(idNode, new JsonObject()),
                 "tools/list" => BuildSuccessResponse(idNode, new JsonObject
                 {
-                    ["tools"] = McpToolCatalog.BuildToolsArray(),
+                    ["tools"] = McpToolCatalog.BuildToolsArray(_localization),
                 }),
                 "tools/call" => BuildSuccessResponse(idNode, await HandleToolCallAsync(paramsObj, cancellationToken)),
                 _ => BuildErrorResponse(idNode, JSON_RPC_METHOD_NOT_FOUND, $"不支持的 MCP 方法: {method}"),

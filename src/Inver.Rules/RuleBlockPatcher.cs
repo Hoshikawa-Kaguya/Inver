@@ -5,7 +5,7 @@ using Inver.Core.Localization;
 namespace Inver.Rules;
 
 /// <summary>
-/// 负责在全局规则 Markdown 文件中幂等注入、跨语言原地切换/升级与无痕卸载带版本和语言标记的 Inver 规则块。
+/// 负责在全局规则 Markdown 文件中幂等注入、跨语言原地切换/升级与无痕卸载带版本和语言标记的 Inver 规则块；规则正文统一由语言服务提供。
 /// </summary>
 public static partial class RuleBlockPatcher
 {
@@ -14,47 +14,41 @@ public static partial class RuleBlockPatcher
     /// </summary>
     public const int CURRENT_RULE_VERSION = 1;
 
+    private const string RULE_BODY_RESOURCE_KEY = "rules.template.body";
     private const string END_MARKER = "<!-- inver:rules:end -->";
+    private const string LEGACY_LANG_CODE = "legacy";
 
     /// <summary>
-    /// 生成指定语言与当前版本的标准极简 Inver 规则块文本（统一 LF 换行）。
+    /// 从统一语言服务获取指定语言的正文，并封装为带版本与语言起止标记的标准 Inver 规则块。
     /// </summary>
-    /// <param name="language">目标规则提示词语言（默认简体中文）。</param>
+    /// <param name="languageCode">目标规则提示词语言代码（未提供时跟随语言服务当前语言）。</param>
+    /// <param name="localization">可选语言服务；未提供时使用 <see cref="LocalizationService.Default"/>。</param>
     /// <returns>完整带起止标记的规则块。</returns>
-    public static string BuildCurrentBlock(ResolvedLanguage language = ResolvedLanguage.ZhCn)
+    public static string BuildCurrentBlock(
+        string? languageCode = null,
+        ILocalizationService? localization = null)
     {
-        string langCode = LanguageResolver.ToCode(language);
-        string startMarker = $"<!-- inver:rules:start version={CURRENT_RULE_VERSION} lang={langCode} -->";
+        ILocalizationService loc = localization ?? LocalizationService.Default;
+        string canonicalLang = string.IsNullOrWhiteSpace(languageCode)
+            ? loc.CurrentLanguage
+            : loc.NormalizeSupportedLanguage(languageCode);
 
-        return language switch
-        {
-            ResolvedLanguage.EnUs =>
-                $"{startMarker}\n" +
-                "# Inver Project Context Protocol\n\n" +
-                "- Before starting or resuming work in a Managed Project, call `inver_bootstrap` via the `inver` MCP server to load the current phase, Repo Anchor status, active Sync Alerts, `STATE.md`, and file index; read specific plans or notes on demand via `inver_read` instead of scanning everything.\n" +
-                "- Maintain plans, research notes, progress updates, and archives through `inver_write` and `inver_archive`; never create ad-hoc untracked context folders inside the code repository.\n" +
-                "- Register lightweight cross-device verification artifacts via `inver_evidence_register` bound to the active phase; call `inver_phase_close` when finishing a phase and demote or clean stale evidence via `inver_evidence_demote` / `inver_evidence_clean`.\n" +
-                "- Query local isolated paths for Sealed Secrets via `inver_secret_list` only; never write plaintext secrets or tokens into regular context documents or source files.\n" +
-                END_MARKER,
-
-            _ =>
-                $"{startMarker}\n" +
-                "# Inver 工程上下文规范\n\n" +
-                "- 开展或恢复受管工程任务前，优先调用 `inver` MCP 的 `inver_bootstrap` 获取当前阶段、代码锚点、未决告警与文档索引，按需调用 `inver_read` 定向读取，避免全量扫描。\n" +
-                "- 涉及实施计划、调研笔记、阶段进度与交接信息时，通过 `inver_write` / `inver_archive` 维护；不要在代码仓库内自行创建未跟踪的上下文目录。\n" +
-                "- 验证期产生的轻量跨机证据通过 `inver_evidence_register` 绑定当前阶段；阶段结束时必须调用 `inver_phase_close`，并将过期证据降级至本机临时区或清理。\n" +
-                "- 敏感凭据仅通过 `inver_secret_list` 查询本地路径，严禁将任何密钥明文写入普通文档或代码。\n" +
-                END_MARKER,
-        };
+        string body = NormalizeLineEndings(loc.GetString(RULE_BODY_RESOURCE_KEY, canonicalLang)).TrimEnd('\n');
+        string startMarker = $"<!-- inver:rules:start version={CURRENT_RULE_VERSION} lang={canonicalLang} -->";
+        return $"{startMarker}\n{body}\n{END_MARKER}";
     }
 
     /// <summary>
     /// 检测给定规则文件内容中是否已挂载 Inver 规则块、其版本号与语言标签，并判断是否与期望语言版本一致。
     /// </summary>
     /// <param name="content">现有规则文件内容。</param>
-    /// <param name="expectedLanguage">可选的期望语言；为 <c>null</c> 时只要与已装语言的当前模板一致即视为最新。</param>
+    /// <param name="expectedLanguageCode">可选的期望语言代码；为 <c>null</c> 时只要与已装语言的当前模板一致即视为最新。</param>
+    /// <param name="localization">可选语言服务；未提供时使用 <see cref="LocalizationService.Default"/>。</param>
     /// <returns>规则块检测状态。</returns>
-    public static RuleBlockInspection Inspect(string? content, ResolvedLanguage? expectedLanguage = null)
+    public static RuleBlockInspection Inspect(
+        string? content,
+        string? expectedLanguageCode = null,
+        ILocalizationService? localization = null)
     {
         if (string.IsNullOrEmpty(content))
         {
@@ -73,6 +67,7 @@ public static partial class RuleBlockPatcher
             };
         }
 
+        ILocalizationService loc = localization ?? LocalizationService.Default;
         int version = int.TryParse(match.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
             ? parsed
             : 0;
@@ -80,18 +75,23 @@ public static partial class RuleBlockPatcher
         string? rawLang = match.Groups[2].Success && !string.IsNullOrWhiteSpace(match.Groups[2].Value)
             ? match.Groups[2].Value.Trim()
             : null;
-        ResolvedLanguage? installedLang = TryParseInstalledLanguage(rawLang);
 
-        ResolvedLanguage compareLang = expectedLanguage ?? installedLang ?? ResolvedLanguage.ZhCn;
-        string expectedBlock = BuildCurrentBlock(compareLang);
+        string? installedCanonicalLang = rawLang is not null && loc.IsSupported(rawLang)
+            ? loc.NormalizeSupportedLanguage(rawLang)
+            : null;
+
+        string compareLang = !string.IsNullOrWhiteSpace(expectedLanguageCode)
+            ? loc.NormalizeSupportedLanguage(expectedLanguageCode)
+            : installedCanonicalLang ?? loc.CurrentLanguage;
+
+        string expectedBlock = BuildCurrentBlock(compareLang, loc);
         string actualNormalized = NormalizeLineEndings(match.Value);
 
         return new RuleBlockInspection
         {
             IsInstalled = true,
             InstalledVersion = version,
-            InstalledLanguage = installedLang,
-            InstalledLanguageCode = rawLang ?? "legacy",
+            InstalledLanguageCode = installedCanonicalLang ?? rawLang ?? LEGACY_LANG_CODE,
             IsUpToDate = version == CURRENT_RULE_VERSION
                 && string.Equals(actualNormalized, expectedBlock, StringComparison.Ordinal),
         };
@@ -101,14 +101,16 @@ public static partial class RuleBlockPatcher
     /// 将指定语言与当前版本的规则块幂等注入、升级或跨语言原地替换到指定文本内容中，绝不修改标记块外的用户内容。
     /// </summary>
     /// <param name="existingContent">原文件内容；文件不存在时可传空字符串。</param>
-    /// <param name="language">目标规则提示词语言（默认简体中文）。</param>
+    /// <param name="languageCode">目标规则提示词语言代码（未提供时跟随语言服务当前语言）。</param>
+    /// <param name="localization">可选语言服务；未提供时使用 <see cref="LocalizationService.Default"/>。</param>
     /// <returns>补丁后的新内容及是否发生了变更。</returns>
     public static (string UpdatedContent, bool Changed) InjectOrUpgrade(
         string existingContent,
-        ResolvedLanguage language = ResolvedLanguage.ZhCn)
+        string? languageCode = null,
+        ILocalizationService? localization = null)
     {
         string normalized = NormalizeLineEndings(existingContent);
-        string currentBlock = BuildCurrentBlock(language);
+        string currentBlock = BuildCurrentBlock(languageCode, localization);
         Match match = RuleBlockRegex().Match(normalized);
 
         if (match.Success)
@@ -160,30 +162,13 @@ public static partial class RuleBlockPatcher
         return (combined, true);
     }
 
-    private static ResolvedLanguage? TryParseInstalledLanguage(string? rawLang)
-    {
-        if (string.IsNullOrWhiteSpace(rawLang))
-        {
-            return null;
-        }
-
-        try
-        {
-            return LanguageResolver.ParseResolved(rawLang);
-        }
-        catch (ArgumentException)
-        {
-            return null;
-        }
-    }
-
     private static string NormalizeLineEndings(string text) =>
         text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
 
     private static string EnsureTrailingNewline(string text) =>
         string.IsNullOrEmpty(text) || text.EndsWith('\n') ? text : text + "\n";
 
-    // 同时兼容无 lang 属性的历史标记头与新版带 lang=zh-CN / lang=en-US 的标记头。
+    // 同时兼容无 lang 属性的历史标记头与新版带 lang=zh-CN / lang=en-US 等任意 BCP-47 标签的标记头。
     [GeneratedRegex(@"<!--\s*inver:rules:start\s+version=(\d+)(?:\s+lang=([A-Za-z0-9_-]+))?\s*-->[\s\S]*?<!--\s*inver:rules:end\s*-->", RegexOptions.Compiled)]
     private static partial Regex RuleBlockRegex();
 }
@@ -204,12 +189,7 @@ public sealed class RuleBlockInspection
     public int InstalledVersion { get; set; }
 
     /// <summary>
-    /// 已识别的规则块语言；未标明语言的历史块为 <c>null</c>。
-    /// </summary>
-    public ResolvedLanguage? InstalledLanguage { get; set; }
-
-    /// <summary>
-    /// 原始语言标签（如 <c>zh-CN</c>、<c>en-US</c> 或 <c>legacy</c>）。
+    /// 已识别的标准语言代码（如 <c>zh-CN</c>、<c>en-US</c> 或历史标记 <c>legacy</c>）。
     /// </summary>
     public string? InstalledLanguageCode { get; set; }
 

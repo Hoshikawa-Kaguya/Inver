@@ -29,17 +29,20 @@ public sealed class CliDispatcher
     private readonly SyncCommands _syncCommands;
     private readonly SecretCommands _secretCommands;
     private readonly McpCommand _mcpCommand;
+    private readonly ILocalizationService _loc;
 
     /// <summary>
     /// 初始化命令行分发器。
     /// </summary>
-    public CliDispatcher()
+    /// <param name="localization">可选语言服务；未提供时使用 <see cref="LocalizationService.Default"/>。</param>
+    public CliDispatcher(ILocalizationService? localization = null)
     {
+        _loc = localization ?? LocalizationService.Default;
         _git = new GitCommandRunner();
         _repoInspector = new RepoInspector(_git);
         _syncCommands = new SyncCommands(_git, _repoInspector);
         _secretCommands = new SecretCommands(_git, _repoInspector);
-        _mcpCommand = new McpCommand(_git, _repoInspector);
+        _mcpCommand = new McpCommand(_git, _repoInspector, _loc);
     }
 
     /// <summary>
@@ -81,14 +84,14 @@ public sealed class CliDispatcher
                 "alert" => await _syncCommands.RunAlertAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
                 "conflict" => await _syncCommands.RunConflictAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
                 "secret" => await _secretCommands.RunAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
-                "rules" => await RulesCommands.RunAsync(rest, cancellationToken),
+                "rules" => await RulesCommands.RunAsync(rest, cancellationToken, _loc),
                 "mcp" => await _mcpCommand.RunAsync(await LoadRequiredConfigAsync(cancellationToken), cancellationToken),
                 _ => PrintUnknownCommand(commandArgs[0]),
             };
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or KeyNotFoundException or IOException or TimeoutException or System.Security.Cryptography.CryptographicException)
         {
-            await Console.Error.WriteLineAsync(InverLocalizer.Current.Format("cli.error.prefix", ex.Message));
+            await Console.Error.WriteLineAsync(_loc.Format("cli.error.prefix", ex.Message));
             return EXIT_ERROR;
         }
     }
@@ -103,16 +106,16 @@ public sealed class CliDispatcher
         return (null, args);
     }
 
-    private static async Task InitializeProcessLanguageAsync(
+    private async Task InitializeProcessLanguageAsync(
         string? cliLangOverride,
         CancellationToken cancellationToken)
     {
-        AppLanguage configLang = AppLanguage.Auto;
+        string configLang = LocalizationService.AUTO_LANGUAGE;
         try
         {
             LocalConfigStore store = new();
             LocalConfig? cfg = await store.LoadAsync(cancellationToken);
-            if (cfg is not null)
+            if (cfg is not null && !string.IsNullOrWhiteSpace(cfg.Language))
             {
                 configLang = cfg.Language;
             }
@@ -122,11 +125,11 @@ public sealed class CliDispatcher
             // 配置文件损坏时仍需保持 CLI 帮助与 doctor 可正常输出错误。
         }
 
-        ResolvedLanguage resolved = LanguageResolver.Resolve(cliLangOverride, configLang);
-        InverLocalizer.SetCurrentLanguage(resolved);
+        string resolved = _loc.ResolveLanguage(cliLangOverride, configLang);
+        _loc.SetLanguage(resolved);
     }
 
-    private static int PrintUsageAndReturnOk()
+    private int PrintUsageAndReturnOk()
     {
         PrintUsage();
         return EXIT_OK;
@@ -139,52 +142,51 @@ public sealed class CliDispatcher
         return EXIT_OK;
     }
 
-    private static int PrintUnknownCommand(string rawCommand)
+    private int PrintUnknownCommand(string rawCommand)
     {
-        Console.Error.WriteLine(InverLocalizer.Current.Format("cli.error.unknown_command", rawCommand));
+        Console.Error.WriteLine(_loc.Format("cli.error.unknown_command", rawCommand));
         PrintUsage();
         return EXIT_USAGE;
     }
 
-    private static void PrintUsage()
+    private void PrintUsage()
     {
-        InverLocalizer loc = InverLocalizer.Current;
         string version = GetAssemblyVersion();
-        Console.WriteLine(loc.Format("cli.banner", version));
+        Console.WriteLine(_loc.Format("cli.banner", version));
         Console.WriteLine();
-        Console.WriteLine(loc.Get("cli.usage.header"));
+        Console.WriteLine(_loc.GetString("cli.usage.header"));
         Console.WriteLine();
-        Console.WriteLine(loc.Get("cli.usage.commands"));
-        Console.WriteLine(loc.Get("cli.usage.setup"));
-        Console.WriteLine(loc.Get("cli.usage.doctor"));
-        Console.WriteLine(loc.Get("cli.usage.scan"));
-        Console.WriteLine(loc.Get("cli.usage.project.add"));
-        Console.WriteLine(loc.Get("cli.usage.project.blank"));
-        Console.WriteLine(loc.Get("cli.usage.project.clone"));
-        Console.WriteLine(loc.Get("cli.usage.status"));
-        Console.WriteLine(loc.Get("cli.usage.pull"));
-        Console.WriteLine(loc.Get("cli.usage.push"));
-        Console.WriteLine(loc.Get("cli.usage.sync"));
-        Console.WriteLine(loc.Get("cli.usage.alert"));
-        Console.WriteLine(loc.Get("cli.usage.conflict"));
-        Console.WriteLine(loc.Get("cli.usage.secret"));
-        Console.WriteLine(loc.Get("cli.usage.rules"));
-        Console.WriteLine(loc.Get("cli.usage.mcp"));
-        Console.WriteLine(loc.Get("cli.usage.version"));
-        Console.WriteLine(loc.Get("cli.usage.help"));
+        Console.WriteLine(_loc.GetString("cli.usage.commands"));
+        Console.WriteLine(_loc.GetString("cli.usage.setup"));
+        Console.WriteLine(_loc.GetString("cli.usage.doctor"));
+        Console.WriteLine(_loc.GetString("cli.usage.scan"));
+        Console.WriteLine(_loc.GetString("cli.usage.project.add"));
+        Console.WriteLine(_loc.GetString("cli.usage.project.blank"));
+        Console.WriteLine(_loc.GetString("cli.usage.project.clone"));
+        Console.WriteLine(_loc.GetString("cli.usage.status"));
+        Console.WriteLine(_loc.GetString("cli.usage.pull"));
+        Console.WriteLine(_loc.GetString("cli.usage.push"));
+        Console.WriteLine(_loc.GetString("cli.usage.sync"));
+        Console.WriteLine(_loc.GetString("cli.usage.alert"));
+        Console.WriteLine(_loc.GetString("cli.usage.conflict"));
+        Console.WriteLine(_loc.GetString("cli.usage.secret"));
+        Console.WriteLine(_loc.GetString("cli.usage.rules"));
+        Console.WriteLine(_loc.GetString("cli.usage.mcp"));
+        Console.WriteLine(_loc.GetString("cli.usage.version"));
+        Console.WriteLine(_loc.GetString("cli.usage.help"));
     }
 
     private async Task<int> RunDoctorAsync(CancellationToken cancellationToken)
     {
-        InverLocalizer loc = InverLocalizer.Current;
-        Console.WriteLine(loc.Get("doctor.title"));
+        Console.WriteLine(_loc.GetString("doctor.title"));
         bool hasFatal = false;
         string? gitVersion = await _git.GetVersionAsync(cancellationToken);
-        hasFatal |= PrintGitCheck(gitVersion, loc);
-        hasFatal |= await PrintLocalConfigCheckAsync(loc, cancellationToken);
+        hasFatal |= PrintGitCheck(gitVersion, _loc);
+        hasFatal |= await PrintLocalConfigCheckAsync(_loc, cancellationToken);
 
-        Console.WriteLine(loc.Get("doctor.agents.header"));
-        IReadOnlyList<AgentBindingStatus> bindingStatuses = await new AgentBindingService().InspectAsync(cancellationToken: cancellationToken);
+        Console.WriteLine(_loc.GetString("doctor.agents.header"));
+        IReadOnlyList<AgentBindingStatus> bindingStatuses = await new AgentBindingService(localization: _loc)
+            .InspectAsync(cancellationToken: cancellationToken);
         Dictionary<string, AgentBindingStatus> bindingByBinary = bindingStatuses
             .ToDictionary(item => item.Target.CliBinaryName, StringComparer.OrdinalIgnoreCase);
 
@@ -192,30 +194,30 @@ public sealed class CliDispatcher
         {
             string? resolvedPath = FindExecutableInPath(binary);
             string cliStatus = resolvedPath is null
-                ? loc.Get("doctor.agents.missing")
-                : loc.Format("doctor.agents.ready", resolvedPath);
+                ? _loc.GetString("doctor.agents.missing")
+                : _loc.Format("doctor.agents.ready", resolvedPath);
             Console.WriteLine($"  {binary,-8} : {cliStatus}");
 
             if (bindingByBinary.TryGetValue(binary, out AgentBindingStatus? binding))
             {
                 string ruleLabel = binding.RulesInstalled
-                    ? loc.Format("rules.state.installed", binding.RulesVersion, binding.RulesLanguageCode ?? "legacy")
-                    : loc.Get("rules.state.none");
+                    ? _loc.Format("rules.state.installed", binding.RulesVersion, binding.RulesLanguageCode ?? "legacy")
+                    : _loc.GetString("rules.state.none");
                 string mcpLabel = binding.McpRegistered
-                    ? loc.Get("rules.mcp.registered")
-                    : loc.Get("rules.mcp.none");
-                Console.WriteLine($"             {loc.Format("doctor.agents.binding", ruleLabel, mcpLabel)}");
+                    ? _loc.GetString("rules.mcp.registered")
+                    : _loc.GetString("rules.mcp.none");
+                Console.WriteLine($"             {_loc.Format("doctor.agents.binding", ruleLabel, mcpLabel)}");
             }
         }
 
         return hasFatal ? EXIT_ERROR : EXIT_OK;
     }
 
-    private static bool PrintGitCheck(string? gitVersion, InverLocalizer loc)
+    private static bool PrintGitCheck(string? gitVersion, ILocalizationService loc)
     {
         if (gitVersion is null)
         {
-            Console.WriteLine(loc.Get("doctor.git.missing"));
+            Console.WriteLine(loc.GetString("doctor.git.missing"));
             return true;
         }
 
@@ -223,7 +225,7 @@ public sealed class CliDispatcher
         return false;
     }
 
-    private static async Task<bool> PrintLocalConfigCheckAsync(InverLocalizer loc, CancellationToken cancellationToken)
+    private static async Task<bool> PrintLocalConfigCheckAsync(ILocalizationService loc, CancellationToken cancellationToken)
     {
         LocalConfigStore configStore = new();
         if (!configStore.Exists)
@@ -240,14 +242,14 @@ public sealed class CliDispatcher
         }
 
         string modeLabel = config.Mode == VaultMode.Local
-            ? loc.Get("doctor.mode.local")
+            ? loc.GetString("doctor.mode.local")
             : loc.Format("doctor.mode.synced", config.VaultRemote ?? "N/A");
         Console.WriteLine(loc.Format("doctor.config.ok", config.DeviceName, modeLabel, config.Language));
         Console.WriteLine(loc.Format("doctor.devroot", config.DevRoot, Directory.Exists(config.DevRoot)));
         Console.WriteLine(loc.Format("doctor.vault", config.VaultPath, Directory.Exists(new VaultPaths(config.VaultPath).BareRepoPath)));
 
         KeyStoreStatus keyStatus = new CrossPlatformKeyStore(config.VaultPath).GetStatus();
-        string keyState = keyStatus.IsAvailable ? loc.Get("doctor.state.ok") : loc.Get("doctor.state.warn");
+        string keyState = keyStatus.IsAvailable ? loc.GetString("doctor.state.ok") : loc.GetString("doctor.state.warn");
         Console.WriteLine(loc.Format("doctor.keystore", keyState, keyStatus.BackendName, keyStatus.SecurityNote));
         return false;
     }
@@ -258,7 +260,7 @@ public sealed class CliDispatcher
         string? vaultPath = null;
         string? vaultRemote = null;
         string? deviceName = null;
-        AppLanguage? explicitLanguage = null;
+        string? explicitLanguage = null;
         bool forceLocal = false;
 
         for (int index = 0; index < args.Length; index++)
@@ -279,7 +281,7 @@ public sealed class CliDispatcher
                     deviceName = ReadNextValue(args, ref index, arg);
                     break;
                 case "--lang":
-                    explicitLanguage = LanguageResolver.ParseConfigLanguage(ReadNextValue(args, ref index, arg));
+                    explicitLanguage = _loc.NormalizeConfigSetting(ReadNextValue(args, ref index, arg));
                     break;
                 case "--local":
                     forceLocal = true;
@@ -311,7 +313,7 @@ public sealed class CliDispatcher
         config.Mode = mode;
         if (explicitLanguage is not null)
         {
-            config.Language = explicitLanguage.Value;
+            config.Language = explicitLanguage;
         }
 
         VaultRepository vault = new(config, _git, _repoInspector);
@@ -533,13 +535,13 @@ public sealed class CliDispatcher
             : (VaultMode.Synced, inputRemote.Trim());
     }
 
-    private static async Task<LocalConfig> LoadRequiredConfigAsync(CancellationToken cancellationToken)
+    private async Task<LocalConfig> LoadRequiredConfigAsync(CancellationToken cancellationToken)
     {
         LocalConfigStore store = new();
         LocalConfig? config = await store.LoadAsync(cancellationToken);
         if (config is null)
         {
-            throw new InvalidOperationException(InverLocalizer.Current.Get("cli.error.not_initialized"));
+            throw new InvalidOperationException(_loc.GetString("cli.error.not_initialized"));
         }
 
         return config;

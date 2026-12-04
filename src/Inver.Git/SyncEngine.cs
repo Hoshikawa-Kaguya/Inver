@@ -24,6 +24,7 @@ public sealed class SyncEngine
     private readonly VaultRepository _vault;
     private readonly ISecretLeakScanner? _leakScanner;
     private readonly IProjectSecretSyncHook? _secretSyncHook;
+    private readonly ILocalizationService _loc;
 
     /// <summary>
     /// 初始化四方同步引擎。
@@ -34,13 +35,15 @@ public sealed class SyncEngine
     /// <param name="repoInspector">可选的受管工程探测器。</param>
     /// <param name="leakScanner">可选的明文凭据防泄漏扫描器。</param>
     /// <param name="secretSyncHook">可选的加密凭据同步解密回调。</param>
+    /// <param name="localization">可选语言服务；未提供时使用 <see cref="LocalizationService.Default"/>。</param>
     public SyncEngine(
         LocalConfig config,
         GitCommandRunner git,
         VaultRepository vault,
         RepoInspector? repoInspector = null,
         ISecretLeakScanner? leakScanner = null,
-        IProjectSecretSyncHook? secretSyncHook = null)
+        IProjectSecretSyncHook? secretSyncHook = null,
+        ILocalizationService? localization = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(git);
@@ -52,6 +55,7 @@ public sealed class SyncEngine
         _repoInspector = repoInspector ?? new RepoInspector(git);
         _leakScanner = leakScanner;
         _secretSyncHook = secretSyncHook;
+        _loc = localization ?? LocalizationService.Default;
     }
 
     /// <summary>
@@ -89,8 +93,8 @@ public sealed class SyncEngine
             return Blocked(
                 project,
                 status.Health,
-                InverLocalizer.Current.Get("sync.dirty_blocked"),
-                InverLocalizer.Current.Get("sync.dirty_hint"));
+                _loc.GetString("sync.dirty_blocked"),
+                _loc.GetString("sync.dirty_hint"));
         }
 
         (SyncOperationResult? codePushBlocker, FourWayStatus refreshedStatus) = await TryEnsureCodeRepoPushedAsync(
@@ -153,7 +157,7 @@ public sealed class SyncEngine
                 Project = project,
                 Outcome = SyncOutcome.UpToDate,
                 Health = SyncHealth.Aligned,
-                Message = InverLocalizer.Current.Get("sync.push_uptodate"),
+                Message = _loc.GetString("sync.push_uptodate"),
             };
         }
 
@@ -176,11 +180,11 @@ public sealed class SyncEngine
         }
 
         string modeSummary = _vault.IsLocalOnlyMode
-            ? InverLocalizer.Current.Format("sync.push_local_ok", status.LocalRepo.ShortSha)
-            : InverLocalizer.Current.Format("sync.push_remote_ok", status.LocalRepo.ShortSha);
+            ? _loc.Format("sync.push_local_ok", status.LocalRepo.ShortSha)
+            : _loc.Format("sync.push_remote_ok", status.LocalRepo.ShortSha);
         if (resolvedAlertIds.Count > 0)
         {
-            modeSummary += InverLocalizer.Current.Format("sync.push_alerts_resolved_suffix", resolvedAlertIds.Count);
+            modeSummary += _loc.Format("sync.push_alerts_resolved_suffix", resolvedAlertIds.Count);
         }
 
         return new SyncOperationResult
@@ -258,7 +262,7 @@ public sealed class SyncEngine
                 Project = project,
                 Outcome = SyncOutcome.UpToDate,
                 Health = status.Health,
-                Message = InverLocalizer.Current.Get("sync.pull_uptodate"),
+                Message = _loc.GetString("sync.pull_uptodate"),
                 SecretHookResult = secretHookResult,
             };
         }
@@ -509,8 +513,8 @@ public sealed class SyncEngine
                 Blocked(
                     project,
                     SyncHealth.NeedPush,
-                    InverLocalizer.Current.Format("sync.unpushed_blocked", status.LocalRepo.AheadCount),
-                    InverLocalizer.Current.Get("sync.unpushed_hint")),
+                    _loc.Format("sync.unpushed_blocked", status.LocalRepo.AheadCount),
+                    _loc.GetString("sync.unpushed_hint")),
                 status);
         }
 
@@ -633,8 +637,8 @@ public sealed class SyncEngine
             return Blocked(
                 project,
                 health,
-                InverLocalizer.Current.Format("sync.stale_evidence_blocked", staleCount),
-                InverLocalizer.Current.Get("sync.stale_evidence_hint"));
+                _loc.Format("sync.stale_evidence_blocked", staleCount),
+                _loc.GetString("sync.stale_evidence_hint"));
         }
 
         if (_leakScanner is null)
@@ -660,8 +664,8 @@ public sealed class SyncEngine
             Project = project,
             Outcome = SyncOutcome.Blocked,
             Health = health,
-            Message = InverLocalizer.Current.Format("sync.leak_blocked", leaks.Count),
-            NextStepHint = InverLocalizer.Current.Get("sync.leak_hint"),
+            Message = _loc.Format("sync.leak_blocked", leaks.Count),
+            NextStepHint = _loc.GetString("sync.leak_hint"),
             LeakFindings = leaks,
         };
     }

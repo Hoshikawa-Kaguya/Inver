@@ -2,4 +2,7 @@
   <PropertyGroup>
     <RootNamespace>Inver.Core</RootNamespace>
   </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Localization\Resources\*.json" LogicalName="Inver.Core.Localization.Resources.%(Filename)%(Extension)" />
+  </ItemGroup>
 </Project>

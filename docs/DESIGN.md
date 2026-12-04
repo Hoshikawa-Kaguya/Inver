@@ -401,7 +401,7 @@ Inver 通过 `inver mcp` 以标准 stdio JSON-RPC 2.0 暴露工具集，AI Agent
   ```
 - **幂等更新与跨语言切换**：重复注入检测到已有起止标记时原地替换标记块（支持版本升级或 `zh-CN` ↔ `en-US` 原地切换），绝不重复追加；目标文件不存在时自动创建父目录与文件。
 - **无痕卸载（`inver rules eject`）**：精准剥离起止标记及自身引入的多余空行，绝不修改标记块之外的任何用户规则；同步从 MCP 配置文件中仅删除 `inver` 项（保留 Playwright 等其他 MCP 配置）；修改配置文件前自动写入同目录 `.inver.bak` 备份以便误操作回滚。
-- **全局 i18n 优先级**：命令行 `--lang zh|en` > 环境变量 `INVER_LANG` > 本机 `config.json` 的 `language` > 操作系统 UI 区域性；所有界面、CLI 输出、MCP 工具描述与注入规则统一受此体系治理。
+- **统一 i18n 资源与语言服务**：所有 CLI / TUI 文案、状态与同步消息、MCP 工具描述与注入规则正文统一存放在内嵌 JSON 语言包（`src/Inver.Core/Localization/Resources/<bcp47>.json`，默认提供 `zh-CN.json` 与 `en-US.json`，并支持外置 JSON 语言包扩展）中，由统一 `ILocalizationService` / `LocalizationService` 自动发现、规范化 BCP-47 代码与别名并按 `en-US` 回退；全局优先级为命令行 `--lang <bcp47>` > 环境变量 `INVER_LANG` > 本机 `config.json` 的 `language` > 操作系统 UI 区域性。
 
 ---
 

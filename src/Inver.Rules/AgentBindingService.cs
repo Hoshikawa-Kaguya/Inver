@@ -13,26 +13,31 @@ public sealed class AgentBindingService
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly IReadOnlyList<AgentBindingTarget> _targets;
+    private readonly ILocalizationService _localization;
 
     /// <summary>
     /// 使用内置目标或自定义目标列表初始化规则挂载服务。
     /// </summary>
     /// <param name="targets">可选目标列表；为 <c>null</c> 时自动加载当前用户主目录下的三款内置 Agent 目标。</param>
-    public AgentBindingService(IReadOnlyList<AgentBindingTarget>? targets = null)
+    /// <param name="localization">可选语言服务；为 <c>null</c> 时使用 <see cref="LocalizationService.Default"/>。</param>
+    public AgentBindingService(
+        IReadOnlyList<AgentBindingTarget>? targets = null,
+        ILocalizationService? localization = null)
     {
         _targets = targets ?? AgentBindingTarget.CreateBuiltInTargets();
+        _localization = localization ?? LocalizationService.Default;
     }
 
     /// <summary>
     /// 查询全部或指定 Agent 的规则块与 MCP 挂载状态。
     /// </summary>
     /// <param name="filter">可选的单个 Agent 过滤条件。</param>
-    /// <param name="expectedLanguage">可选的期望规则语言，用于判断是否需要跨语言更新。</param>
+    /// <param name="expectedLanguageCode">可选的期望规则语言代码，用于判断是否需要跨语言更新。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <returns>状态报告列表。</returns>
     public async Task<IReadOnlyList<AgentBindingStatus>> InspectAsync(
         AgentKind? filter = null,
-        ResolvedLanguage? expectedLanguage = null,
+        string? expectedLanguageCode = null,
         CancellationToken cancellationToken = default)
     {
         IReadOnlyList<AgentBindingTarget> selected = SelectTargets(filter);
@@ -43,7 +48,7 @@ public sealed class AgentBindingService
             string? rulesContent = File.Exists(target.RulesFilePath)
                 ? await File.ReadAllTextAsync(target.RulesFilePath, Utf8NoBom, cancellationToken)
                 : null;
-            RuleBlockInspection ruleInspection = RuleBlockPatcher.Inspect(rulesContent, expectedLanguage);
+            RuleBlockInspection ruleInspection = RuleBlockPatcher.Inspect(rulesContent, expectedLanguageCode, _localization);
 
             bool mcpExists = !string.IsNullOrWhiteSpace(target.McpConfigFilePath) && File.Exists(target.McpConfigFilePath);
             string? mcpContent = mcpExists
@@ -71,16 +76,18 @@ public sealed class AgentBindingService
     /// </summary>
     /// <param name="inverCommand">Inver 可执行文件绝对路径或命令名。</param>
     /// <param name="filter">可选的单个 Agent 过滤条件。</param>
-    /// <param name="language">规则提示词语言（默认跟随当前全局本地化语言）。</param>
+    /// <param name="languageCode">规则提示词语言代码（未提供时跟随语言服务当前语言）。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <returns>逐目标操作结果列表。</returns>
     public async Task<IReadOnlyList<AgentBindingActionResult>> InjectAsync(
         string inverCommand,
         AgentKind? filter = null,
-        ResolvedLanguage? language = null,
+        string? languageCode = null,
         CancellationToken cancellationToken = default)
     {
-        ResolvedLanguage targetLanguage = language ?? InverLocalizer.Current.Language;
+        string targetLanguage = string.IsNullOrWhiteSpace(languageCode)
+            ? _localization.CurrentLanguage
+            : _localization.NormalizeSupportedLanguage(languageCode);
         IReadOnlyList<AgentBindingTarget> selected = SelectTargets(filter);
         List<AgentBindingActionResult> results = new(selected.Count);
 
@@ -90,7 +97,10 @@ public sealed class AgentBindingService
                 ? await File.ReadAllTextAsync(target.RulesFilePath, Utf8NoBom, cancellationToken)
                 : string.Empty;
 
-            (string updatedRules, bool rulesChanged) = RuleBlockPatcher.InjectOrUpgrade(existingRules, targetLanguage);
+            (string updatedRules, bool rulesChanged) = RuleBlockPatcher.InjectOrUpgrade(
+                existingRules,
+                targetLanguage,
+                _localization);
             if (rulesChanged)
             {
                 await WriteWithBackupAsync(target.RulesFilePath, updatedRules, cancellationToken);

@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
+using Inver.Core.Localization;
 using Inver.Git;
 using Inver.Mcp;
 using Inver.Security;
@@ -42,7 +43,8 @@ public sealed class StdioMcpServerAndIpcTests : IDisposable
 
         CrossPlatformKeyStore keyStore = new(config.VaultPath, forceFileFallback: true);
         ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore);
-        ContextToolService toolService = new(config, vault, new SecretLeakScanner(), secretHook);
+        LocalizationService zhLoc = new(LocalizationService.ZH_CN);
+        ContextToolService toolService = new(config, vault, new SecretLeakScanner(), secretHook, localization: zhLoc);
 
         // 构造真实 JSON-RPC 2.0 请求流覆盖 initialize -> tools/list -> 关键工具全链路。
         string longStateLines = string.Join('\n', Enumerable.Range(1, 160).Select(i => $"- line {i}"));
@@ -183,6 +185,24 @@ public sealed class StdioMcpServerAndIpcTests : IDisposable
         Assert.Equal("focus", received.Command);
         Assert.Equal("proj-2", received.ProjectId);
         Assert.True(received.Refresh);
+    }
+
+    [Fact]
+    public void McpToolCatalog_ProducesLocalizedSchemasFromUnifiedLocalizationService()
+    {
+        LocalizationService zhLoc = new(LocalizationService.ZH_CN);
+        LocalizationService enLoc = new(LocalizationService.EN_US);
+
+        JsonArray zhTools = McpToolCatalog.BuildToolsArray(zhLoc);
+        JsonArray enTools = McpToolCatalog.BuildToolsArray(enLoc);
+
+        Assert.Equal(13, zhTools.Count);
+        Assert.Equal(13, enTools.Count);
+
+        string zhBootstrapDesc = zhTools[0]!["description"]!.GetValue<string>(); // SAFE: 固定首项为 inver_bootstrap。
+        string enBootstrapDesc = enTools[0]!["description"]!.GetValue<string>(); // SAFE: 固定首项为 inver_bootstrap。
+        Assert.Contains("低 Token", zhBootstrapDesc, StringComparison.Ordinal);
+        Assert.Contains("Low-token", enBootstrapDesc, StringComparison.Ordinal);
     }
 
     public void Dispose()
