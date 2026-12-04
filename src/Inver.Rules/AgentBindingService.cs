@@ -1,4 +1,3 @@
-using System.Text;
 using Inver.Core.Configuration;
 using Inver.Core.Localization;
 
@@ -10,7 +9,6 @@ namespace Inver.Rules;
 public sealed class AgentBindingService
 {
     private const string BACKUP_SUFFIX = ".inver.bak";
-    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly IReadOnlyList<AgentBindingTarget> _targets;
     private readonly ILocalizationService _localization;
@@ -46,13 +44,13 @@ public sealed class AgentBindingService
         foreach (AgentBindingTarget target in selected)
         {
             string? rulesContent = File.Exists(target.RulesFilePath)
-                ? await File.ReadAllTextAsync(target.RulesFilePath, Utf8NoBom, cancellationToken)
+                ? await File.ReadAllTextAsync(target.RulesFilePath, InverFileStore.Utf8NoBom, cancellationToken)
                 : null;
             RuleBlockInspection ruleInspection = RuleBlockPatcher.Inspect(rulesContent, expectedLanguageCode, _localization);
 
             bool mcpExists = !string.IsNullOrWhiteSpace(target.McpConfigFilePath) && File.Exists(target.McpConfigFilePath);
             string? mcpContent = mcpExists
-                ? await File.ReadAllTextAsync(target.McpConfigFilePath!, Utf8NoBom, cancellationToken) // SAFE: mcpExists 为 true 时路径非空。
+                ? await File.ReadAllTextAsync(target.McpConfigFilePath!, InverFileStore.Utf8NoBom, cancellationToken) // SAFE: mcpExists 为 true 时路径非空。
                 : null;
 
             statuses.Add(new AgentBindingStatus
@@ -94,7 +92,7 @@ public sealed class AgentBindingService
         foreach (AgentBindingTarget target in selected)
         {
             string existingRules = File.Exists(target.RulesFilePath)
-                ? await File.ReadAllTextAsync(target.RulesFilePath, Utf8NoBom, cancellationToken)
+                ? await File.ReadAllTextAsync(target.RulesFilePath, InverFileStore.Utf8NoBom, cancellationToken)
                 : string.Empty;
 
             (string updatedRules, bool rulesChanged) = RuleBlockPatcher.InjectOrUpgrade(
@@ -110,7 +108,7 @@ public sealed class AgentBindingService
             if (!string.IsNullOrWhiteSpace(target.McpConfigFilePath))
             {
                 string existingMcp = File.Exists(target.McpConfigFilePath)
-                    ? await File.ReadAllTextAsync(target.McpConfigFilePath, Utf8NoBom, cancellationToken)
+                    ? await File.ReadAllTextAsync(target.McpConfigFilePath, InverFileStore.Utf8NoBom, cancellationToken)
                     : string.Empty;
 
                 (string updatedMcp, bool changed) = McpConfigPatcher.Register(
@@ -153,7 +151,7 @@ public sealed class AgentBindingService
             bool rulesRemoved = false;
             if (File.Exists(target.RulesFilePath))
             {
-                string existingRules = await File.ReadAllTextAsync(target.RulesFilePath, Utf8NoBom, cancellationToken);
+                string existingRules = await File.ReadAllTextAsync(target.RulesFilePath, InverFileStore.Utf8NoBom, cancellationToken);
                 (string updatedRules, bool removed) = RuleBlockPatcher.Eject(existingRules);
                 rulesRemoved = removed;
                 if (rulesRemoved)
@@ -165,7 +163,7 @@ public sealed class AgentBindingService
             bool mcpRemoved = false;
             if (!string.IsNullOrWhiteSpace(target.McpConfigFilePath) && File.Exists(target.McpConfigFilePath))
             {
-                string existingMcp = await File.ReadAllTextAsync(target.McpConfigFilePath, Utf8NoBom, cancellationToken);
+                string existingMcp = await File.ReadAllTextAsync(target.McpConfigFilePath, InverFileStore.Utf8NoBom, cancellationToken);
                 (string updatedMcp, bool removed) = McpConfigPatcher.Unregister(target.McpFormat, existingMcp);
                 mcpRemoved = removed;
                 if (mcpRemoved)
@@ -190,35 +188,17 @@ public sealed class AgentBindingService
             ? _targets
             : [.. _targets.Where(target => target.Kind == filter)];
 
-    private static async Task WriteWithBackupAsync(
+    private static Task WriteWithBackupAsync(
         string filePath,
         string content,
         CancellationToken cancellationToken)
     {
-        string? dir = Path.GetDirectoryName(filePath);
-        if (!string.IsNullOrEmpty(dir))
-        {
-            Directory.CreateDirectory(dir);
-        }
-
         if (File.Exists(filePath))
         {
             File.Copy(filePath, filePath + BACKUP_SUFFIX, overwrite: true);
         }
 
-        string tempPath = $"{filePath}.{Guid.NewGuid():N}.tmp";
-        try
-        {
-            await File.WriteAllTextAsync(tempPath, content, Utf8NoBom, cancellationToken);
-            File.Move(tempPath, filePath, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(tempPath))
-            {
-                File.Delete(tempPath);
-            }
-        }
+        return InverFileStore.WriteTextAtomicAsync(filePath, content, cancellationToken);
     }
 }
 

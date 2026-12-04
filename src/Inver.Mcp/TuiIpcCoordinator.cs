@@ -20,7 +20,6 @@ public sealed class TuiIpcCoordinator
 
     private const int CONNECT_TIMEOUT_MILLISECONDS = 250;
     private const int PIPE_HASH_HEX_LENGTH = 10;
-    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly string _pipeName;
     private readonly Action<string, string?> _terminalLauncher;
@@ -74,7 +73,7 @@ public sealed class TuiIpcCoordinator
 
             await client.ConnectAsync(CONNECT_TIMEOUT_MILLISECONDS, cancellationToken);
             string payload = JsonSerializer.Serialize(message, InverJsonOptions.Compact) + "\n";
-            byte[] bytes = Utf8NoBom.GetBytes(payload);
+            byte[] bytes = InverFileStore.Utf8NoBom.GetBytes(payload);
             await client.WriteAsync(bytes, cancellationToken);
             await client.FlushAsync(cancellationToken);
             return true;
@@ -221,7 +220,7 @@ public sealed class TuiIpcCoordinator
             return;
         }
 
-        List<string> cmdArgs = ["/c", "start", "\"Inver\"", inverExecutablePath];
+        List<string> cmdArgs = ["/c", "start", "Inver TUI", inverExecutablePath];
         if (!string.IsNullOrWhiteSpace(focusProjectId))
         {
             cmdArgs.Add("--focus");
@@ -287,8 +286,6 @@ public sealed class TuiIpcCoordinator
 /// </summary>
 public sealed class TuiIpcServer : IAsyncDisposable
 {
-    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
-
     private readonly string _pipeName;
     private readonly Action<TuiIpcMessage> _onMessage;
     private readonly CancellationTokenSource _cts = new();
@@ -346,7 +343,7 @@ public sealed class TuiIpcServer : IAsyncDisposable
                     PipeOptions.Asynchronous);
 
                 await server.WaitForConnectionAsync(cancellationToken);
-                using StreamReader reader = new(server, Utf8NoBom, leaveOpen: true);
+                using StreamReader reader = new(server, InverFileStore.Utf8NoBom, leaveOpen: true);
                 string? line = await reader.ReadLineAsync(cancellationToken);
                 if (string.IsNullOrWhiteSpace(line))
                 {

@@ -91,7 +91,7 @@ public sealed class StdioMcpServer
         }
 
         JsonNode? idNode = request["id"]?.DeepClone();
-        string? method = request["method"]?.GetValue<string>();
+        JsonNode? methodNode = request["method"];
         JsonObject? paramsObj = request["params"] as JsonObject;
 
         // 通知类消息（无 id）按 JSON-RPC 2.0 规范不返回响应体。
@@ -100,9 +100,11 @@ public sealed class StdioMcpServer
             return null;
         }
 
-        if (string.IsNullOrWhiteSpace(method))
+        if (methodNode is not JsonValue methodValue
+            || !methodValue.TryGetValue(out string? method)
+            || string.IsNullOrWhiteSpace(method))
         {
-            return BuildErrorResponse(idNode, JSON_RPC_INVALID_PARAMS, "缺少 method 字段。");
+            return BuildErrorResponse(idNode, JSON_RPC_INVALID_PARAMS, "缺少或无效的字符串 method 字段。");
         }
 
         try
@@ -241,7 +243,8 @@ public sealed class StdioMcpServer
 
     private static JsonObject FormatToolResult(McpToolResult result)
     {
-        string serializedPayload = JsonSerializer.Serialize(result.Payload, InverJsonOptions.Default);
+        // 面向 AI Agent 的工具响应使用紧凑单行 JSON，消除多行缩进与转义换行带来的额外 Token 开销。
+        string serializedPayload = JsonSerializer.Serialize(result.Payload, InverJsonOptions.Compact);
         return new JsonObject
         {
             ["isError"] = result.IsError,

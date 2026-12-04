@@ -46,7 +46,15 @@ public sealed class StdioMcpServerAndIpcTests : IDisposable
         LocalizationService zhLoc = new(LocalizationService.ZH_CN);
         ContextToolService toolService = new(config, vault, new SecretLeakScanner(), secretHook, localization: zhLoc);
 
-        // 构造真实 JSON-RPC 2.0 请求流覆盖 initialize -> tools/list -> 关键工具全链路。
+        // 预先放入归档文件、空文件、长文件和超长单行，用于验证低 Token 优化与边界截断行为。
+        await File.WriteAllTextAsync(Path.Combine(wtPath, ContextSpaceLayout.ARCHIVE_DIR_NAME, "old.md"), "# Old\n", Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(wtPath, ContextSpaceLayout.NOTES_DIR_NAME, "empty.md"), string.Empty, Utf8NoBom);
+        string longDoc = string.Join('\n', Enumerable.Range(1, 450).Select(i => $"doc-line-{i}"));
+        await File.WriteAllTextAsync(Path.Combine(wtPath, ContextSpaceLayout.NOTES_DIR_NAME, "long.md"), longDoc + "\n", Utf8NoBom);
+        string wideLine = new string('a', 300) + " 逆元宽行 " + new string('b', 300) + "\n";
+        await File.WriteAllTextAsync(Path.Combine(wtPath, ContextSpaceLayout.NOTES_DIR_NAME, "wide.md"), wideLine, Utf8NoBom);
+
+        // 构造真实 JSON-RPC 2.0 请求流覆盖 initialize -> tools/list -> 关键工具全链路及畸形请求容错。
         string longStateLines = string.Join('\n', Enumerable.Range(1, 160).Select(i => $"- line {i}"));
         string[] requests =
         [
@@ -63,9 +71,13 @@ public sealed class StdioMcpServerAndIpcTests : IDisposable
             BuildRpc(11, "tools/call", new { name = "inver_evidence_demote", arguments = new { projectPath = repoPath, relativePath = "evidence/verify.log" } }),
             BuildRpc(12, "tools/call", new { name = "inver_phase_close", arguments = new { projectPath = repoPath, phaseId = "phase-1" } }),
             BuildRpc(13, "tools/call", new { name = "inver_write", arguments = new { projectPath = repoPath, relativePath = "plans/p1.md", content = "# 阶段计划\n关键字: 逆元装置\n" } }),
-            BuildRpc(14, "tools/call", new { name = "inver_search", arguments = new { projectPath = repoPath, query = "逆元装置" } }),
+            BuildRpc(14, "tools/call", new { name = "inver_search", arguments = new { projectPath = repoPath, query = "逆元" } }),
             BuildRpc(15, "tools/call", new { name = "inver_archive", arguments = new { projectPath = repoPath, sourceRelativePath = "plans/p1.md" } }),
             BuildRpc(16, "tools/call", new { name = "inver_sync_status", arguments = new { projectPath = repoPath } }),
+            BuildRpc(17, "tools/call", new { name = "inver_read", arguments = new { projectPath = repoPath, relativePath = "notes/empty.md" } }),
+            BuildRpc(18, "tools/call", new { name = "inver_read", arguments = new { projectPath = repoPath, relativePath = "notes/long.md" } }),
+            """{"jsonrpc":"2.0","id":19,"method":123}""",
+            BuildRpc(20, "ping", new { }),
         ];
 
         using StringReader input = new(string.Join('\n', requests) + "\n");
@@ -84,10 +96,14 @@ public sealed class StdioMcpServerAndIpcTests : IDisposable
         Assert.Equal("inver", responses[1]["result"]!["serverInfo"]!["name"]!.GetValue<string>());
         Assert.Equal(13, responses[2]["result"]!["tools"]!.AsArray().Count);
 
-        // 3: bootstrap 返回 STATE.md 与项目信息。
+        // 3: bootstrap 返回紧凑 JSON、STATE.md、项目信息与 archiveCount，且不展开 archive/ 文件条目。
         (bool err3, string text3) = ExtractToolResponse(responses[3]);
         Assert.False(err3);
+        Assert.DoesNotContain("\n  \"", text3, StringComparison.Ordinal);
         Assert.Contains("Projects/McpDemo", text3, StringComparison.Ordinal);
+        JsonObject bootstrapJson = JsonNode.Parse(text3)!.AsObject();
+        Assert.Equal(1, bootstrapJson["archiveCount"]!.GetValue<int>());
+        Assert.Null(bootstrapJson["fileIndex"]!["archive"]);
 
         // 4: 写入已知明文凭据必须硬拦截且绝不暴露完整明文。
         (bool err4, string text4) = ExtractToolResponse(responses[4]);
@@ -124,11 +140,14 @@ public sealed class StdioMcpServerAndIpcTests : IDisposable
 
         Assert.False(ExtractToolResponse(responses[12]).IsError);
 
-        // 13-16: 写入、检索、归档与只读同步状态。
+        // 13-16: 写入、检索（含超长行片段截断）、归档与只读同步状态。
         Assert.False(ExtractToolResponse(responses[13]).IsError);
         (bool err14, string text14) = ExtractToolResponse(responses[14]);
         Assert.False(err14);
         Assert.Contains("plans/p1.md", text14, StringComparison.Ordinal);
+        JsonArray searchMatches = JsonNode.Parse(text14)!["matches"]!.AsArray();
+        JsonObject wideMatch = searchMatches.Select(n => n!.AsObject()).Single(m => m["path"]!.GetValue<string>() == "notes/wide.md");
+        Assert.True(wideMatch["snippet"]!.GetValue<string>().Length <= 206);
 
         Assert.False(ExtractToolResponse(responses[15]).IsError);
         Assert.True(File.Exists(Path.Combine(wtPath, ContextSpaceLayout.ARCHIVE_DIR_NAME, "plans", "p1.md")));
@@ -136,6 +155,24 @@ public sealed class StdioMcpServerAndIpcTests : IDisposable
         (bool err16, string text16) = ExtractToolResponse(responses[16]);
         Assert.False(err16);
         Assert.Contains("NeedPush", text16, StringComparison.Ordinal);
+
+        // 17-18: 空文件与超长文件默认分片截断。
+        (bool err17, string text17) = ExtractToolResponse(responses[17]);
+        Assert.False(err17);
+        JsonObject emptyRead = JsonNode.Parse(text17)!.AsObject();
+        Assert.Equal(0, emptyRead["totalLines"]!.GetValue<int>());
+        Assert.Equal(0, emptyRead["endLine"]!.GetValue<int>());
+
+        (bool err18, string text18) = ExtractToolResponse(responses[18]);
+        Assert.False(err18);
+        JsonObject longRead = JsonNode.Parse(text18)!.AsObject();
+        Assert.True(longRead["truncated"]!.GetValue<bool>());
+        Assert.Equal(400, longRead["endLine"]!.GetValue<int>());
+        Assert.Equal(401, longRead["nextStartLine"]!.GetValue<int>());
+
+        // 19-20: 非字符串 method 返回 JSON-RPC -32602 且服务保持存活继续响应 ping。
+        Assert.Equal(-32602, responses[19]["error"]!["code"]!.GetValue<int>());
+        Assert.NotNull(responses[20]["result"]);
     }
 
     [Fact]

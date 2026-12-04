@@ -1,4 +1,3 @@
-using System.Text;
 using Inver.Core.Concurrency;
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
@@ -18,7 +17,17 @@ public sealed class ContextToolService
 {
     private const int DEFAULT_MAX_SEARCH_RESULTS = 30;
     private const int MAX_ALLOWED_SEARCH_RESULTS = 100;
-    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private const int MAX_SEARCH_SNIPPET_CHARS = 200;
+    private const int DEFAULT_MAX_READ_LINES = 400;
+    private const int MAX_READ_CHARS = 32_768;
+    private const int MAX_BOOTSTRAP_STATE_CHARS = 12_000;
+
+    private static readonly string[] ActiveBootstrapCategories =
+    [
+        ContextSpaceLayout.PLANS_DIR_NAME,
+        ContextSpaceLayout.NOTES_DIR_NAME,
+        ContextSpaceLayout.EVIDENCE_DIR_NAME,
+    ];
 
     private static readonly HashSet<string> AllowedListCategories = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -39,6 +48,7 @@ public sealed class ContextToolService
     private readonly ISecretLeakScanner _leakScanner;
     private readonly IProjectSecretSyncHook _secretHook;
     private readonly TuiIpcCoordinator? _tuiCoordinator;
+    private readonly string _inverExecutablePath;
     private readonly ILocalizationService _loc;
 
     /// <summary>
@@ -55,13 +65,15 @@ public sealed class ContextToolService
     /// <param name="secretHook">加密凭据已知明文加载回调。</param>
     /// <param name="tuiCoordinator">可选的跨进程 TUI 刷新协调器。</param>
     /// <param name="localization">可选语言服务；未提供时使用 <see cref="LocalizationService.Default"/>。</param>
+    /// <param name="inverExecutablePath">可选的 Inver 可执行文件路径，用于在首次 <c>inver_bootstrap</c> 时按需聚焦或拉起 TUI。</param>
     public ContextToolService(
         LocalConfig config,
         VaultRepository vault,
         ISecretLeakScanner leakScanner,
         IProjectSecretSyncHook secretHook,
         TuiIpcCoordinator? tuiCoordinator = null,
-        ILocalizationService? localization = null)
+        ILocalizationService? localization = null,
+        string? inverExecutablePath = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(vault);
@@ -74,31 +86,55 @@ public sealed class ContextToolService
         _secretHook = secretHook;
         _tuiCoordinator = tuiCoordinator;
         _loc = localization ?? LocalizationService.Default;
+        _inverExecutablePath = string.IsNullOrWhiteSpace(inverExecutablePath) ? "inver" : inverExecutablePath;
     }
 
     /// <summary>
-    /// <c>inver_bootstrap</c>：低 Token 启动复原视图，一次性返回锚点状态、未决同步告警、<c>STATE.md</c>、活跃阶段与目录文件索引。
+    /// <c>inver_bootstrap</c>：低 Token 启动复原视图，一次性返回锚点状态、未决同步告警、<c>STATE.md</c>、活跃阶段与活跃目录文件索引。
     /// </summary>
     public async Task<McpToolResult> BootstrapAsync(string projectPath, CancellationToken cancellationToken = default)
     {
         (ManagedProjectEntry project, string worktreePath) = await ResolveContextSpaceAsync(projectPath, cancellationToken);
         FourWayStatus status = await _vault.InspectFourWayStatusAsync(project, fetchRemotes: false, cancellationToken);
 
+        // 若 MCP 进程启动在非工程目录（如用户主目录），首次 bootstrap 拿到真实工程后异步补发 TUI 聚焦/按需拉起通知。
+        if (_tuiCoordinator is not null)
+        {
+            bool requiresAttention = status.Health != SyncHealth.Aligned || status.StaleEvidenceCount > 0;
+            _ = Task.Run(
+                () => _tuiCoordinator.EnsureTuiRunningAsync(_config, project.Id, requiresAttention, _inverExecutablePath),
+                CancellationToken.None);
+        }
+
         string statePath = Path.Combine(worktreePath, ContextSpaceLayout.STATE_FILE_NAME);
         string stateContent = File.Exists(statePath)
-            ? await File.ReadAllTextAsync(statePath, Utf8NoBom, cancellationToken)
+            ? await File.ReadAllTextAsync(statePath, InverFileStore.Utf8NoBom, cancellationToken)
             : string.Empty;
+        if (stateContent.Length > MAX_BOOTSTRAP_STATE_CHARS)
+        {
+            stateContent = stateContent[..MAX_BOOTSTRAP_STATE_CHARS]
+                + "\n... (STATE.md truncated; call inver_read for remaining lines)";
+        }
 
         ProjectManifest? manifest = status.Context.Manifest
             ?? await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken);
 
+        // 仅展开活跃目录（plans / notes / evidence）并省略空桶；历史归档只返回计数，避免随时间膨胀拖慢低 Token 复原。
         Dictionary<string, List<ContextFileIndexItem>> index = new(StringComparer.OrdinalIgnoreCase);
-        foreach (string category in AllowedListCategories)
+        foreach (string category in ActiveBootstrapCategories)
         {
-            index[category] = CollectCategoryFiles(worktreePath, category, manifest);
+            List<ContextFileIndexItem> files = CollectCategoryFiles(worktreePath, category, manifest);
+            if (files.Count > 0)
+            {
+                index[category] = files;
+            }
         }
 
+        int archiveCount = CountCategoryFiles(worktreePath, ContextSpaceLayout.ARCHIVE_DIR_NAME);
+        List<PhaseEntry> activePhases = manifest?.Phases.Where(p => p.Status == PhaseStatus.Active).ToList() ?? [];
         IReadOnlyList<SecretDescriptor> secrets = ProjectSecretManager.ListSecrets(worktreePath);
+        List<string> deviceAlertIds = [.. status.ActiveAlertsForThisDevice.Select(a => a.Id)];
+        bool isAligned = status.Health == SyncHealth.Aligned;
 
         object payload = new
         {
@@ -110,21 +146,24 @@ public sealed class ContextToolService
                 project.Branch,
             },
             syncHealth = status.Health.ToString(),
-            syncSummary = status.Summary,
-            recommendedAction = status.RecommendedAction,
-            unresolvedAlerts = status.AllUnresolvedAlerts,
-            alertsForThisDevice = status.ActiveAlertsForThisDevice,
+            syncSummary = isAligned ? null : status.Summary,
+            recommendedAction = isAligned ? null : status.RecommendedAction,
+            unresolvedAlerts = status.AllUnresolvedAlerts.Count > 0 ? status.AllUnresolvedAlerts : null,
+            alertsForThisDeviceIds = deviceAlertIds.Count > 0 ? deviceAlertIds : null,
             anchor = manifest?.Anchor,
-            activePhases = manifest?.Phases.Where(p => p.Status == PhaseStatus.Active).ToList() ?? [],
-            staleEvidenceCount = status.StaleEvidenceCount,
+            activePhases = activePhases.Count > 0 ? activePhases : null,
+            staleEvidenceCount = status.StaleEvidenceCount > 0 ? (int?)status.StaleEvidenceCount : null,
             stateMarkdown = stateContent,
-            fileIndex = index,
-            secrets = secrets.Select(s => new
-            {
-                s.Name,
-                s.LocalPlaintextPath,
-                s.IsMaterializedLocally,
-            }).ToList(),
+            fileIndex = index.Count > 0 ? index : null,
+            archiveCount = archiveCount > 0 ? (int?)archiveCount : null,
+            secrets = secrets.Count > 0
+                ? secrets.Select(s => new
+                {
+                    s.Name,
+                    s.LocalPlaintextPath,
+                    s.IsMaterializedLocally,
+                }).ToList()
+                : null,
         };
 
         return McpToolResult.Ok(payload);
@@ -190,22 +229,64 @@ public sealed class ContextToolService
             return McpToolResult.Fail($"上下文文件不存在: {normalized}");
         }
 
-        string[] allLines = await File.ReadAllLinesAsync(fullPath, Utf8NoBom, cancellationToken);
+        string[] allLines = await File.ReadAllLinesAsync(fullPath, InverFileStore.Utf8NoBom, cancellationToken);
         int totalLines = allLines.Length;
-        int from = Math.Max(1, startLine ?? 1);
-        int to = Math.Min(totalLines, endLine ?? totalLines);
+        if (totalLines == 0)
+        {
+            return McpToolResult.Ok(new
+            {
+                path = normalized,
+                totalLines = 0,
+                startLine = 0,
+                endLine = 0,
+                content = string.Empty,
+            });
+        }
 
-        string slice = totalLines == 0 || from > to
-            ? string.Empty
-            : string.Join('\n', allLines[(from - 1)..to]);
+        int from = Math.Max(1, startLine ?? 1);
+        int requestedTo = endLine ?? Math.Min(totalLines, from + DEFAULT_MAX_READ_LINES - 1);
+        int to = Math.Min(totalLines, requestedTo);
+        bool truncated = endLine is null && to < totalLines;
+
+        if (from > to)
+        {
+            return McpToolResult.Ok(new
+            {
+                path = normalized,
+                totalLines,
+                startLine = from,
+                endLine = to,
+                content = string.Empty,
+            });
+        }
+
+        List<string> selectedLines = new(to - from + 1);
+        int accumulatedChars = 0;
+        int actualTo = from - 1;
+        for (int lineIdx = from - 1; lineIdx < to; lineIdx++)
+        {
+            string line = allLines[lineIdx];
+            int addition = line.Length + (selectedLines.Count > 0 ? 1 : 0);
+            if (selectedLines.Count > 0 && accumulatedChars + addition > MAX_READ_CHARS)
+            {
+                truncated = true;
+                break;
+            }
+
+            selectedLines.Add(line);
+            accumulatedChars += addition;
+            actualTo = lineIdx + 1;
+        }
 
         return McpToolResult.Ok(new
         {
             path = normalized,
             totalLines,
             startLine = from,
-            endLine = Math.Max(from, to),
-            content = slice,
+            endLine = actualTo,
+            truncated = truncated ? (bool?)true : null,
+            nextStartLine = truncated && actualTo < totalLines ? (int?)(actualTo + 1) : null,
+            content = string.Join('\n', selectedLines),
         });
     }
 
@@ -251,7 +332,7 @@ public sealed class ContextToolService
         }
 
         string normalizedContent = NormalizeLfWithTrailingNewline(content);
-        await File.WriteAllTextAsync(fullPath, normalizedContent, Utf8NoBom, cancellationToken);
+        await File.WriteAllTextAsync(fullPath, normalizedContent, InverFileStore.Utf8NoBom, cancellationToken);
         _tuiCoordinator?.NotifyRefreshInBackground(project.Id);
 
         int lineCount = CountLines(normalizedContent);
@@ -298,7 +379,7 @@ public sealed class ContextToolService
             string relPath = RelativePathNormalizer.ToRelativePath(worktreePath, fullPath);
             int lineNumber = 0;
 
-            using StreamReader reader = new(fullPath, Utf8NoBom);
+            using StreamReader reader = new(fullPath, InverFileStore.Utf8NoBom);
             while (await reader.ReadLineAsync(cancellationToken) is string line)
             {
                 lineNumber++;
@@ -311,7 +392,7 @@ public sealed class ContextToolService
                 {
                     path = relPath,
                     line = lineNumber,
-                    snippet = line.Trim(),
+                    snippet = BuildFocusedSnippet(line, query),
                 });
 
                 if (matches.Count >= limit)
@@ -429,8 +510,8 @@ public sealed class ContextToolService
         return McpToolResult.Ok(new
         {
             phaseId = cleanId,
+            title = existing is not null ? existing.Title : (string.IsNullOrWhiteSpace(title) ? cleanId : title.Trim()),
             status = PhaseStatus.Active.ToString(),
-            phases = manifest.Phases,
         });
     }
 
@@ -538,7 +619,7 @@ public sealed class ContextToolService
         }
         else
         {
-            payloadBytes = Utf8NoBom.GetBytes(NormalizeLfWithTrailingNewline(content!)); // SAFE: 上方已排除两者皆空。
+            payloadBytes = InverFileStore.Utf8NoBom.GetBytes(NormalizeLfWithTrailingNewline(content!)); // SAFE: 上方已排除两者皆空。
         }
 
         if (payloadBytes.Length > _config.Limits.MaxEvidenceFileBytes)
@@ -552,7 +633,7 @@ public sealed class ContextToolService
             IReadOnlyList<string> knownPlaintexts = await _secretHook.LoadKnownPlaintextValuesAsync(worktreePath, cancellationToken);
             IReadOnlyList<SecretLeakFinding> leaks = _leakScanner.ScanContent(
                 normalizedRel,
-                Utf8NoBom.GetString(payloadBytes),
+                InverFileStore.Utf8NoBom.GetString(payloadBytes),
                 knownPlaintexts);
             if (leaks.Count > 0)
             {
@@ -864,11 +945,12 @@ public sealed class ContextToolService
             FileInfo info = new(filePath);
             _ = evidenceByPath.TryGetValue(relPath, out EvidenceEntry? evidenceEntry);
 
+            DateTime utc = info.LastWriteTimeUtc;
             items.Add(new ContextFileIndexItem
             {
                 Path = relPath,
                 SizeBytes = info.Length,
-                UpdatedAtUtc = info.LastWriteTimeUtc,
+                UpdatedAtUtc = new DateTimeOffset(utc.Year, utc.Month, utc.Day, utc.Hour, utc.Minute, utc.Second, TimeSpan.Zero),
                 Title = TryExtractFirstHeading(filePath),
                 PhaseId = evidenceEntry?.PhaseId,
                 Purpose = evidenceEntry?.Purpose,
@@ -877,6 +959,49 @@ public sealed class ContextToolService
 
         items.Sort((left, right) => string.Compare(left.Path, right.Path, StringComparison.OrdinalIgnoreCase));
         return items;
+    }
+
+    private static int CountCategoryFiles(string worktreePath, string categoryDirName)
+    {
+        string fullDir = Path.Combine(worktreePath, categoryDirName);
+        if (!Directory.Exists(fullDir))
+        {
+            return 0;
+        }
+
+        int count = 0;
+        foreach (string filePath in Directory.EnumerateFiles(fullDir, "*", SearchOption.AllDirectories))
+        {
+            if (!string.Equals(Path.GetFileName(filePath), ".gitkeep", StringComparison.OrdinalIgnoreCase))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static string BuildFocusedSnippet(string line, string query)
+    {
+        string trimmed = line.Trim();
+        if (trimmed.Length <= MAX_SEARCH_SNIPPET_CHARS)
+        {
+            return trimmed;
+        }
+
+        int matchIndex = trimmed.IndexOf(query, StringComparison.OrdinalIgnoreCase);
+        if (matchIndex < 0)
+        {
+            return trimmed[..MAX_SEARCH_SNIPPET_CHARS] + "...";
+        }
+
+        int half = MAX_SEARCH_SNIPPET_CHARS / 2;
+        int start = Math.Max(0, matchIndex - half);
+        int length = Math.Min(MAX_SEARCH_SNIPPET_CHARS, trimmed.Length - start);
+        string core = trimmed.Substring(start, length);
+        string prefix = start > 0 ? "..." : string.Empty;
+        string suffix = start + length < trimmed.Length ? "..." : string.Empty;
+        return $"{prefix}{core}{suffix}";
     }
 
     private static List<string> CollectSearchableFiles(string worktreePath)
@@ -924,7 +1049,7 @@ public sealed class ContextToolService
 
         try
         {
-            using StreamReader reader = new(filePath, Utf8NoBom);
+            using StreamReader reader = new(filePath, InverFileStore.Utf8NoBom);
             for (int checkedLines = 0; checkedLines < 10; checkedLines++)
             {
                 string? line = reader.ReadLine();

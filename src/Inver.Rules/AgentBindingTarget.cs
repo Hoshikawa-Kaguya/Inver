@@ -85,21 +85,7 @@ public sealed class AgentBindingTarget
     /// </summary>
     /// <param name="alias">命令行别名。</param>
     /// <returns>对应的枚举值。</returns>
-    public static AgentKind ParseAgentAlias(string alias)
-    {
-        if (string.IsNullOrWhiteSpace(alias))
-        {
-            throw new ArgumentException("Agent 名称不能为空。", nameof(alias));
-        }
-
-        return alias.Trim().ToLowerInvariant() switch
-        {
-            "agy" or "antigravity" or "gemini" => AgentKind.Antigravity,
-            "claude" or "claudecode" or "claude-code" => AgentKind.ClaudeCode,
-            "codex" => AgentKind.Codex,
-            _ => throw new ArgumentException($"不支持的 Agent 名称: {alias}（支持 agy/antigravity、claude、codex）", nameof(alias)),
-        };
-    }
+    public static AgentKind ParseAgentAlias(string alias) => AgentKindParser.ParseAlias(alias);
 }
 
 /// <summary>
