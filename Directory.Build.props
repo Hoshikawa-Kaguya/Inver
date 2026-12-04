@@ -8,6 +8,8 @@
     <AnalysisLevel>latest-recommended</AnalysisLevel>
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- .NET SDK 内置 SourceLink 尚不兼容 Git SHA-256（64 位提交哈希），关闭自动 Git 源查询以保障构建与单文件发布。 -->
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
     <Version>0.1.0</Version>
     <Authors>Inver</Authors>
     <Product>Inver</Product>
