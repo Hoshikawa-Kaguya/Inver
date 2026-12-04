@@ -24,6 +24,11 @@ public static class ExternalContextImporter
         ".svn",
         "__pycache__",
         "node_modules",
+        ".venv",
+        "venv",
+        "uv-cache",
+        ".pytest_cache",
+        ".mypy_cache",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     private static readonly FrozenSet<string> IgnoredFileNames = new[]
@@ -54,7 +59,15 @@ public static class ExternalContextImporter
         ".ppk",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
-    private static readonly FrozenSet<string> SecretNameKeywords = new[]
+    private static readonly FrozenSet<string> SecretDirNames = new[]
+    {
+        "secret",
+        "secrets",
+        "credential",
+        "credentials",
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenSet<string> SecretNameTokens = new[]
     {
         "secret",
         "secrets",
@@ -62,11 +75,39 @@ public static class ExternalContextImporter
         "credentials",
         "password",
         "passwd",
-        "private_key",
-        "privatekey",
         "apikey",
-        "api_key",
         "token",
+        "tokens",
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenSet<string> SecretNamePhrases = new[]
+    {
+        "api key",
+        "private key",
+        "secret key",
+        "access token",
+        "refresh token",
+        "auth token",
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenSet<string> MarkdownDocExtensions = new[]
+    {
+        ".md",
+        ".markdown",
+        ".rst",
+        ".adoc",
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenSet<string> ImageExtensions = new[]
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".bmp",
+        ".ico",
+        ".svg",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     private static readonly FrozenSet<string> ScratchDirKeywords = new[]
@@ -83,7 +124,23 @@ public static class ExternalContextImporter
         "obj",
         "artifacts",
         "dumps",
+        "playwright-results",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly string[] ScratchDirPrefixes =
+    [
+        "publish-",
+        "chromium",
+        "ffmpeg-",
+        "winldd-",
+    ];
+
+    private static readonly string[] ScratchDirSuffixes =
+    [
+        "-smoke",
+        "-preview",
+        "-build-output",
+    ];
 
     private static readonly FrozenSet<string> ScratchBinaryExtensions = new[]
     {
@@ -92,15 +149,26 @@ public static class ExternalContextImporter
         ".pdb",
         ".so",
         ".dylib",
+        ".winmd",
+        ".node",
         ".zip",
         ".7z",
         ".rar",
         ".tar",
         ".gz",
+        ".tgz",
         ".xz",
+        ".br",
         ".iso",
         ".bin",
         ".dmp",
+        ".pak",
+        ".hyb",
+        ".cache",
+        ".pyc",
+        ".pyo",
+        ".trx",
+        ".map",
         ".sqlite",
         ".db",
         ".mp4",
@@ -110,6 +178,7 @@ public static class ExternalContextImporter
         ".pcap",
         ".pcapng",
         ".nupkg",
+        ".snupkg",
         ".whl",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
@@ -436,8 +505,8 @@ public static class ExternalContextImporter
         string[] segments = relPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
         bool isRootFile = segments.Length == 1;
 
-        // 1. 优先执行敏感凭据名称与内容防泄漏检测，确保绝不把明文密钥带入受管上下文。
-        if (IsSecretFileName(fileName, ext))
+        // 1. 硬密钥扩展名与 .env 系列无论位于何种目录均优先拦截，避免明文凭据外泄。
+        if (IsHardSecretFile(fileName, ext))
         {
             return CreateItem(
                 relPath,
@@ -448,7 +517,31 @@ public static class ExternalContextImporter
                 loc.GetString("import.reason.secret_filename"));
         }
 
-        bool isLikelyBinary = IsLikelyBinaryFile(fullPath);
+        // 2. 临时/构建输出目录及二进制构建产物直接归入纯本地 scratch/，避免将依赖库 DLL 或构建 JSON 误判为机密或笔记。
+        if (HasScratchDirectorySegment(segments) || ScratchBinaryExtensions.Contains(ext))
+        {
+            return CreateItem(
+                relPath,
+                fullPath,
+                sizeBytes,
+                ImportCategory.Scratch,
+                BuildTargetPath(ContextSpaceLayout.SCRATCH_DIR_NAME, relPath),
+                loc.GetString("import.reason.temp_or_binary"));
+        }
+
+        // 3. 针对非二进制且非图片的文本文件执行凭据目录/词元边界文件名拦截与内容防泄漏扫描。
+        bool isLikelyBinary = ImageExtensions.Contains(ext) || IsLikelyBinaryFile(fullPath);
+        if (!isLikelyBinary && IsSecretTextPath(segments, fileName, ext))
+        {
+            return CreateItem(
+                relPath,
+                fullPath,
+                sizeBytes,
+                ImportCategory.SecretCandidate,
+                null,
+                loc.GetString("import.reason.secret_filename"));
+        }
+
         if (!isLikelyBinary && leakScanner is not null && sizeBytes <= limits.MaxEvidenceFileBytes)
         {
             IReadOnlyList<SecretLeakFinding> leaks = await leakScanner.ScanFileAsync(
@@ -467,7 +560,7 @@ public static class ExternalContextImporter
             }
         }
 
-        // 2. 超大文件、临时构建目录或二进制归档产物统一分流到本地 scratch/。
+        // 4. 超过单文件体积上限的文件保守落盘至本地 scratch/。
         if (sizeBytes > limits.MaxEvidenceFileBytes)
         {
             return CreateItem(
@@ -477,17 +570,6 @@ public static class ExternalContextImporter
                 ImportCategory.Scratch,
                 BuildTargetPath(ContextSpaceLayout.SCRATCH_DIR_NAME, relPath),
                 loc.GetString("import.reason.oversized"));
-        }
-
-        if (HasMatchingDirectorySegment(segments, ScratchDirKeywords) || ScratchBinaryExtensions.Contains(ext))
-        {
-            return CreateItem(
-                relPath,
-                fullPath,
-                sizeBytes,
-                ImportCategory.Scratch,
-                BuildTargetPath(ContextSpaceLayout.SCRATCH_DIR_NAME, relPath),
-                loc.GetString("import.reason.temp_or_binary"));
         }
 
         // 3. 已归档目录文档归入 archive/。
@@ -578,21 +660,80 @@ public static class ExternalContextImporter
     private static string BuildTargetPath(string topDir, string sourceRelPath) =>
         $"{topDir}/{IMPORTED_SUBDIR}/{sourceRelPath}";
 
-    private static bool IsSecretFileName(string fileName, string extension)
+    private static bool IsHardSecretFile(string fileName, string extension) =>
+        fileName.Equals(".env", StringComparison.OrdinalIgnoreCase)
+        || fileName.StartsWith(".env.", StringComparison.OrdinalIgnoreCase)
+        || SecretExtensions.Contains(extension);
+
+    private static bool IsSecretTextPath(string[] segments, string fileName, string extension)
     {
-        if (fileName.Equals(".env", StringComparison.OrdinalIgnoreCase)
-            || fileName.StartsWith(".env.", StringComparison.OrdinalIgnoreCase)
-            || SecretExtensions.Contains(extension))
+        if (HasMatchingDirectorySegment(segments, SecretDirNames))
         {
             return true;
         }
 
-        string lower = fileName.ToLowerInvariant();
-        foreach (string keyword in SecretNameKeywords)
+        // Markdown/文档型文件可能仅讨论 token/secret 设计方案，交由内容扫描器把关，不按标题词一刀切拦截。
+        if (MarkdownDocExtensions.Contains(extension))
         {
-            if (lower.Contains(keyword, StringComparison.Ordinal))
+            return false;
+        }
+
+        string stem = Path.GetFileNameWithoutExtension(fileName);
+        string[] tokens = stem.Split([' ', '-', '_', '.'], StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0)
+        {
+            return false;
+        }
+
+        foreach (string token in tokens)
+        {
+            if (SecretNameTokens.Contains(token))
             {
                 return true;
+            }
+        }
+
+        if (tokens.Length >= 2 && string.Equals(tokens[^1], "key", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string normalizedPhrase = string.Join(' ', tokens);
+        foreach (string phrase in SecretNamePhrases)
+        {
+            if (normalizedPhrase.Contains(phrase, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasScratchDirectorySegment(string[] segments)
+    {
+        for (int index = 0; index < segments.Length - 1; index++)
+        {
+            string segment = segments[index];
+            if (ScratchDirKeywords.Contains(segment))
+            {
+                return true;
+            }
+
+            foreach (string prefix in ScratchDirPrefixes)
+            {
+                if (segment.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            foreach (string suffix in ScratchDirSuffixes)
+            {
+                if (segment.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
             }
         }
 

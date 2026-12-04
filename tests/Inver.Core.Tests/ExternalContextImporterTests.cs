@@ -117,6 +117,77 @@ public sealed class ExternalContextImporterTests : IDisposable
         Assert.Contains(updatedManifest.Evidence, e => e.PhaseId == "phase-1" && e.Path.EndsWith("check.log", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task Preview_AvoidsFalsePositiveSecretsOnBinariesScreenshotsAndDocs_WhileCatchingRealSecrets()
+    {
+        string sourceDir = Path.Combine(_sandboxDir, "mixed-legacy");
+        Directory.CreateDirectory(Path.Combine(sourceDir, "publish-final"));
+        Directory.CreateDirectory(Path.Combine(sourceDir, "scratch", "svc-ui"));
+        Directory.CreateDirectory(Path.Combine(sourceDir, "uv-cache", "yaml"));
+        Directory.CreateDirectory(Path.Combine(sourceDir, "credentials", "deploy"));
+        Directory.CreateDirectory(Path.Combine(sourceDir, "credentials", "api"));
+        Directory.CreateDirectory(Path.Combine(sourceDir, "design"));
+        Directory.CreateDirectory(Path.Combine(sourceDir, "tmp"));
+
+        // 易误报的非机密文件：构建产物 DLL/JSON、缓存源码、UI 截图、讨论 token 的纯设计文档。
+        await File.WriteAllBytesAsync(
+            Path.Combine(sourceDir, "publish-final", "Microsoft.AspNetCore.Authentication.BearerToken.dll"),
+            [0x4D, 0x5A, 0x00, 0x00]);
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "publish-final", "app.deps.json"), "{}\n", Utf8NoBom);
+        await File.WriteAllBytesAsync(
+            Path.Combine(sourceDir, "scratch", "svc-ui", "Microsoft.Extensions.Configuration.UserSecrets.dll"),
+            [0x4D, 0x5A, 0x00, 0x00]);
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "uv-cache", "yaml", "tokens.py"), "class Token: pass\n", Utf8NoBom);
+        await File.WriteAllBytesAsync(
+            Path.Combine(sourceDir, "password-desktop.png"),
+            [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        await File.WriteAllTextAsync(
+            Path.Combine(sourceDir, "design", "token-budget-design.md"),
+            "# Token Budget Design\nNo real secret here.\n",
+            Utf8NoBom);
+
+        // 易漏检的真实凭据文件：带空格 API Key、credentials/ 目录、-key 后缀、tmp/ 下的 .pem、含真实密钥的 Markdown。
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "Gemini API Key.txt"), "placeholder-val\n", Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "credentials", "deploy", "test-vms.txt"), "vm-a\n", Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "credentials", "api", "danbooru-key.txt"), "123456\n", Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "rustfs_token.txt"), "tok\n", Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "tmp", "id_rsa.pem"), "pem-placeholder\n", Utf8NoBom);
+        await File.WriteAllTextAsync(
+            Path.Combine(sourceDir, "design", "token-budget-leaked.md"),
+            "SECRET_LINE_MARKER\n",
+            Utf8NoBom);
+
+        StubLeakScanner leakScanner = new("SECRET_LINE_MARKER");
+        ImportPlan plan = await ExternalContextImporter.PreviewAsync(sourceDir, new InverLimits(), leakScanner);
+
+        // uv-cache 目录应被直接忽略。
+        Assert.DoesNotContain(plan.Items, i => i.SourceRelativePath.StartsWith("uv-cache/", StringComparison.OrdinalIgnoreCase));
+
+        // 误报修正校验。
+        Assert.Equal(ImportCategory.Scratch, plan.Items.Single(i => i.SourceRelativePath.EndsWith("BearerToken.dll", StringComparison.Ordinal)).Category);
+        Assert.Equal(ImportCategory.Scratch, plan.Items.Single(i => i.SourceRelativePath == "publish-final/app.deps.json").Category);
+        Assert.Equal(ImportCategory.Scratch, plan.Items.Single(i => i.SourceRelativePath.EndsWith("UserSecrets.dll", StringComparison.Ordinal)).Category);
+        Assert.Equal(ImportCategory.Evidence, plan.Items.Single(i => i.SourceRelativePath == "password-desktop.png").Category);
+        Assert.Equal(ImportCategory.Note, plan.Items.Single(i => i.SourceRelativePath == "design/token-budget-design.md").Category);
+
+        // 真实凭据零漏检校验。
+        string[] expectedSecrets =
+        [
+            "Gemini API Key.txt",
+            "credentials/deploy/test-vms.txt",
+            "credentials/api/danbooru-key.txt",
+            "rustfs_token.txt",
+            "tmp/id_rsa.pem",
+            "design/token-budget-leaked.md",
+        ];
+        List<string> actualSecrets = [.. plan.Items.Where(i => i.Category == ImportCategory.SecretCandidate).Select(i => i.SourceRelativePath)];
+        Assert.Equal(expectedSecrets.Length, actualSecrets.Count);
+        foreach (string expected in expectedSecrets)
+        {
+            Assert.Contains(expected, actualSecrets);
+        }
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_sandboxDir))
