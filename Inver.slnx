@@ -3,11 +3,15 @@
     <Project Path="src/Inver.Core/Inver.Core.csproj" />
     <Project Path="src/Inver.Security/Inver.Security.csproj" />
     <Project Path="src/Inver.Git/Inver.Git.csproj" />
+    <Project Path="src/Inver.Rules/Inver.Rules.csproj" />
+    <Project Path="src/Inver.Mcp/Inver.Mcp.csproj" />
     <Project Path="src/Inver.App/Inver.App.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Inver.Core.Tests/Inver.Core.Tests.csproj" />
     <Project Path="tests/Inver.Security.Tests/Inver.Security.Tests.csproj" />
     <Project Path="tests/Inver.Git.Tests/Inver.Git.Tests.csproj" />
+    <Project Path="tests/Inver.Rules.Tests/Inver.Rules.Tests.csproj" />
+    <Project Path="tests/Inver.Mcp.Tests/Inver.Mcp.Tests.csproj" />
   </Folder>
 </Solution>
