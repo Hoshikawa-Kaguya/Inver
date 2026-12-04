@@ -318,8 +318,14 @@ public sealed class CliDispatcher
             ? loc.GetString("doctor.mode.local")
             : loc.Format("doctor.mode.synced", config.VaultRemote ?? "N/A");
         Console.WriteLine(loc.Format("doctor.config.ok", config.DeviceName, modeLabel, config.Language));
-        Console.WriteLine(loc.Format("doctor.devroot", config.DevRoot, Directory.Exists(config.DevRoot)));
-        Console.WriteLine(loc.Format("doctor.vault", config.VaultPath, Directory.Exists(new VaultPaths(config.VaultPath).BareRepoPath)));
+        string devRootState = Directory.Exists(config.DevRoot)
+            ? loc.GetString("common.state.exists")
+            : loc.GetString("common.state.missing");
+        string bareRepoState = Directory.Exists(new VaultPaths(config.VaultPath).BareRepoPath)
+            ? loc.GetString("common.state.exists")
+            : loc.GetString("common.state.missing");
+        Console.WriteLine(loc.Format("doctor.devroot", config.DevRoot, devRootState));
+        Console.WriteLine(loc.Format("doctor.vault", config.VaultPath, bareRepoState));
 
         KeyStoreStatus keyStatus = new CrossPlatformKeyStore(config.VaultPath).GetStatus();
         string keyState = keyStatus.IsAvailable ? loc.GetString("doctor.state.ok") : loc.GetString("doctor.state.warn");

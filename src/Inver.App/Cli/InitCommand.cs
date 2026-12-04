@@ -167,12 +167,14 @@ public sealed class InitCommand
             ? string.Join(", ", report.LanguageBreakdown.Select(l => $"{l.Language} {l.SharePercent:F1}%"))
             : "N/A";
         Console.WriteLine(_loc.Format("inspect.card.languages", langSummary));
+        string yesLabel = _loc.GetString("common.state.yes");
+        string noLabel = _loc.GetString("common.state.no");
         Console.WriteLine(_loc.Format(
             "inspect.card.clarity",
             report.ClarityScore,
-            report.HasReadme,
-            report.HasArchitectureDocs,
-            report.HasAutomatedTests));
+            report.HasReadme ? yesLabel : noLabel,
+            report.HasArchitectureDocs ? yesLabel : noLabel,
+            report.HasAutomatedTests ? yesLabel : noLabel));
         Console.WriteLine(_loc.Format(
             "inspect.card.history",
             report.GitHistory.TotalCommitCount,

@@ -157,13 +157,22 @@ public static class TuiDashboardFormatter
 
         if (status.LocalRepo.DirectoryExists && status.LocalRepo.IsValidGitRepo)
         {
+            int dirtyItemCount = status.LocalRepo.StagedCount
+                + status.LocalRepo.UnstagedCount
+                + status.LocalRepo.UntrackedCount;
+            string repoWorktreeState = status.LocalRepo.IsDirty
+                ? (dirtyItemCount > 0
+                    ? loc.Format("tui.detail.worktree_modified_count", dirtyItemCount)
+                    : loc.GetString("tui.detail.worktree_modified"))
+                : loc.GetString("tui.detail.worktree_clean");
+
             sb.AppendLine(loc.Format(
                 "tui.detail.local_repo",
                 status.LocalRepo.Branch,
                 status.LocalRepo.ShortSha,
                 status.LocalRepo.AheadCount,
                 status.LocalRepo.BehindCount,
-                status.LocalRepo.IsDirty));
+                repoWorktreeState));
         }
         else
         {
@@ -180,12 +189,15 @@ public static class TuiDashboardFormatter
             sb.AppendLine(loc.GetString("tui.detail.anchor_none"));
         }
 
+        string contextWorktreeState = status.Context.HasLocalChanges
+            ? loc.GetString("tui.detail.worktree_modified")
+            : loc.GetString("tui.detail.worktree_clean");
         sb.AppendLine(loc.Format(
             "tui.detail.context",
             status.Project.Branch,
             status.Context.AheadCount,
             status.Context.BehindCount,
-            status.Context.HasLocalChanges));
+            contextWorktreeState));
 
         int totalEvidence = status.Context.Manifest?.Evidence.Count ?? 0;
         sb.AppendLine(loc.Format("tui.detail.evidence", totalEvidence, status.StaleEvidenceCount));

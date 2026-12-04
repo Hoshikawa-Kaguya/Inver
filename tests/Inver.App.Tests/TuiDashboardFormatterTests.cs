@@ -100,6 +100,18 @@ public sealed class TuiDashboardFormatterTests
         Assert.Contains("9f8e7d6", enDetails, StringComparison.Ordinal);
         Assert.Contains("Windows Credential Manager", enDetails, StringComparison.Ordinal);
         Assert.Contains("missing anchor commit", enDetails, StringComparison.Ordinal);
+        Assert.Contains("clean", enDetails, StringComparison.Ordinal);
+        Assert.DoesNotContain("dirty=", enDetails, StringComparison.OrdinalIgnoreCase);
+
+        // 验证存在未提交改动时清晰展示语义文案与改动文件数，不再出现单字“脏”与裸 True/False。
+        alertedStatus.LocalRepo.UnstagedCount = 2;
+        alertedStatus.LocalRepo.UntrackedCount = 1;
+        alertedStatus.Context.HasLocalChanges = true;
+        string zhDetails = TuiDashboardFormatter.BuildProjectDetailText(alertedStatus, keyStatus, 3, zhLoc);
+        Assert.Contains("有未提交改动 (3)", zhDetails, StringComparison.Ordinal);
+        Assert.Contains("有未提交改动)", zhDetails, StringComparison.Ordinal);
+        Assert.DoesNotContain("脏=", zhDetails, StringComparison.Ordinal);
+        Assert.DoesNotContain("True", zhDetails, StringComparison.Ordinal);
 
         (_, bool emptyAlerts) = TuiDashboardFormatter.BuildAlertBanner([], enLoc);
         Assert.False(emptyAlerts);
