@@ -199,7 +199,7 @@ sequenceDiagram
 |---|---|---|---|
 | `registry.json` | 基准库 `meta` 分支 | 跨设备同步 | `schemaVersion`、`projects[]`（`id`、`relPath`、`displayName`、`repoUrl`、`branch`、`initialized`、`createdAt`、`archived`） |
 | `vault.meta.json` | 基准库 `meta` 分支 | 跨设备同步 | `schemaVersion`、`vaultId`、`encryptionEnabled`、`kdfParams`（Argon2id 参数与盐）、`wrappedVdk`、`recoveryWrappedVdk` |
-| `config.json` | Windows `%APPDATA%\inver\config.json`<br>Linux/macOS `~/.config/inver/config.json` | 仅本机 | `deviceId`、`deviceName`、`devRoot`、`vaultPath`、`vaultRemote`（可空）、`mode`（`synced` / `local`）、`defaultAgent`、`autoLaunchTui`（`always` / `on-attention` / `off`）、`scanMaxDepth`、`enabledProjects`（可选单机过滤）、`limits`（文件体积与体检阈值覆盖） |
+| `config.json` | Windows `%APPDATA%\inver\config.json`<br>Linux/macOS `~/.config/inver/config.json` | 仅本机 | `deviceId`、`deviceName`、`language`（`auto` / `zhCn` / `enUs`）、`devRoot`、`vaultPath`、`vaultRemote`（可空）、`mode`（`synced` / `local`）、`defaultAgent`、`autoLaunchTui`（`always` / `on-attention` / `off`）、`scanMaxDepth`、`enabledProjects`（可选单机过滤）、`limits`（文件体积与体检阈值覆盖） |
 
 ---
 
@@ -375,21 +375,33 @@ Inver 通过 `inver mcp` 以标准 stdio JSON-RPC 2.0 暴露工具集，AI Agent
 | **Codex** | `~/.codex/AGENTS.md` | `~/.codex/config.toml`（TOML `[mcp_servers.inver]`） | 仅增删 `mcp_servers.inver` 段 |
 | **自定义扩展** | 可在 `config.json` 追加 | 可选 JSON/TOML 路径映射 | 同上 |
 
-### 7.2 标记块与可逆操作原则
+### 7.2 标记块、双语模板与可逆操作原则
 
-- 全局规则文件使用版本化 HTML 注释界定边界：
+- 全局规则文件使用带版本号与语言标签的 HTML 注释界定边界（兼容历史无 `lang=` 标记的自动升级与无痕卸载），支持中英文两套极简模板（`--lang zh|en`，默认跟随全局语言配置）：
   ```markdown
-  <!-- inver:rules:start version=1 -->
+  <!-- inver:rules:start version=1 lang=zh-CN -->
   # Inver 工程上下文规范
 
-  - 开展或恢复受管工程任务前，优先调用 `inver` MCP 的 `inver_bootstrap` 获取当前阶段、代码锚点与文档索引，按需调用 `inver_read` 定向读取，避免全量扫描。
-  - 涉及实施计划、调研结论、阶段进度与交接信息时，通过 `inver_write` / `inver_archive` 维护；不要在代码仓库内自行创建未跟踪的上下文目录。
+  - 开展或恢复受管工程任务前，优先调用 `inver` MCP 的 `inver_bootstrap` 获取当前阶段、代码锚点、未决告警与文档索引，按需调用 `inver_read` 定向读取，避免全量扫描。
+  - 涉及实施计划、调研笔记、阶段进度与交接信息时，通过 `inver_write` / `inver_archive` 维护；不要在代码仓库内自行创建未跟踪的上下文目录。
   - 验证期产生的轻量跨机证据通过 `inver_evidence_register` 绑定当前阶段；阶段结束时必须调用 `inver_phase_close`，并将过期证据降级至本机临时区或清理。
   - 敏感凭据仅通过 `inver_secret_list` 查询本地路径，严禁将任何密钥明文写入普通文档或代码。
   <!-- inver:rules:end -->
   ```
-- **幂等更新**：重复注入检测到已有起止标记时仅原地替换标记块内容（升级版本），绝不重复追加；目标文件不存在时自动创建父目录与文件。
+  英文版本（`lang=en-US`）：
+  ```markdown
+  <!-- inver:rules:start version=1 lang=en-US -->
+  # Inver Project Context Protocol
+
+  - Before starting or resuming work in a Managed Project, call `inver_bootstrap` via the `inver` MCP server to load the current phase, Repo Anchor status, active Sync Alerts, `STATE.md`, and file index; read specific plans or notes on demand via `inver_read` instead of scanning everything.
+  - Maintain plans, research notes, progress updates, and archives through `inver_write` and `inver_archive`; never create ad-hoc untracked context folders inside the code repository.
+  - Register lightweight cross-device verification artifacts via `inver_evidence_register` bound to the active phase; call `inver_phase_close` when finishing a phase and demote or clean stale evidence via `inver_evidence_demote` / `inver_evidence_clean`.
+  - Query local isolated paths for Sealed Secrets via `inver_secret_list` only; never write plaintext secrets or tokens into regular context documents or source files.
+  <!-- inver:rules:end -->
+  ```
+- **幂等更新与跨语言切换**：重复注入检测到已有起止标记时原地替换标记块（支持版本升级或 `zh-CN` ↔ `en-US` 原地切换），绝不重复追加；目标文件不存在时自动创建父目录与文件。
 - **无痕卸载（`inver rules eject`）**：精准剥离起止标记及自身引入的多余空行，绝不修改标记块之外的任何用户规则；同步从 MCP 配置文件中仅删除 `inver` 项（保留 Playwright 等其他 MCP 配置）；修改配置文件前自动写入同目录 `.inver.bak` 备份以便误操作回滚。
+- **全局 i18n 优先级**：命令行 `--lang zh|en` > 环境变量 `INVER_LANG` > 本机 `config.json` 的 `language` > 操作系统 UI 区域性；所有界面、CLI 输出、MCP 工具描述与注入规则统一受此体系治理。
 
 ---
 
@@ -468,7 +480,7 @@ Inver 通过统一驱动抽象封装本机已安装的三款主流 Agent CLI，�
 | `inver init <rel-path>` | 执行本地静态体检、风险预警与托管无头 Agent 问答初始化 |
 | `inver import <rel-path> --from <dir>` | 通用外部文档目录预分类与安全导入（支持 `--fast` 或无头 Agent 整理） |
 | `inver secret list\|add\|edit\|rm\|unlock\|passwd\|recovery` | 管理加密凭据、解锁本机密钥链、轮换主口令或导出应急恢复密钥 |
-| `inver rules status\|inject\|eject [--agent agy\|claude\|codex\|all]` | 管理多 Agent 全局规则标记块与 MCP 配置的挂载与无痕卸载 |
+| `inver rules status\|inject\|eject [--agent agy\|claude\|codex\|all] [--lang zh\|en]` | 管理多 Agent 中英文全局规则标记块与 MCP 配置的挂载与无痕卸载 |
 | `inver doctor` | 检查 `git`、密钥链/退路状态、已装 Agent CLI 及挂载健康度 |
 | `inver mcp` | 启动标准 stdio MCP Server（由各 AI Agent 自动拉起） |
 
