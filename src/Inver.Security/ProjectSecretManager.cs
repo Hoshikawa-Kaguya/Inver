@@ -66,7 +66,7 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
                 cipherBuffer.AsSpan(0, cipherLength));
 
             EnsureParentDirectory(cipherPath, restrictPermissions: false);
-            await WriteMemoryToFileAsync(cipherPath, cipherBuffer.AsMemory(0, written), cancellationToken);
+            await WriteMemoryToFileAsync(cipherPath, cipherBuffer.AsMemory(0, written), restrictUnixCreateMode: false, cancellationToken);
         }
         finally
         {
@@ -74,8 +74,9 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
             ArrayPool<byte>.Shared.Return(cipherBuffer, clearArray: false);
         }
 
+        EnsureDirectoryRestricted(Path.Combine(worktreePath, ContextSpaceLayout.SECRETS_PLAIN_DIR_NAME));
         EnsureParentDirectory(plainPath, restrictPermissions: true);
-        await WriteMemoryToFileAsync(plainPath, plaintext, cancellationToken);
+        await WriteMemoryToFileAsync(plainPath, plaintext, restrictUnixCreateMode: true, cancellationToken);
         RestrictPlainFilePermissions(plainPath);
 
         FileInfo cipherInfo = new(cipherPath);
@@ -200,6 +201,7 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
                 await WriteMemoryToFileAsync(
                     descriptor.LocalPlaintextPath,
                     plainBuffer.AsMemory(0, written),
+                    restrictUnixCreateMode: true,
                     cancellationToken);
                 RestrictPlainFilePermissions(descriptor.LocalPlaintextPath);
 
@@ -366,15 +368,23 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
     private static async Task WriteMemoryToFileAsync(
         string filePath,
         ReadOnlyMemory<byte> data,
+        bool restrictUnixCreateMode,
         CancellationToken cancellationToken)
     {
-        await using FileStream stream = new(
-            filePath,
-            FileMode.Create,
-            FileAccess.Write,
-            FileShare.None,
-            bufferSize: 4096,
-            useAsync: true);
+        FileStreamOptions options = new()
+        {
+            Mode = FileMode.Create,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            BufferSize = 4096,
+            Options = FileOptions.Asynchronous,
+        };
+        if (restrictUnixCreateMode && (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()))
+        {
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        }
+
+        await using FileStream stream = new(filePath, options);
         await stream.WriteAsync(data, cancellationToken);
     }
 

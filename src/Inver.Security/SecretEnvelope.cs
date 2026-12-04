@@ -231,33 +231,21 @@ public static class SecretEnvelope
         ReadOnlySpan<byte> key,
         string aadText,
         ReadOnlySpan<byte> plaintext,
-        Span<byte> destination)
-    {
-        int maxAadBytes = Encoding.UTF8.GetMaxByteCount(aadText.Length);
-        byte[]? rentedAad = null;
-        Span<byte> aadBuffer = maxAadBytes <= STACK_AAD_BUFFER_LIMIT
-            ? stackalloc byte[STACK_AAD_BUFFER_LIMIT]
-            : (rentedAad = ArrayPool<byte>.Shared.Rent(maxAadBytes));
-
-        try
-        {
-            int aadLen = Encoding.UTF8.GetBytes(aadText, aadBuffer);
-            SealCore(key, aadBuffer[..aadLen], plaintext, destination);
-            return HEADER_BYTE_LENGTH + plaintext.Length;
-        }
-        finally
-        {
-            if (rentedAad is not null)
-            {
-                ArrayPool<byte>.Shared.Return(rentedAad, clearArray: false);
-            }
-        }
-    }
+        Span<byte> destination) =>
+        TransformWithAadString(isEncrypt: true, key, aadText, plaintext, destination);
 
     private static int OpenWithAadString(
         ReadOnlySpan<byte> key,
         string aadText,
         ReadOnlySpan<byte> envelopeBytes,
+        Span<byte> destination) =>
+        TransformWithAadString(isEncrypt: false, key, aadText, envelopeBytes, destination);
+
+    private static int TransformWithAadString(
+        bool isEncrypt,
+        ReadOnlySpan<byte> key,
+        string aadText,
+        ReadOnlySpan<byte> input,
         Span<byte> destination)
     {
         int maxAadBytes = Encoding.UTF8.GetMaxByteCount(aadText.Length);
@@ -268,9 +256,15 @@ public static class SecretEnvelope
 
         try
         {
-            int aadLen = Encoding.UTF8.GetBytes(aadText, aadBuffer);
-            OpenCore(key, aadBuffer[..aadLen], envelopeBytes, destination);
-            return envelopeBytes.Length - HEADER_BYTE_LENGTH;
+            ReadOnlySpan<byte> aad = aadBuffer[..Encoding.UTF8.GetBytes(aadText, aadBuffer)];
+            if (isEncrypt)
+            {
+                SealCore(key, aad, input, destination);
+                return HEADER_BYTE_LENGTH + input.Length;
+            }
+
+            OpenCore(key, aad, input, destination);
+            return input.Length - HEADER_BYTE_LENGTH;
         }
         finally
         {

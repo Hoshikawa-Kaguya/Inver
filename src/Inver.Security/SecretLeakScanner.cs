@@ -12,8 +12,9 @@ namespace Inver.Security;
 /// </summary>
 public sealed partial class SecretLeakScanner : ISecretLeakScanner
 {
-    private const long MAX_SCANNED_FILE_BYTES = 2L * 1024L * 1024L;
     private const int BINARY_PROBE_BYTES = 4096;
+    private const int MAX_SCAN_CHUNK_CHARS = 65_536;
+    private const int CHUNK_OVERLAP_CHARS = 256;
     private const int MIN_KNOWN_SECRET_LENGTH = 8;
     private const int MASK_PREFIX_LENGTH = 4;
     private const int MASK_SUFFIX_LENGTH = 2;
@@ -136,7 +137,7 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
         CancellationToken cancellationToken)
     {
         FileInfo fileInfo = new(fullPath);
-        if (fileInfo.Length == 0 || fileInfo.Length > MAX_SCANNED_FILE_BYTES)
+        if (fileInfo.Length == 0)
         {
             return;
         }
@@ -177,12 +178,39 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
             return;
         }
 
+        if (line.Length <= MAX_SCAN_CHUNK_CHARS)
+        {
+            ScanSegment(relativePath, lineNumber, line, knownSecretValues, findings);
+            return;
+        }
+
+        // 超长单行按带重叠窗口分段扫描，既避免正则在超大字符串上退化，又不遗漏跨边界密钥。
+        int step = MAX_SCAN_CHUNK_CHARS - CHUNK_OVERLAP_CHARS;
+        int initialCount = findings.Count;
+        for (int offset = 0; offset < line.Length; offset += step)
+        {
+            int len = Math.Min(MAX_SCAN_CHUNK_CHARS, line.Length - offset);
+            ScanSegment(relativePath, lineNumber, line.Substring(offset, len), knownSecretValues, findings);
+            if (findings.Count > initialCount)
+            {
+                break;
+            }
+        }
+    }
+
+    private static void ScanSegment(
+        string relativePath,
+        int lineNumber,
+        string segment,
+        IReadOnlyList<string>? knownSecretValues,
+        List<SecretLeakFinding> findings)
+    {
         if (knownSecretValues is not null)
         {
             foreach (string knownValue in knownSecretValues)
             {
                 if (knownValue.Length >= MIN_KNOWN_SECRET_LENGTH
-                    && line.Contains(knownValue, StringComparison.Ordinal))
+                    && segment.Contains(knownValue, StringComparison.Ordinal))
                 {
                     findings.Add(new SecretLeakFinding
                     {
@@ -197,7 +225,7 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
 
         foreach ((string ruleName, Regex regex) in BuiltInRules)
         {
-            Match match = regex.Match(line);
+            Match match = regex.Match(segment);
             if (!match.Success)
             {
                 continue;

@@ -11,243 +11,112 @@ public sealed class FourWayStatusEvaluatorTests
     private const string OTHER_SHA = "2222222222222222222222222222222222222222";
 
     [Fact]
-    public void Evaluate_ReturnsAligned_WhenRepoAndContextMatchCleanly()
+    public void Evaluate_AlignedAndMissingLocalAndPendingInit()
     {
-        FourWayStatus status = FourWayStatusEvaluator.Evaluate(
-            CreateProject(initialized: true),
-            @"D:\DEV\Projects\Demo",
-            @"C:\vault\projects\demo",
-            CreateCleanRepo(),
-            CreateCleanContext(HEAD_SHA),
-            DEVICE_A,
-            isLocalOnlyMode: false);
+        Assert.Equal(SyncHealth.Aligned, EvaluateCase().Health);
 
-        Assert.Equal(SyncHealth.Aligned, status.Health);
+        Assert.Equal(
+            SyncHealth.MissingLocalRepo,
+            EvaluateCase(modifyRepo: r =>
+            {
+                r.DirectoryExists = false;
+                r.IsValidGitRepo = false;
+            }).Health);
+
+        Assert.Equal(
+            SyncHealth.PendingInit,
+            EvaluateCase(
+                initialized: false,
+                modifyContext: c =>
+                {
+                    c.WorktreeExists = false;
+                    c.BranchExists = false;
+                    c.RemoteBranchExists = false;
+                }).Health);
     }
 
     [Fact]
-    public void Evaluate_ReturnsMissingLocalRepo_WhenDirectoryAbsent()
+    public void Evaluate_BlockingConditions_FollowStrictPriorityOrder()
     {
-        RepoGitState repo = new()
+        FourWayStatus alerted = EvaluateCase(modifyContext: c =>
         {
-            DirectoryExists = false,
-            IsValidGitRepo = false,
-        };
-
-        FourWayStatus status = FourWayStatusEvaluator.Evaluate(
-            CreateProject(initialized: true),
-            @"D:\DEV\Projects\Demo",
-            @"C:\vault\projects\demo",
-            repo,
-            CreateCleanContext(HEAD_SHA),
-            DEVICE_A,
-            isLocalOnlyMode: false);
-
-        Assert.Equal(SyncHealth.MissingLocalRepo, status.Health);
-    }
-
-    [Fact]
-    public void Evaluate_ReturnsPendingInit_WhenNotInitializedAndNoBranchExists()
-    {
-        ContextGitState context = new()
-        {
-            WorktreeExists = false,
-            BranchExists = false,
-            RemoteBranchExists = false,
-        };
-
-        FourWayStatus status = FourWayStatusEvaluator.Evaluate(
-            CreateProject(initialized: false),
-            @"D:\DEV\Projects\Demo",
-            @"C:\vault\projects\demo",
-            CreateCleanRepo(),
-            context,
-            DEVICE_A,
-            isLocalOnlyMode: false);
-
-        Assert.Equal(SyncHealth.PendingInit, status.Health);
-    }
-
-    [Fact]
-    public void Evaluate_ReturnsAlertIntercepted_WhenUnresolvedAlertTargetsCurrentDevice()
-    {
-        ContextGitState context = CreateCleanContext(HEAD_SHA);
-        context.Manifest!.SyncAlerts.Add(new SyncAlert // SAFE: CreateCleanContext 必初始化 Manifest。
-        {
-            Id = "alert-1",
-            Kind = SyncAlertKind.MissingAnchorCommit,
-            TargetDeviceId = DEVICE_A,
-            TargetDeviceName = "Desktop-A",
-            CreatedByDeviceId = "dev-b",
-            CreatedByDeviceName = "Laptop-B",
-            Message = "请回源补推",
-            Resolved = false,
+            c.Manifest!.SyncAlerts.Add(new SyncAlert // SAFE: CreateCleanContext 必初始化 Manifest。
+            {
+                Id = "alert-1",
+                Kind = SyncAlertKind.MissingAnchorCommit,
+                TargetDeviceId = DEVICE_A,
+                TargetDeviceName = "Desktop-A",
+                CreatedByDeviceId = "dev-b",
+                CreatedByDeviceName = "Laptop-B",
+                Message = "请回源补推",
+                Resolved = false,
+            });
         });
+        Assert.Equal(SyncHealth.AlertIntercepted, alerted.Health);
+        Assert.Single(alerted.ActiveAlertsForThisDevice);
 
-        FourWayStatus status = FourWayStatusEvaluator.Evaluate(
-            CreateProject(initialized: true),
-            @"D:\DEV\Projects\Demo",
-            @"C:\vault\projects\demo",
-            CreateCleanRepo(),
-            context,
-            DEVICE_A,
-            isLocalOnlyMode: false);
+        Assert.Equal(
+            SyncHealth.ContextConflict,
+            EvaluateCase(modifyContext: c => c.HasMergeConflict = true).Health);
 
-        Assert.Equal(SyncHealth.AlertIntercepted, status.Health);
-        Assert.Single(status.ActiveAlertsForThisDevice);
+        Assert.Equal(
+            SyncHealth.MissingAnchor,
+            EvaluateCase(
+                anchorSha: OTHER_SHA,
+                modifyRepo: r =>
+                {
+                    r.AnchorExistsLocally = false;
+                    r.AnchorExistsInRemote = false;
+                }).Health);
+
+        Assert.Equal(
+            SyncHealth.BranchMismatch,
+            EvaluateCase(modifyRepo: r => r.Branch = "feature/new").Health);
+
+        Assert.Equal(
+            SyncHealth.RepoDiverged,
+            EvaluateCase(modifyRepo: r =>
+            {
+                r.AheadCount = 2;
+                r.BehindCount = 1;
+            }).Health);
+
+        Assert.Equal(
+            SyncHealth.DirtyConflict,
+            EvaluateCase(modifyRepo: r =>
+            {
+                r.UnstagedCount = 1;
+                r.BehindCount = 1;
+            }).Health);
     }
 
     [Fact]
-    public void Evaluate_ReturnsMissingAnchor_WhenAnchorAbsentInOriginAndLocal()
+    public void Evaluate_SyncDirections_DistinguishBothChangedNeedPushAndNeedPull()
     {
-        RepoGitState repo = CreateCleanRepo();
-        repo.AnchorExistsLocally = false;
-        repo.AnchorExistsInRemote = false;
+        Assert.Equal(
+            SyncHealth.BothChanged,
+            EvaluateCase(modifyContext: c =>
+            {
+                c.HasLocalChanges = true;
+                c.BehindCount = 1;
+            }).Health);
 
-        FourWayStatus status = FourWayStatusEvaluator.Evaluate(
-            CreateProject(initialized: true),
-            @"D:\DEV\Projects\Demo",
-            @"C:\vault\projects\demo",
-            repo,
-            CreateCleanContext(OTHER_SHA),
-            DEVICE_A,
-            isLocalOnlyMode: false);
+        Assert.Equal(
+            SyncHealth.NeedPush,
+            EvaluateCase(modifyContext: c => c.HasLocalChanges = true).Health);
 
-        Assert.Equal(SyncHealth.MissingAnchor, status.Health);
+        Assert.Equal(
+            SyncHealth.NeedPull,
+            EvaluateCase(modifyContext: c => c.BehindCount = 2).Health);
     }
 
-    [Fact]
-    public void Evaluate_ReturnsBranchMismatch_WhenLocalBranchDiffersFromAnchor()
+    private static FourWayStatus EvaluateCase(
+        bool initialized = true,
+        string anchorSha = HEAD_SHA,
+        Action<RepoGitState>? modifyRepo = null,
+        Action<ContextGitState>? modifyContext = null)
     {
-        RepoGitState repo = CreateCleanRepo();
-        repo.Branch = "feature/new";
-
-        FourWayStatus status = FourWayStatusEvaluator.Evaluate(
-            CreateProject(initialized: true),
-            @"D:\DEV\Projects\Demo",
-            @"C:\vault\projects\demo",
-            repo,
-            CreateCleanContext(HEAD_SHA),
-            DEVICE_A,
-            isLocalOnlyMode: false);
-
-        Assert.Equal(SyncHealth.BranchMismatch, status.Health);
-    }
-
-    [Fact]
-    public void Evaluate_ReturnsRepoDiverged_WhenAheadAndBehindBothPositive()
-    {
-        RepoGitState repo = CreateCleanRepo();
-        repo.AheadCount = 2;
-        repo.BehindCount = 1;
-
-        FourWayStatus status = FourWayStatusEvaluator.Evaluate(
-            CreateProject(initialized: true),
-            @"D:\DEV\Projects\Demo",
-            @"C:\vault\projects\demo",
-            repo,
-            CreateCleanContext(HEAD_SHA),
-            DEVICE_A,
-            isLocalOnlyMode: false);
-
-        Assert.Equal(SyncHealth.RepoDiverged, status.Health);
-    }
-
-    [Fact]
-    public void Evaluate_ReturnsDirtyConflict_WhenLocalDirtyAndRemoteAhead()
-    {
-        RepoGitState repo = CreateCleanRepo();
-        repo.UnstagedCount = 1;
-        repo.BehindCount = 1;
-
-        FourWayStatus status = FourWayStatusEvaluator.Evaluate(
-            CreateProject(initialized: true),
-            @"D:\DEV\Projects\Demo",
-            @"C:\vault\projects\demo",
-            repo,
-            CreateCleanContext(HEAD_SHA),
-            DEVICE_A,
-            isLocalOnlyMode: false);
-
-        Assert.Equal(SyncHealth.DirtyConflict, status.Health);
-    }
-
-    [Fact]
-    public void Evaluate_ReturnsBothChanged_WhenLocalAndRemoteContextDiverged()
-    {
-        ContextGitState context = CreateCleanContext(HEAD_SHA);
-        context.HasLocalChanges = true;
-        context.BehindCount = 1;
-
-        FourWayStatus status = FourWayStatusEvaluator.Evaluate(
-            CreateProject(initialized: true),
-            @"D:\DEV\Projects\Demo",
-            @"C:\vault\projects\demo",
-            CreateCleanRepo(),
-            context,
-            DEVICE_A,
-            isLocalOnlyMode: false);
-
-        Assert.Equal(SyncHealth.BothChanged, status.Health);
-    }
-
-    [Fact]
-    public void Evaluate_ReturnsNeedPush_WhenOnlyContextChangedWithoutCodeChanges()
-    {
-        ContextGitState context = CreateCleanContext(HEAD_SHA);
-        context.HasLocalChanges = true;
-
-        FourWayStatus status = FourWayStatusEvaluator.Evaluate(
-            CreateProject(initialized: true),
-            @"D:\DEV\Projects\Demo",
-            @"C:\vault\projects\demo",
-            CreateCleanRepo(),
-            context,
-            DEVICE_A,
-            isLocalOnlyMode: false);
-
-        Assert.Equal(SyncHealth.NeedPush, status.Health);
-    }
-
-    [Fact]
-    public void Evaluate_ReturnsNeedPull_WhenRemoteContextAheadAndLocalClean()
-    {
-        ContextGitState context = CreateCleanContext(HEAD_SHA);
-        context.BehindCount = 2;
-
-        FourWayStatus status = FourWayStatusEvaluator.Evaluate(
-            CreateProject(initialized: true),
-            @"D:\DEV\Projects\Demo",
-            @"C:\vault\projects\demo",
-            CreateCleanRepo(),
-            context,
-            DEVICE_A,
-            isLocalOnlyMode: false);
-
-        Assert.Equal(SyncHealth.NeedPull, status.Health);
-    }
-
-    [Fact]
-    public void Evaluate_ReturnsContextConflict_WhenMergeConflictActive()
-    {
-        ContextGitState context = CreateCleanContext(HEAD_SHA);
-        context.HasMergeConflict = true;
-
-        FourWayStatus status = FourWayStatusEvaluator.Evaluate(
-            CreateProject(initialized: true),
-            @"D:\DEV\Projects\Demo",
-            @"C:\vault\projects\demo",
-            CreateCleanRepo(),
-            context,
-            DEVICE_A,
-            isLocalOnlyMode: false);
-
-        Assert.Equal(SyncHealth.ContextConflict, status.Health);
-    }
-
-    private static ManagedProjectEntry CreateProject(bool initialized)
-    {
-        return new ManagedProjectEntry
+        ManagedProjectEntry project = new()
         {
             Id = "demo-123456",
             RelPath = "Projects/Demo",
@@ -256,11 +125,7 @@ public sealed class FourWayStatusEvaluatorTests
             RepoUrl = "https://example.com/demo.git",
             Initialized = initialized,
         };
-    }
-
-    private static RepoGitState CreateCleanRepo()
-    {
-        return new RepoGitState
+        RepoGitState repo = new()
         {
             DirectoryExists = true,
             IsValidGitRepo = true,
@@ -270,16 +135,10 @@ public sealed class FourWayStatusEvaluatorTests
             ShortSha = HEAD_SHA[..7],
             HasUpstream = true,
             UpstreamRef = "origin/main",
-            AheadCount = 0,
-            BehindCount = 0,
             AnchorExistsLocally = true,
             AnchorExistsInRemote = true,
         };
-    }
-
-    private static ContextGitState CreateCleanContext(string anchorSha)
-    {
-        return new ContextGitState
+        ContextGitState context = new()
         {
             WorktreeExists = true,
             BranchExists = true,
@@ -299,5 +158,17 @@ public sealed class FourWayStatusEvaluatorTests
                 },
             },
         };
+
+        modifyRepo?.Invoke(repo);
+        modifyContext?.Invoke(context);
+
+        return FourWayStatusEvaluator.Evaluate(
+            project,
+            @"D:\DEV\Projects\Demo",
+            @"C:\vault\projects\demo",
+            repo,
+            context,
+            DEVICE_A,
+            isLocalOnlyMode: false);
     }
 }

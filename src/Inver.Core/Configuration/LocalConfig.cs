@@ -121,6 +121,33 @@ public enum AgentKind
 }
 
 /// <summary>
+/// 统一解析命令行与配置中的 AI Agent 别名（<c>agy</c> / <c>antigravity</c> / <c>gemini</c> / <c>claude</c> / <c>codex</c>）。
+/// </summary>
+public static class AgentKindParser
+{
+    /// <summary>
+    /// 将用户输入别名规范化为 <see cref="AgentKind"/>，不合法时抛出 <see cref="ArgumentException"/>。
+    /// </summary>
+    /// <param name="alias">Agent 命令行别名。</param>
+    /// <returns>对应的枚举值。</returns>
+    public static AgentKind ParseAlias(string alias)
+    {
+        if (string.IsNullOrWhiteSpace(alias))
+        {
+            throw new ArgumentException("Agent 名称不能为空。", nameof(alias));
+        }
+
+        return alias.Trim().ToLowerInvariant() switch
+        {
+            "agy" or "antigravity" or "gemini" => AgentKind.Antigravity,
+            "claude" or "claudecode" or "claude-code" => AgentKind.ClaudeCode,
+            "codex" => AgentKind.Codex,
+            _ => throw new ArgumentException($"不支持的 Agent 名称: {alias}（支持 agy/antigravity、claude、codex）", nameof(alias)),
+        };
+    }
+}
+
+/// <summary>
 /// 启动 AI Agent 时自动拉起 TUI 窗口的策略。
 /// </summary>
 public enum AutoLaunchTuiMode

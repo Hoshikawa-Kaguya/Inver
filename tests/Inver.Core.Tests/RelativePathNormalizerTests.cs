@@ -49,6 +49,19 @@ public sealed class RelativePathNormalizerTests
     }
 
     [Fact]
+    public void ToRelativePath_And_ResolveLocalPath_SupportDriveOrFilesystemRoot()
+    {
+        string driveRoot = OperatingSystem.IsWindows() ? @"C:\" : "/";
+        string childPath = Path.Combine(driveRoot, "Projects", "Demo");
+
+        string relative = RelativePathNormalizer.ToRelativePath(driveRoot, childPath);
+        string resolved = RelativePathNormalizer.ResolveLocalPath(driveRoot, relative);
+
+        Assert.Equal("Projects/Demo", relative);
+        Assert.Equal(Path.GetFullPath(childPath), resolved, OperatingSystem.IsWindows());
+    }
+
+    [Fact]
     public void ProjectIdGenerator_IsDeterministicAcrossCasingAndProducesOrphanBranch()
     {
         string idLower = ProjectIdGenerator.Generate("projects/tool/procmaid");

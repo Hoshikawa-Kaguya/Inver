@@ -16,9 +16,6 @@ public static class ExternalContextImporter
 {
     private const string IMPORTED_SUBDIR = "imported";
     private const int BINARY_SNIFF_BYTES = 512;
-    private const long MAX_SECRET_SCAN_TEXT_BYTES = 4L * 1024L * 1024L;
-
-    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private static readonly FrozenSet<string> IgnoredDirNames = new[]
     {
@@ -366,7 +363,17 @@ public static class ExternalContextImporter
             cancellationToken.ThrowIfCancellationRequested();
             string current = pending.Pop();
 
-            foreach (string subDir in Directory.EnumerateDirectories(current).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+            IEnumerable<string> subDirs;
+            try
+            {
+                subDirs = Directory.EnumerateDirectories(current);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                continue;
+            }
+
+            foreach (string subDir in subDirs.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
             {
                 string name = Path.GetFileName(subDir);
                 if (IgnoredDirNames.Contains(name))
@@ -374,8 +381,15 @@ public static class ExternalContextImporter
                     continue;
                 }
 
-                FileAttributes attrs = File.GetAttributes(subDir);
-                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                try
+                {
+                    FileAttributes attrs = File.GetAttributes(subDir);
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    {
+                        continue;
+                    }
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
                 {
                     continue;
                 }
@@ -383,7 +397,17 @@ public static class ExternalContextImporter
                 pending.Push(subDir);
             }
 
-            foreach (string file in Directory.EnumerateFiles(current).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+            IEnumerable<string> files;
+            try
+            {
+                files = Directory.EnumerateFiles(current);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                continue;
+            }
+
+            foreach (string file in files.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
             {
                 string fileName = Path.GetFileName(file);
                 if (IgnoredFileNames.Contains(fileName))
@@ -425,7 +449,7 @@ public static class ExternalContextImporter
         }
 
         bool isLikelyBinary = IsLikelyBinaryFile(fullPath);
-        if (!isLikelyBinary && leakScanner is not null && sizeBytes <= MAX_SECRET_SCAN_TEXT_BYTES)
+        if (!isLikelyBinary && leakScanner is not null && sizeBytes <= limits.MaxEvidenceFileBytes)
         {
             IReadOnlyList<SecretLeakFinding> leaks = await leakScanner.ScanFileAsync(
                 fullPath,
@@ -654,7 +678,7 @@ public static class ExternalContextImporter
     {
         string statePath = Path.Combine(worktreePath, ContextSpaceLayout.STATE_FILE_NAME);
         string existing = File.Exists(statePath)
-            ? await File.ReadAllTextAsync(statePath, Utf8NoBom, cancellationToken)
+            ? await File.ReadAllTextAsync(statePath, InverFileStore.Utf8NoBom, cancellationToken)
             : string.Empty;
 
         StringBuilder sb = new(existing.TrimEnd());
@@ -672,6 +696,6 @@ public static class ExternalContextImporter
             sb.Append(CultureInfo.InvariantCulture, $"- Entry doc: `{notePath}`\n");
         }
 
-        await File.WriteAllTextAsync(statePath, sb.ToString(), Utf8NoBom, cancellationToken);
+        await File.WriteAllTextAsync(statePath, sb.ToString(), InverFileStore.Utf8NoBom, cancellationToken);
     }
 }

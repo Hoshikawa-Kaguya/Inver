@@ -101,7 +101,7 @@ public static class RelativePathNormalizer
         }
 
         string fullTarget = NormalizeRootPath(trimmedInput);
-        string rootWithSeparator = fullRoot + Path.DirectorySeparatorChar;
+        string rootWithSeparator = EnsureTrailingSeparator(fullRoot);
         if (!fullTarget.StartsWith(rootWithSeparator, PathComparison))
         {
             throw new ArgumentException(
@@ -132,7 +132,7 @@ public static class RelativePathNormalizer
         }
 
         string fullCombined = NormalizeRootPath(combined);
-        string rootWithSeparator = fullRoot + Path.DirectorySeparatorChar;
+        string rootWithSeparator = EnsureTrailingSeparator(fullRoot);
         if (!fullCombined.StartsWith(rootWithSeparator, PathComparison))
         {
             throw new InvalidOperationException($"路径解析越出了开发根目录边界: {normalizedRelativePath}");
@@ -170,4 +170,9 @@ public static class RelativePathNormalizer
 
         return fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
     }
+
+    private static string EnsureTrailingSeparator(string normalizedRoot) =>
+        normalizedRoot.EndsWith(Path.DirectorySeparatorChar)
+            ? normalizedRoot
+            : normalizedRoot + Path.DirectorySeparatorChar;
 }

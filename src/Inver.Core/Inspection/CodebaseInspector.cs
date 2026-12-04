@@ -1,5 +1,4 @@
 using System.Collections.Frozen;
-using System.Text;
 using Inver.Core.Configuration;
 using Inver.Core.Localization;
 
@@ -31,6 +30,7 @@ public static class CodebaseInspector
     public const int LOW_CLARITY_SCORE_THRESHOLD = 60;
 
     private const int BINARY_SNIFF_BYTES = 512;
+    private const int READ_BUFFER_BYTES = 8_192;
     private const long MAX_SCANNABLE_SOURCE_FILE_BYTES = 8L * 1024L * 1024L;
     private const int MAX_ROOT_SAMPLE_ENTRIES = 40;
     private const int MAX_LANGUAGE_BREAKDOWN_ITEMS = 8;
@@ -321,27 +321,12 @@ public static class CodebaseInspector
             return;
         }
 
-        long fileLength;
-        try
-        {
-            fileLength = new FileInfo(filePath).Length;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        int loc = TryCountNonBinaryEffectiveLines(filePath, acc.ReadBuffer);
+        if (loc < 0)
         {
             return;
         }
 
-        if (fileLength <= 0 || fileLength > MAX_SCANNABLE_SOURCE_FILE_BYTES)
-        {
-            return;
-        }
-
-        if (IsLikelyBinaryFile(filePath))
-        {
-            return;
-        }
-
-        int loc = CountEffectiveLines(filePath);
         acc.SourceFileCount++;
         acc.TotalLoc += loc;
         if (loc > LARGE_FILE_LOC_THRESHOLD)
@@ -359,42 +344,79 @@ public static class CodebaseInspector
         bucket.LinesOfCode += loc;
     }
 
-    private static bool IsLikelyBinaryFile(string filePath)
+    // 单次打开流并复用字节缓冲：前 512 字节嗅探 NUL 排除二进制，同流统计非空行以避免逐行分配字符串。
+    private static int TryCountNonBinaryEffectiveLines(string filePath, byte[] buffer)
     {
         try
         {
             using FileStream stream = File.OpenRead(filePath);
-            Span<byte> sniff = stackalloc byte[BINARY_SNIFF_BYTES];
-            int read = stream.Read(sniff);
-            return sniff[..read].IndexOf((byte)0) >= 0;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return true;
-        }
-    }
-
-    private static int CountEffectiveLines(string filePath)
-    {
-        try
-        {
-            int count = 0;
-            using FileStream stream = File.OpenRead(filePath);
-            using StreamReader reader = new(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-
-            while (reader.ReadLine() is string line)
+            long fileLength = stream.Length;
+            if (fileLength <= 0 || fileLength > MAX_SCANNABLE_SOURCE_FILE_BYTES)
             {
-                if (!string.IsNullOrWhiteSpace(line))
+                return -1;
+            }
+
+            int lines = 0;
+            bool lineHasContent = false;
+            int totalRead = 0;
+
+            int bytesRead;
+            while ((bytesRead = stream.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                int offset = 0;
+                if (totalRead == 0)
                 {
-                    count++;
+                    int sniffLen = Math.Min(bytesRead, BINARY_SNIFF_BYTES);
+                    if (buffer.AsSpan(0, sniffLen).IndexOf((byte)0) >= 0)
+                    {
+                        return -1;
+                    }
+
+                    // 跳过文件开头的 UTF-8 BOM，避免纯空 BOM 行被误计为有效代码行。
+                    if (bytesRead >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF)
+                    {
+                        offset = 3;
+                    }
+                }
+                else if (totalRead < BINARY_SNIFF_BYTES)
+                {
+                    int remainingSniff = Math.Min(bytesRead, BINARY_SNIFF_BYTES - totalRead);
+                    if (buffer.AsSpan(0, remainingSniff).IndexOf((byte)0) >= 0)
+                    {
+                        return -1;
+                    }
+                }
+
+                totalRead += bytesRead;
+
+                for (int index = offset; index < bytesRead; index++)
+                {
+                    byte b = buffer[index];
+                    if (b == (byte)'\n')
+                    {
+                        if (lineHasContent)
+                        {
+                            lines++;
+                            lineHasContent = false;
+                        }
+                    }
+                    else if (b > (byte)' ')
+                    {
+                        lineHasContent = true;
+                    }
                 }
             }
 
-            return count;
+            if (lineHasContent)
+            {
+                lines++;
+            }
+
+            return lines;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return 0;
+            return -1;
         }
     }
 
@@ -566,5 +588,7 @@ public static class CodebaseInspector
         public List<string> SampleRootEntries { get; } = [];
 
         public Dictionary<string, LanguageBucket> ByLanguage { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public byte[] ReadBuffer { get; } = new byte[READ_BUFFER_BYTES];
     }
 }

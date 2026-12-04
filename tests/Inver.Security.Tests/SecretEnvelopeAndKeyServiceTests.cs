@@ -112,6 +112,12 @@ public sealed class SecretEnvelopeAndKeyServiceTests : IDisposable
         await fallbackStore.DeleteVdkAsync(fallbackVaultId);
         Assert.Null(await fallbackStore.TryLoadVdkAsync(fallbackVaultId));
 
+        // 损坏的降级密钥文件应安全返回 null，而非抛出未处理 FormatException。
+        string corruptedPath = Path.Combine(_tempDir, $"{fallbackVaultId}.vdk.key");
+        await File.WriteAllTextAsync(corruptedPath, "not-valid-base64!!!");
+        Assert.Null(await fallbackStore.TryLoadVdkAsync(fallbackVaultId));
+        File.Delete(corruptedPath);
+
         // 在 Windows 环境下顺带验证原生 Windows Credential Manager 写/读/删闭环，并确保测试后彻底清理。
         if (OperatingSystem.IsWindows())
         {

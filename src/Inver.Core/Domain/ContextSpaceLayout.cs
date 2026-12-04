@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using Inver.Core.Configuration;
 using Inver.Core.Paths;
@@ -62,8 +61,6 @@ public static class ContextSpaceLayout
 
     private const string GITKEEP_FILE_NAME = ".gitkeep";
 
-    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
-
     private static readonly string[] TrackedSubDirectories =
     [
         PLANS_DIR_NAME,
@@ -109,7 +106,7 @@ public static class ContextSpaceLayout
             string gitkeepPath = Path.Combine(fullDir, GITKEEP_FILE_NAME);
             if (!File.Exists(gitkeepPath))
             {
-                await File.WriteAllTextAsync(gitkeepPath, string.Empty, Utf8NoBom, cancellationToken);
+                await File.WriteAllTextAsync(gitkeepPath, string.Empty, InverFileStore.Utf8NoBom, cancellationToken);
             }
         }
 
@@ -119,13 +116,13 @@ public static class ContextSpaceLayout
         }
 
         string gitignorePath = Path.Combine(worktreePath, GITIGNORE_FILE_NAME);
-        await File.WriteAllTextAsync(gitignorePath, DEFAULT_GITIGNORE_CONTENT, Utf8NoBom, cancellationToken);
+        await File.WriteAllTextAsync(gitignorePath, DEFAULT_GITIGNORE_CONTENT, InverFileStore.Utf8NoBom, cancellationToken);
 
         string statePath = Path.Combine(worktreePath, STATE_FILE_NAME);
         if (!File.Exists(statePath) || initialStateMarkdown is not null)
         {
             string content = initialStateMarkdown ?? BuildBlankStateMarkdown(displayName, manifest.RelPath);
-            await File.WriteAllTextAsync(statePath, content, Utf8NoBom, cancellationToken);
+            await File.WriteAllTextAsync(statePath, content, InverFileStore.Utf8NoBom, cancellationToken);
         }
 
         await SaveManifestAsync(worktreePath, manifest, cancellationToken);
@@ -147,7 +144,7 @@ public static class ContextSpaceLayout
             return null;
         }
 
-        string json = await File.ReadAllTextAsync(manifestPath, Utf8NoBom, cancellationToken);
+        string json = await File.ReadAllTextAsync(manifestPath, InverFileStore.Utf8NoBom, cancellationToken);
         return JsonSerializer.Deserialize<ProjectManifest>(json, InverJsonOptions.Default);
     }
 
@@ -157,30 +154,14 @@ public static class ContextSpaceLayout
     /// <param name="worktreePath">工程上下文工作树根目录。</param>
     /// <param name="manifest">待写入清单。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    public static async Task SaveManifestAsync(
+    public static Task SaveManifestAsync(
         string worktreePath,
         ProjectManifest manifest,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(manifest);
-        Directory.CreateDirectory(worktreePath);
-
         string manifestPath = Path.Combine(worktreePath, MANIFEST_FILE_NAME);
-        string tempPath = $"{manifestPath}.{Guid.NewGuid():N}.tmp";
-        string json = JsonSerializer.Serialize(manifest, InverJsonOptions.Default) + "\n";
-
-        try
-        {
-            await File.WriteAllTextAsync(tempPath, json, Utf8NoBom, cancellationToken);
-            File.Move(tempPath, manifestPath, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(tempPath))
-            {
-                File.Delete(tempPath);
-            }
-        }
+        return InverFileStore.WriteJsonAtomicAsync(manifestPath, manifest, cancellationToken);
     }
 
     /// <summary>

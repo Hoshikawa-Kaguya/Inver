@@ -95,6 +95,23 @@ public sealed class ProjectSecretManagerAndLeakScannerTests : IDisposable
             Assert.DoesNotContain(fakeGitHubToken, finding.MaskedPreview, StringComparison.Ordinal);
             Assert.DoesNotContain(fakeAwsKey, finding.MaskedPreview, StringComparison.Ordinal);
         }
+
+        // 超过 2 MiB 的大文本文件不得静默跳过防泄漏扫描。
+        string largeLogPath = Path.Combine(worktree, ContextSpaceLayout.NOTES_DIR_NAME, "large-2mb.log");
+        string paddingLine = new string('x', 1023) + "\n";
+        await using (StreamWriter writer = new(largeLogPath, append: false, Utf8NoBom))
+        {
+            for (int lineIdx = 0; lineIdx < 2300; lineIdx++)
+            {
+                await writer.WriteAsync(paddingLine);
+            }
+
+            await writer.WriteLineAsync($"leaked_at_tail={fakeGitHubToken}");
+        }
+
+        Assert.True(new FileInfo(largeLogPath).Length > 2L * 1024L * 1024L);
+        IReadOnlyList<SecretLeakFinding> largeFindings = await scanner.ScanFileAsync(largeLogPath, "notes/large-2mb.log");
+        Assert.Contains(largeFindings, f => f.RuleName == "GitHubToken" && f.LineNumber == 2301);
     }
 
     public void Dispose()

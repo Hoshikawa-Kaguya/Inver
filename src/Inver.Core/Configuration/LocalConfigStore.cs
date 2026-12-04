@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 
 namespace Inver.Core.Configuration;
@@ -16,7 +15,6 @@ public sealed class LocalConfigStore
     private const string APP_DIR_NAME = "inver";
     private const string CONFIG_FILE_NAME = "config.json";
     private const string DEFAULT_VAULT_DIR_NAME = "vault";
-    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly string _configPath;
 
@@ -77,7 +75,7 @@ public sealed class LocalConfigStore
             return null;
         }
 
-        string json = await File.ReadAllTextAsync(_configPath, Utf8NoBom, cancellationToken);
+        string json = await File.ReadAllTextAsync(_configPath, InverFileStore.Utf8NoBom, cancellationToken);
         LocalConfig? config = JsonSerializer.Deserialize<LocalConfig>(json, InverJsonOptions.Default);
         if (config is null)
         {
@@ -92,31 +90,10 @@ public sealed class LocalConfigStore
     /// </summary>
     /// <param name="config">要持久化的配置对象。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    public async Task SaveAsync(LocalConfig config, CancellationToken cancellationToken = default)
+    public Task SaveAsync(LocalConfig config, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(config);
-
-        string? directory = Path.GetDirectoryName(_configPath);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        string json = JsonSerializer.Serialize(config, InverJsonOptions.Default) + "\n";
-        string tempPath = $"{_configPath}.{Guid.NewGuid():N}.tmp";
-
-        try
-        {
-            await File.WriteAllTextAsync(tempPath, json, Utf8NoBom, cancellationToken);
-            File.Move(tempPath, _configPath, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(tempPath))
-            {
-                File.Delete(tempPath);
-            }
-        }
+        return InverFileStore.WriteJsonAtomicAsync(_configPath, config, cancellationToken);
     }
 
     private static string GetDefaultAppDirectory()

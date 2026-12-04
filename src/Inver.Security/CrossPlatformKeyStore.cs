@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Text;
+using System.Security.Cryptography;
+using Inver.Core.Configuration;
 
 namespace Inver.Security;
 
@@ -189,8 +190,21 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
             return null;
         }
 
-        byte[] decoded = Convert.FromBase64String(trimmed);
-        return decoded.Length == SecretEnvelope.VDK_BYTE_LENGTH ? decoded : null;
+        Span<byte> decoded = stackalloc byte[SecretEnvelope.VDK_BYTE_LENGTH];
+        try
+        {
+            if (!Convert.TryFromBase64String(trimmed, decoded, out int bytesWritten)
+                || bytesWritten != SecretEnvelope.VDK_BYTE_LENGTH)
+            {
+                return null;
+            }
+
+            return decoded.ToArray();
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(decoded);
+        }
     }
 
     private interface IKeyStoreBackend
@@ -254,10 +268,13 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
 
         public async Task SaveAsync(string vaultId, byte[] vdk, CancellationToken cancellationToken)
         {
+            // 通过 security -i 标准输入传入凭据，避免将 VDK 暴露在进程命令行参数（ps / 审计日志）中。
+            string escapedVaultId = vaultId.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal);
+            string stdinScript = $"add-generic-password -U -s \"{SERVICE_NAME}\" -a \"{escapedVaultId}\" -w \"{Convert.ToBase64String(vdk)}\"\n";
             (int exitCode, _) = await RunToolAsync(
                 "security",
-                ["add-generic-password", "-U", "-s", SERVICE_NAME, "-a", vaultId, "-w", Convert.ToBase64String(vdk)],
-                standardInput: null,
+                ["-i"],
+                standardInput: stdinScript,
                 cancellationToken);
             if (exitCode != 0)
             {
@@ -320,7 +337,6 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
 
     private sealed class FallbackFileBackend : IKeyStoreBackend
     {
-        private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
         private readonly string _vaultRoot;
 
         public FallbackFileBackend(string vaultRoot)
@@ -344,7 +360,7 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
                 return null;
             }
 
-            string text = await File.ReadAllTextAsync(path, Utf8NoBom, cancellationToken);
+            string text = await File.ReadAllTextAsync(path, InverFileStore.Utf8NoBom, cancellationToken);
             return DecodeVdkBase64(text);
         }
 
@@ -352,7 +368,29 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
         {
             Directory.CreateDirectory(_vaultRoot);
             string path = GetFilePath(vaultId);
-            await File.WriteAllTextAsync(path, Convert.ToBase64String(vdk) + "\n", Utf8NoBom, cancellationToken);
+            byte[] encoded = InverFileStore.Utf8NoBom.GetBytes(Convert.ToBase64String(vdk) + "\n");
+            try
+            {
+                FileStreamOptions options = new()
+                {
+                    Mode = FileMode.Create,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                    Options = FileOptions.Asynchronous,
+                };
+                if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+                {
+                    options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                }
+
+                await using FileStream stream = new(path, options);
+                await stream.WriteAsync(encoded, cancellationToken);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(encoded);
+            }
+
             RestrictFilePermissions(path);
         }
 
