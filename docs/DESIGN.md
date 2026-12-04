@@ -182,7 +182,8 @@ sequenceDiagram
 ├── repo.git/                             # 裸仓 (bare repository)，关联可选 Vault Remote
 ├── locks/                                # 本机跨进程工程级写锁，保障 TUI 与 MCP 并发安全
 └── worktrees/
-    ├── _meta/                            # worktree -> 分支 meta
+    ├── _meta/                            # worktree -> 默认主分支 meta
+    │   ├── README.md                     # 基准库说明首页
     │   ├── registry.json                 # 跨设备共享的受管工程注册表（仅相对路径）
     │   └── vault.meta.json               # 基准库格式版本与 VDK 加密头
     └── projects/
@@ -190,7 +191,8 @@ sequenceDiagram
             └── ...                       # 该工程的规范化工程上下文（见第 3 节）
 ```
 
-- **分支隔离**：每新增一个**受管工程**，Inver 为其分配稳定短 ID（如基于相对路径规范化生成的 `slug-hash4`）并创建独立孤儿分支 `ctx/<project-id>`，提交历史彼此完全独立。
+- **分支隔离**：每新增一个**受管工程**，Inver 为其分配稳定短 ID（如基于相对路径规范化生成的 `slug-hash6`）并创建独立孤儿分支 `ctx/<project-id>`，提交历史彼此完全独立。
+- **默认主分支（`meta`）**：基准库不创建 `main` 或 `master` 分支，本地裸仓直接以 `meta` 为默认 `HEAD` 分支并在其中维护 `README.md`、`registry.json` 与 `vault.meta.json`。首次推送 `meta` 时，自动识别首个推送分支的平台（如 GitHub）会自动将 `meta` 设为默认分支；若自托管平台（如部分 Gitea/GitLab 配置）仍将空仓 `HEAD` 留在未创建的分支上，`inver setup` 会通过 `ls-remote --symref` 检测并明确提示在平台设置中将默认分支切换为 `meta`。
 - **跨平台路径标准化**：`registry.json` 中的工程相对路径一律以 POSIX 正斜杠 `/` 存储（例如 `Projects/Tool/ProcMaid`），运行时与本机 `devRoot` 动态拼接并转换为当前操作系统路径分隔符。
 
 ### 2.2 配置分层（跨设备共享 vs 本机独有）
@@ -199,7 +201,7 @@ sequenceDiagram
 |---|---|---|---|
 | `registry.json` | 基准库 `meta` 分支 | 跨设备同步 | `schemaVersion`、`projects[]`（`id`、`relPath`、`displayName`、`repoUrl`、`branch`、`initialized`、`createdAt`、`archived`） |
 | `vault.meta.json` | 基准库 `meta` 分支 | 跨设备同步 | `schemaVersion`、`vaultId`、`encryptionEnabled`、`kdfParams`（Argon2id 参数与盐）、`wrappedVdk`、`recoveryWrappedVdk` |
-| `config.json` | Windows `%APPDATA%\inver\config.json`<br>Linux/macOS `~/.config/inver/config.json` | 仅本机 | `deviceId`、`deviceName`、`language`（`auto` / `zhCn` / `enUs`）、`devRoot`、`vaultPath`、`vaultRemote`（可空）、`mode`（`synced` / `local`）、`defaultAgent`、`autoLaunchTui`（`always` / `on-attention` / `off`）、`scanMaxDepth`、`enabledProjects`（可选单机过滤）、`limits`（文件体积与体检阈值覆盖） |
+| `config.json` | Windows `%APPDATA%\inver\config.json`<br>Linux/macOS `~/.config/inver/config.json` | 仅本机 | `deviceId`、`deviceName`、`language`（`auto` / `zh-CN` / `en-US` 等）、`devRoot`、`vaultPath`、`vaultRemote`（可空）、`mode`（`synced` / `local`）、`defaultAgent`、`autoLaunchTui`（`always` / `onAttention` / `off`）、`scanMaxDepth`、`enabledProjects`（可选单机过滤）、`limits`（文件体积与体检阈值覆盖） |
 
 ---
 
@@ -467,21 +469,25 @@ Inver 通过统一驱动抽象封装本机已安装的三款主流 Agent CLI，�
 
 ### 9.2 CLI 子命令总表
 
+完整命令语法、全部可选参数、环境变量与示例见 [docs/CLI_MANUAL.md](./CLI_MANUAL.md)。
+
 | 命令 | 用途 |
 |---|---|
-| `inver [--focus <project>]` | 启动 Terminal.Gui v2 交互式主界面（可选直接聚焦到指定受管工程） |
-| `inver setup` | 交互引导初始化本机配置、基准库（远端或纯本地）、加密主口令并扫描纳管已有工程 |
-| `inver scan` | 扫描**开发根目录**下尚未纳管的 Git 仓库并支持交互勾选批量纳管 |
-| `inver project add\|remove\|blank\|clone <rel-path>` | 增删受管工程、为零 Token 新工程创建空白骨架，或按注册表 `repoUrl` 一键克隆缺失工程 |
-| `inver status [project]` | 输出全部或指定受管工程的四方状态汇总（支持 `--json`） |
-| `inver sync [project]` | 智能判定并执行安全的双向对齐（遇冲突或阻断明确报错与指引） |
-| `inver pull [project]` | 拉取基准远端并协同快进对齐本地代码仓与上下文 |
-| `inver push [project]` | 校验前置条件后刷新锚点、加密凭据并推送工程上下文（纯本地模式下为创建本地检查点） |
-| `inver init <rel-path>` | 执行本地静态体检、风险预警与托管无头 Agent 问答初始化 |
-| `inver import <rel-path> --from <dir>` | 通用外部文档目录预分类与安全导入（支持 `--fast` 或无头 Agent 整理） |
-| `inver secret list\|add\|edit\|rm\|unlock\|passwd\|recovery` | 管理加密凭据、解锁本机密钥链、轮换主口令或导出应急恢复密钥 |
-| `inver rules status\|inject\|eject [--agent agy\|claude\|codex\|all] [--lang zh\|en]` | 管理多 Agent 中英文全局规则标记块与 MCP 配置的挂载与无痕卸载 |
-| `inver doctor` | 检查 `git`、密钥链/退路状态、已装 Agent CLI 及挂载健康度 |
+| `inver [--lang <code>] [--focus <project>]` / `inver tui` | 启动 Terminal.Gui v2 交互式主界面（可选直接聚焦到指定受管工程） |
+| `inver setup` | 幂等初始化或更新本机配置与基准库（支持远端同步或 `--local` 纯本地模式，自动适配 SHA-1/SHA-256 仓库） |
+| `inver doctor` | 检查 `git`、本机配置、密钥链/退路状态、已装 Agent CLI 及规则挂载健康度 |
+| `inver scan [--depth <n>]` | 扫描**开发根目录**下的 Git 仓库并标示已纳管与未纳管状态 |
+| `inver project add\|blank\|clone <path-or-id>` | 纳管新工程、为零 Token 新工程创建空白骨架，或按注册表 `repoUrl` 在新设备克隆缺失工程 |
+| `inver init <target>` | 执行本地零 Token 静态体检、三级风险预警与托管无头 Agent 问答初始化 |
+| `inver import <target> --from <dir>` | 通用外部文档目录预分类、防泄漏安全快速导入（`--fast`）或无头 Agent 语义整理 |
+| `inver status [project] [--fetch] [--json]` | 输出全部或指定受管工程的四方状态汇总 |
+| `inver pull [project] [--skip-code]` | 拉取基准远端并协同快进对齐本地代码仓、上下文与加密凭据 |
+| `inver push [project]` | 校验过期证据与防泄漏后刷新锚点并推送工程上下文（纯本地模式下为创建本地检查点） |
+| `inver sync [project]` | 按四方同步状态机智能判定并执行安全双向对齐 |
+| `inver alert list\|record` | 查看未决跨机同步告警，或为缺失代码锚点记录跨机告警 |
+| `inver conflict list\|resolve\|assist` | 查看上下文冲突、按 `--ours`/`--theirs` 解决冲突，或启动无头 Agent 协助 |
+| `inver secret init\|unlock\|passwd\|list\|add\|rm` | 启用 E2EE 加密、解锁本机密钥链、轮换主口令及管理加密凭据 |
+| `inver rules status\|inject\|eject [--agent <alias\|all>] [--lang <code>]` | 管理多 Agent 全局规则标记块（支持跨语言原地切换）与 MCP 配置挂载/无痕卸载 |
 | `inver mcp` | 启动标准 stdio MCP Server（由各 AI Agent 自动拉起） |
 
 ### 9.3 跨平台分发与一键安装脚本

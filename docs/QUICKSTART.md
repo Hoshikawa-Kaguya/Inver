@@ -2,14 +2,14 @@
 
 **Inver** 是一款跨平台（Windows / Linux / macOS）、多 AI Agent（Antigravity / Claude Code / Codex）工程上下文同步与版本治理工具，由单一自包含 .NET 10 可执行文件提供 **CLI + Terminal.Gui v2 TUI + 内置 stdio MCP Server**。
 
-详细领域术语与完整架构设计见 [GLOSSARY.md](../GLOSSARY.md) 与 [docs/DESIGN.md](./DESIGN.md)。
+详细命令行参数与日常操作见 [docs/CLI_MANUAL.md](./CLI_MANUAL.md)；领域术语与完整架构设计见 [GLOSSARY.md](../GLOSSARY.md) 与 [docs/DESIGN.md](./DESIGN.md)。
 
 ---
 
 ## 核心特性
 
-- **零代码仓库侵入 + 独立孤儿分支隔离**：所有工程上下文存放在独立 Git 基准库中，每个受管工程对应一条完全隔离的孤儿分支（`ctx/<project-id>`），绝不在代码仓内残留未跟踪目录或修改 `.gitignore`。
-- **支持自定义 Git 远端与纯本地保密模式**：既可接入任意私有 Git 远端（GitHub / GitLab / Gitea / 自建 SSH）跨设备同步，也可零远端运行纯本地版本快照与 E2EE 凭据管理。
+- **零代码仓库侵入 + 独立孤儿分支隔离**：所有工程上下文存放在独立 Git 基准库中，默认主分支为 `meta`（维护 `README.md`、`registry.json` 与 `vault.meta.json`，不创建 `main`/`master`），每个受管工程对应一条完全隔离的孤儿分支（`ctx/<project-id>`），绝不在代码仓内残留未跟踪目录或修改 `.gitignore`。
+- **支持自定义基准远端与纯本地保密模式**：既可接入任意私有基准远端（GitHub / GitLab / Gitea / 自建 SSH，自动适配 SHA-1 与 SHA-256 仓库）跨设备同步，也可零远端运行纯本地版本快照与 E2EE 凭据管理。
 - **四方同步状态机与跨机 Sync Alert**：同步前联检本机代码、代码远端、本机上下文与基准远端；遇漏 `git push` 时可跨机记账告警，回到源设备第一时间拦截提醒并在补推后自动消警。
 - **端到端加密凭据（E2EE）与明文防泄漏拦截**：Argon2id + AES-256-GCM 信封加密（绑定工程 ID 与路径 AAD），对接各系统密钥链及无头退路；文档写入与推送前强制扫描拦截明文密钥。
 - **内置 13 项治理工具的 stdio MCP Server**：提供低 Token `inver_bootstrap`、定向读取、阶段生命周期与活跃证据收尾硬约束；并支持在启动 Agent 时按单实例 IPC 自动聚焦或拉起独立 Inver TUI 窗口。
@@ -61,13 +61,13 @@ dotnet publish src/Inver.App/Inver.App.csproj -c Release -r osx-arm64 --self-con
 ## 快速上手
 
 ```powershell
-# 1. 初始化本机配置与基准库（可省略 --remote 启用纯本地模式）
-inver setup --dev-root D:\DEV --remote git@host:user/inver-vault.git --lang zh-CN
+# 1. 初始化本机配置与基准库（可省略 --remote 或加 --local 启用纯本地模式；重复执行安全幂等）
+inver setup --dev-root D:\DEV --device-name Desktop-Win --remote git@host:user/inver-vault.git --lang zh-CN
 
 # 2. 检查 git、密钥链与本机 agy / claude / codex 状态
 inver doctor
 
-# 3. 挂载全局 AI Agent 规则标记块与 MCP 配置（支持 --lang zh-CN 或 en-US，可随时 inver rules eject 无痕卸载）
+# 3. 挂载全局 AI Agent 规则标记块与 MCP 配置（支持 --lang zh-CN 或 en-US 原地切换规则语言，可随时 inver rules eject 无痕卸载）
 inver rules inject --agent all --lang zh-CN
 
 # 4. 扫描并纳管开发根目录下的已有 Git 工程
@@ -85,3 +85,8 @@ inver import Projects/MyRepo --from D:\Path\To\OldDocs --fast
 # 7. 启动全屏 Terminal.Gui v2 交互式 TUI 主控制台
 inver
 ```
+
+> **提示**：
+> - `inver setup` 可重复安全执行，不会清空已有基准库与受管工程，只会更新传入参数并检查基准远端连通性；若部分自托管 Git 平台未自动将首次推送的 `meta` 设为默认分支，按提示在平台仓库设置中将默认分支切换为 `meta` 即可。
+> - `inver setup --lang` 仅修改 `config.json` 默认语言；如需切换已注入到 `GEMINI.md` / `CLAUDE.md` / `AGENTS.md` 的规则块语言，请运行 `inver rules inject --lang <zh-CN|en-US>`。
+> - 全部 CLI 子命令、可选参数、环境变量与 TUI 快捷键请参阅 [docs/CLI_MANUAL.md](./CLI_MANUAL.md)。

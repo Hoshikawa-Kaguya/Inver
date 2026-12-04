@@ -6,7 +6,7 @@
 
 ## 核心能力
 
-- **零代码仓库侵入**：工程上下文存放在外部基准库裸仓，每个受管工程对应独立孤儿分支（`ctx/<project-id>`），支持自定义 Git 远端同步与纯本地保密模式。
+- **零代码仓库侵入**：工程上下文存放在外部基准库裸仓，默认主分支为 `meta`（不创建 `main`/`master`），每个受管工程对应独立孤儿分支（`ctx/<project-id>`）；支持自定义基准远端同步（自动适配 SHA-1 / SHA-256 仓库）与纯本地保密模式。
 - **四方同步状态机与跨机 Sync Alert**：同步前联检本机代码、代码远端、本机上下文与基准远端；遇漏推代码支持跨机告警记账并在回源补推后自动消警。
 - **端到端加密凭据（E2EE）与明文防泄漏**：Argon2id + AES-256-GCM 信封加密（绑定工程与路径 AAD）、跨平台系统密钥链与无头退路，以及写入/推送前双保险明文密钥拦截。
 - **内置 13 项治理工具的 stdio MCP Server**：支持低 Token 启动复原（`inver_bootstrap`）、阶段证据收尾硬约束，以及启动 Agent 时通过单实例 IPC 自动聚焦或拉起独立 TUI 窗口。
@@ -15,6 +15,7 @@
 
 ## 文档导航
 
+- **使用手册与完整 CLI 命令参数参考**：[docs/CLI_MANUAL.md](./docs/CLI_MANUAL.md)
 - **快速上手、构建发布与安装脚本**：[docs/QUICKSTART.md](./docs/QUICKSTART.md)
 - **完整系统设计蓝图**：[docs/DESIGN.md](./docs/DESIGN.md)
 - **领域术语表**：[GLOSSARY.md](./GLOSSARY.md)
