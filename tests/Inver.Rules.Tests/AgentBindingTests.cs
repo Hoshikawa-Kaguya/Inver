@@ -53,11 +53,13 @@ public sealed class AgentBindingTests : IDisposable
         const string USER_RULES = "# Custom Rules\n\n- Keep diffs small.\n";
         LocalizationService loc = new(LocalizationService.EN_US);
 
-        // 注入英文版规则块。
+        // 注入英文版规则块，并校验核心语义红线（同步门禁、源码核实、入库边界与凭据隔离）。
         (string enDoc, bool changedEn) = RuleBlockPatcher.InjectOrUpgrade(USER_RULES, LocalizationService.EN_US, loc);
         Assert.True(changedEn);
-        Assert.Contains("lang=en-US", enDoc, StringComparison.Ordinal);
+        Assert.Contains($"version={RuleBlockPatcher.CURRENT_RULE_VERSION} lang=en-US", enDoc, StringComparison.Ordinal);
         Assert.Contains("# Inver Project Context Protocol", enDoc, StringComparison.Ordinal);
+        Assert.Contains("Sync & Alert Gate", enDoc, StringComparison.Ordinal);
+        Assert.Contains("Repo Boundary", enDoc, StringComparison.Ordinal);
 
         RuleBlockInspection inspectEn = RuleBlockPatcher.Inspect(enDoc, LocalizationService.EN_US, loc);
         Assert.True(inspectEn.IsInstalled);
@@ -68,9 +70,21 @@ public sealed class AgentBindingTests : IDisposable
         Assert.False(RuleBlockPatcher.Inspect(enDoc, LocalizationService.ZH_CN, loc).IsUpToDate);
         (string zhDoc, bool changedZh) = RuleBlockPatcher.InjectOrUpgrade(enDoc, LocalizationService.ZH_CN, loc);
         Assert.True(changedZh);
-        Assert.Contains("lang=zh-CN", zhDoc, StringComparison.Ordinal);
+        Assert.Contains($"version={RuleBlockPatcher.CURRENT_RULE_VERSION} lang=zh-CN", zhDoc, StringComparison.Ordinal);
         Assert.Contains("# Inver 工程上下文规范", zhDoc, StringComparison.Ordinal);
+        Assert.Contains("同步与告警门禁", zhDoc, StringComparison.Ordinal);
+        Assert.Contains("入库边界", zhDoc, StringComparison.Ordinal);
         Assert.DoesNotContain("# Inver Project Context Protocol", zhDoc, StringComparison.Ordinal);
+
+        // 历史 version=2 同语言规则块应被识别为非最新并可自动原地升级至当前版本。
+        string legacyV2 = USER_RULES + "\n<!-- inver:rules:start version=2 lang=zh-CN -->\nold v2\n<!-- inver:rules:end -->\n";
+        RuleBlockInspection inspectV2 = RuleBlockPatcher.Inspect(legacyV2, LocalizationService.ZH_CN, loc);
+        Assert.True(inspectV2.IsInstalled);
+        Assert.False(inspectV2.IsUpToDate);
+        Assert.Equal(2, inspectV2.InstalledVersion);
+        (string upgradedFromV2, bool changedV2) = RuleBlockPatcher.InjectOrUpgrade(legacyV2, LocalizationService.ZH_CN, loc);
+        Assert.True(changedV2);
+        Assert.True(RuleBlockPatcher.Inspect(upgradedFromV2, LocalizationService.ZH_CN, loc).IsUpToDate);
 
         // 兼容无 lang= 属性的历史标记块并能无痕卸载还原。
         string legacyNoLang = USER_RULES + "\n<!-- inver:rules:start version=1 -->\nlegacy\n<!-- inver:rules:end -->\n";

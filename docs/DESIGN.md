@@ -379,26 +379,28 @@ Inver 通过 `inver mcp` 以标准 stdio JSON-RPC 2.0 暴露工具集，AI Agent
 
 ### 7.2 标记块、双语模板与可逆操作原则
 
-- 全局规则文件使用带版本号与语言标签的 HTML 注释界定边界（兼容历史无 `lang=` 标记的自动升级与无痕卸载），支持中英文两套极简模板（`--lang zh|en`，默认跟随全局语言配置）：
+- 全局规则文件使用带版本号与语言标签的 HTML 注释界定边界（兼容历史无 `lang=` 标记的自动升级与无痕卸载），支持中英文两套高密度语义模板（`--lang zh-CN|en-US`，默认跟随全局语言配置）：
   ```markdown
-  <!-- inver:rules:start version=1 lang=zh-CN -->
+  <!-- inver:rules:start version=3 lang=zh-CN -->
   # Inver 工程上下文规范
-
-  - 开展或恢复受管工程任务前，优先调用 `inver` MCP 的 `inver_bootstrap` 获取当前阶段、代码锚点、未决告警与文档索引，按需调用 `inver_read` 定向读取，避免全量扫描。
-  - 涉及实施计划、调研笔记、阶段进度与交接信息时，通过 `inver_write` / `inver_archive` 维护；不要在代码仓库内自行创建未跟踪的上下文目录。
-  - 验证期产生的轻量跨机证据通过 `inver_evidence_register` 绑定当前阶段；阶段结束时必须调用 `inver_phase_close`，并将过期证据降级至本机临时区或清理。
-  - 敏感凭据仅通过 `inver_secret_list` 查询本地路径，严禁将任何密钥明文写入普通文档或代码。
+  - 定位与启动：Inver 托管受管工程的跨会话/跨设备上下文；开始或恢复任务先调 `inver_bootstrap`，再按需 `inver_read`（勿全量扫描；非受管工程报错则跳过）。
+  - 同步与告警门禁：若 `inver_bootstrap` 返回未决同步告警或同步异常（如 `NeedPull`/`MissingAnchor`/`ContextConflict`），先告知用户处理，勿继续写入覆盖上下文。
+  - 核实与维护：采信历史计划/笔记前须对照当前源码核实；通过 `inver_write` 维护精简的 `STATE.md`、`plans/*`、`notes/*`（完结后及时 `inver_archive`），勿在代码仓自建未跟踪上下文目录。
+  - 证据轻量与收尾：仅用 `inver_evidence_register` 登记跨设备必需的轻量验证产物并绑定活跃阶段（构建产物、大日志与一次性调试文件勿登记）；阶段结束调 `inver_phase_close` 并降级或清理旧证据。
+  - 入库边界：正式代码注释、提交信息与仓库文档禁止引用 Inver 上下文路径或内部阶段代号；定型的架构结论与接口规范回写正式文档后再归档。
+  - 凭据隔离：敏感凭据仅用 `inver_secret_list` 查询本机路径，严禁将明文写入任何上下文文档或代码。
   <!-- inver:rules:end -->
   ```
   英文版本（`lang=en-US`）：
   ```markdown
-  <!-- inver:rules:start version=1 lang=en-US -->
+  <!-- inver:rules:start version=3 lang=en-US -->
   # Inver Project Context Protocol
-
-  - Before starting or resuming work in a Managed Project, call `inver_bootstrap` via the `inver` MCP server to load the current phase, Repo Anchor status, active Sync Alerts, `STATE.md`, and file index; read specific plans or notes on demand via `inver_read` instead of scanning everything.
-  - Maintain plans, research notes, progress updates, and archives through `inver_write` and `inver_archive`; never create ad-hoc untracked context folders inside the code repository.
-  - Register lightweight cross-device verification artifacts via `inver_evidence_register` bound to the active phase; call `inver_phase_close` when finishing a phase and demote or clean stale evidence via `inver_evidence_demote` / `inver_evidence_clean`.
-  - Query local isolated paths for Sealed Secrets via `inver_secret_list` only; never write plaintext secrets or tokens into regular context documents or source files.
+  - Scope & Bootstrap: Inver manages cross-session/cross-device Context Space for Managed Projects; start or resume work via `inver_bootstrap`, then `inver_read` on demand (avoid full scans; skip if the repo is not managed).
+  - Sync & Alert Gate: If `inver_bootstrap` reports unresolved Sync Alerts or non-aligned sync health (e.g. `NeedPull`/`MissingAnchor`/`ContextConflict`), notify the user first instead of overwriting context.
+  - Verify & Maintain: Verify conclusions from historical plans/notes against current source code before relying on them; maintain concise `STATE.md`, `plans/*`, and `notes/*` via `inver_write` (archive finished items via `inver_archive`), and never create untracked context folders in the code repo.
+  - Lightweight Evidence & Phase Close: Register only lightweight cross-device verification artifacts bound to an active phase via `inver_evidence_register` (never build outputs, bulky logs, or throwaway files); close phases via `inver_phase_close` after demoting or cleaning stale evidence.
+  - Repo Boundary: Never reference Inver context paths or internal phase IDs in committed code comments, commit messages, or repo docs; write finalized architecture decisions and interface rules back to formal repo docs before archiving.
+  - Secret Isolation: Query local paths for Sealed Secrets via `inver_secret_list` only; never write plaintext secrets into context docs or code.
   <!-- inver:rules:end -->
   ```
 - **幂等更新与跨语言切换**：重复注入检测到已有起止标记时原地替换标记块（支持版本升级或 `zh-CN` ↔ `en-US` 原地切换），绝不重复追加；目标文件不存在时自动创建父目录与文件。

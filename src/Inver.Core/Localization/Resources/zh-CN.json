@@ -60,7 +60,7 @@
   "rules.action.uptodate": "已是最新",
   "rules.action.removed": "已移除",
   "rules.action.absent": "未发现",
-  "rules.template.body": "# Inver 工程上下文规范\n- 开始/恢复任务先调 `inver_bootstrap`，再按需 `inver_read`，勿全量扫描。\n- 计划/笔记/进度用 `inver_write`/`inver_archive` 维护，勿在代码仓自建未跟踪上下文目录。\n- 验证证据用 `inver_evidence_register` 绑定阶段；收尾调 `inver_phase_close` 并降级或清理旧证据。\n- 凭据仅用 `inver_secret_list` 查本地路径，严禁明文写入文档或代码。",
+  "rules.template.body": "# Inver 工程上下文规范\n- 定位与启动：Inver 托管受管工程的跨会话/跨设备上下文；开始或恢复任务先调 `inver_bootstrap`，再按需 `inver_read`（勿全量扫描；非受管工程报错则跳过）。\n- 同步与告警门禁：若 `inver_bootstrap` 返回未决同步告警或同步异常（如 `NeedPull`/`MissingAnchor`/`ContextConflict`），先告知用户处理，勿继续写入覆盖上下文。\n- 核实与维护：采信历史计划/笔记前须对照当前源码核实；通过 `inver_write` 维护精简的 `STATE.md`、`plans/*`、`notes/*`（完结后及时 `inver_archive`），勿在代码仓自建未跟踪上下文目录。\n- 证据轻量与收尾：仅用 `inver_evidence_register` 登记跨设备必需的轻量验证产物并绑定活跃阶段（构建产物、大日志与一次性调试文件勿登记）；阶段结束调 `inver_phase_close` 并降级或清理旧证据。\n- 入库边界：正式代码注释、提交信息与仓库文档禁止引用 Inver 上下文路径或内部阶段代号；定型的架构结论与接口规范回写正式文档后再归档。\n- 凭据隔离：敏感凭据仅用 `inver_secret_list` 查询本机路径，严禁将明文写入任何上下文文档或代码。",
 
   "status.missing_local_repo.summary": "本机尚未克隆该受管工程",
   "status.missing_local_repo.action_manual": "请先将代码仓库克隆至 {0}",

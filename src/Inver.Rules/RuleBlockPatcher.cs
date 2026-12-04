@@ -12,7 +12,7 @@ public static partial class RuleBlockPatcher
     /// <summary>
     /// 当前内置规则块的版本号。
     /// </summary>
-    public const int CURRENT_RULE_VERSION = 2;
+    public const int CURRENT_RULE_VERSION = 3;
 
     private const string RULE_BODY_RESOURCE_KEY = "rules.template.body";
     private const string END_MARKER = "<!-- inver:rules:end -->";
