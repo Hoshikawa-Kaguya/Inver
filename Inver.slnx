@@ -15,5 +15,6 @@
     <Project Path="tests/Inver.Rules.Tests/Inver.Rules.Tests.csproj" />
     <Project Path="tests/Inver.Agents.Tests/Inver.Agents.Tests.csproj" />
     <Project Path="tests/Inver.Mcp.Tests/Inver.Mcp.Tests.csproj" />
+    <Project Path="tests/Inver.App.Tests/Inver.App.Tests.csproj" />
   </Folder>
 </Solution>

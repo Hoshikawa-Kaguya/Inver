@@ -3,7 +3,12 @@
     <OutputType>Exe</OutputType>
     <AssemblyName>inver</AssemblyName>
     <RootNamespace>Inver.App</RootNamespace>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
   </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Terminal.Gui" Version="2.6.0" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Inver.Core\Inver.Core.csproj" />
     <ProjectReference Include="..\Inver.Security\Inver.Security.csproj" />

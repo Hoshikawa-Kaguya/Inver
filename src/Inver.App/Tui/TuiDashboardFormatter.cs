@@ -1,0 +1,231 @@
+using System.Globalization;
+using System.Text;
+using Inver.Core.Configuration;
+using Inver.Core.Discovery;
+using Inver.Core.Domain;
+using Inver.Core.Localization;
+using Inver.Core.Sync;
+using Inver.Security;
+
+namespace Inver.App.Tui;
+
+/// <summary>
+/// 与终端控件解耦的纯文本格式化器：生成 TUI 顶部标题、告警横幅、受管工程徽章行与四方详情视图文本。
+/// </summary>
+public static class TuiDashboardFormatter
+{
+    /// <summary>
+    /// 构造主窗口标题栏文本。
+    /// </summary>
+    /// <param name="version">Inver 版本号。</param>
+    /// <param name="config">本机配置。</param>
+    /// <param name="loc">多语言服务。</param>
+    /// <returns>格式化后的标题文本。</returns>
+    public static string BuildHeaderTitle(
+        string version,
+        LocalConfig config,
+        ILocalizationService loc)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(loc);
+
+        string modeText = config.Mode == VaultMode.Local
+            ? loc.GetString("doctor.mode.local")
+            : loc.Format("doctor.mode.synced", config.VaultRemote ?? "N/A");
+
+        return loc.Format("tui.header.title", version, config.DeviceName, modeText, loc.CurrentLanguage);
+    }
+
+    /// <summary>
+    /// 根据四方同步健康度返回统一状态徽章。
+    /// </summary>
+    /// <param name="health">同步健康度。</param>
+    /// <param name="loc">多语言服务。</param>
+    /// <returns>状态徽章文本。</returns>
+    public static string GetHealthBadge(SyncHealth health, ILocalizationService loc)
+    {
+        ArgumentNullException.ThrowIfNull(loc);
+
+        return health switch
+        {
+            SyncHealth.Aligned => "[✓]",
+            SyncHealth.NeedPull => "[↓]",
+            SyncHealth.NeedPush => "[↑]",
+            SyncHealth.PendingInit => "[○]",
+            SyncHealth.MissingLocalRepo => loc.GetString("tui.badge.missing_repo"),
+            SyncHealth.ContextConflict or SyncHealth.RepoDiverged or SyncHealth.BothChanged or SyncHealth.DirtyConflict => "[⚡]",
+            SyncHealth.AlertIntercepted or SyncHealth.MissingAnchor or SyncHealth.BranchMismatch or SyncHealth.InvalidRepo => "[!]",
+            _ => "[?]",
+        };
+    }
+
+    /// <summary>
+    /// 构造左侧列表中的单个受管工程行文本。
+    /// </summary>
+    /// <param name="status">四方状态对象。</param>
+    /// <param name="loc">多语言服务。</param>
+    /// <returns>带徽章的行文本。</returns>
+    public static string BuildProjectListEntry(FourWayStatus status, ILocalizationService loc)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+        string badge = GetHealthBadge(status.Health, loc);
+        return $"{badge} {status.Project.RelPath}";
+    }
+
+    /// <summary>
+    /// 构造左侧列表中的未纳管仓库行文本。
+    /// </summary>
+    /// <param name="repo">扫描发现的未纳管仓库。</param>
+    /// <param name="loc">多语言服务。</param>
+    /// <returns>带 <c>[+]</c> 徽章的行文本。</returns>
+    public static string BuildUnregisteredListEntry(DiscoveredRepo repo, ILocalizationService loc)
+    {
+        ArgumentNullException.ThrowIfNull(repo);
+        ArgumentNullException.ThrowIfNull(loc);
+        return $"{loc.GetString("tui.badge.unregistered")} {repo.RelPath}";
+    }
+
+    /// <summary>
+    /// 汇总全部受管工程的未决跨机同步告警并生成顶部横幅文本。
+    /// </summary>
+    /// <param name="statuses">全部受管工程状态列表。</param>
+    /// <param name="loc">多语言服务。</param>
+    /// <returns>顶部告警横幅文本与是否存在告警的标记。</returns>
+    public static (string BannerText, bool HasAlerts) BuildAlertBanner(
+        IReadOnlyList<FourWayStatus> statuses,
+        ILocalizationService loc)
+    {
+        ArgumentNullException.ThrowIfNull(statuses);
+        ArgumentNullException.ThrowIfNull(loc);
+
+        int totalAlerts = 0;
+        FourWayStatus? firstWithAlert = null;
+        SyncAlert? firstAlert = null;
+
+        foreach (FourWayStatus status in statuses)
+        {
+            if (status.AllUnresolvedAlerts.Count == 0)
+            {
+                continue;
+            }
+
+            totalAlerts += status.AllUnresolvedAlerts.Count;
+            if (firstWithAlert is null)
+            {
+                firstWithAlert = status;
+                firstAlert = status.AllUnresolvedAlerts[0];
+            }
+        }
+
+        if (totalAlerts == 0 || firstWithAlert is null || firstAlert is null)
+        {
+            return (loc.GetString("tui.alert.none"), false);
+        }
+
+        string shortSha = firstWithAlert.Context.Manifest?.Anchor?.ShortSha ?? "unknown";
+        string banner = loc.Format(
+            "tui.alert.banner",
+            totalAlerts,
+            firstWithAlert.Project.RelPath,
+            firstAlert.TargetDeviceName,
+            shortSha);
+        return (banner, true);
+    }
+
+    /// <summary>
+    /// 构造右侧详情面板展示的受管工程四方完整详情文本。
+    /// </summary>
+    /// <param name="status">选中工程的四方状态。</param>
+    /// <param name="keyStoreStatus">本机密钥托管后端状态。</param>
+    /// <param name="secretCount">该工程已登记加密凭据数量。</param>
+    /// <param name="loc">多语言服务。</param>
+    /// <returns>多行详情文本。</returns>
+    public static string BuildProjectDetailText(
+        FourWayStatus status,
+        KeyStoreStatus keyStoreStatus,
+        int secretCount,
+        ILocalizationService loc)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+        ArgumentNullException.ThrowIfNull(keyStoreStatus);
+        ArgumentNullException.ThrowIfNull(loc);
+
+        StringBuilder sb = new();
+        sb.AppendLine(loc.Format("tui.detail.header", status.Project.RelPath, status.Project.Id));
+        sb.AppendLine(loc.Format("tui.detail.health", GetHealthBadge(status.Health, loc), status.Health));
+        sb.AppendLine(new string('─', 60));
+
+        if (status.LocalRepo.DirectoryExists && status.LocalRepo.IsValidGitRepo)
+        {
+            sb.AppendLine(loc.Format(
+                "tui.detail.local_repo",
+                status.LocalRepo.Branch,
+                status.LocalRepo.ShortSha,
+                status.LocalRepo.AheadCount,
+                status.LocalRepo.BehindCount,
+                status.LocalRepo.IsDirty));
+        }
+        else
+        {
+            sb.AppendLine(loc.Format("tui.detail.local_repo_missing", status.LocalRepoPath));
+        }
+
+        RepoAnchor? anchor = status.Context.Manifest?.Anchor;
+        if (anchor is not null)
+        {
+            sb.AppendLine(loc.Format("tui.detail.anchor", anchor.Branch, anchor.ShortSha, anchor.DeviceName));
+        }
+        else
+        {
+            sb.AppendLine(loc.GetString("tui.detail.anchor_none"));
+        }
+
+        sb.AppendLine(loc.Format(
+            "tui.detail.context",
+            status.Project.Branch,
+            status.Context.AheadCount,
+            status.Context.BehindCount,
+            status.Context.HasLocalChanges));
+
+        int totalEvidence = status.Context.Manifest?.Evidence.Count ?? 0;
+        sb.AppendLine(loc.Format("tui.detail.evidence", totalEvidence, status.StaleEvidenceCount));
+
+        string keyState = keyStoreStatus.IsAvailable
+            ? loc.GetString("doctor.state.ok")
+            : loc.GetString("doctor.state.warn");
+        sb.AppendLine(loc.Format("tui.detail.secrets", secretCount, keyStoreStatus.BackendName, keyState));
+
+        sb.AppendLine(new string('─', 60));
+        sb.AppendLine(loc.Format("tui.detail.summary", status.Summary));
+        sb.AppendLine(loc.Format("tui.detail.action", status.RecommendedAction));
+
+        if (status.AllUnresolvedAlerts.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine(loc.GetString("tui.detail.alerts_header"));
+            foreach (SyncAlert alert in status.AllUnresolvedAlerts)
+            {
+                sb.AppendLine(
+                    CultureInfo.InvariantCulture,
+                    $"  - [{alert.TargetDeviceName}] {alert.Message} ({alert.Id})");
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// 将多行文本按换行符拆分为可供滚动列表视图渲染的行集合。
+    /// </summary>
+    /// <param name="text">多行文本。</param>
+    /// <returns>逐行列表。</returns>
+    public static List<string> SplitLines(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return [];
+        }
+
+        return [.. text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n')];
+    }
+}

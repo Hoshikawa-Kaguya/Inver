@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Reflection;
 using System.Text.Json;
+using Inver.App.Tui;
 using Inver.Core.Configuration;
 using Inver.Core.Discovery;
 using Inver.Core.Domain;
@@ -59,13 +60,12 @@ public sealed class CliDispatcher
     {
         ArgumentNullException.ThrowIfNull(args);
 
-        (string? globalLangOverride, string[] commandArgs) = ExtractLeadingGlobalLanguage(args);
+        (string? globalLangOverride, string? focusProject, string[] commandArgs) = ExtractLeadingGlobalOptions(args);
         await InitializeProcessLanguageAsync(globalLangOverride, cancellationToken);
 
         if (commandArgs.Length == 0)
         {
-            PrintUsage();
-            return EXIT_OK;
+            return await LaunchDefaultTuiOrUsageAsync(focusProject, cancellationToken);
         }
 
         string command = commandArgs[0].Trim().ToLowerInvariant();
@@ -77,6 +77,7 @@ public sealed class CliDispatcher
             {
                 "--help" or "-h" or "help" => PrintUsageAndReturnOk(),
                 "--version" or "-v" or "version" => PrintVersionAndReturnOk(),
+                "tui" => await LaunchTuiExplicitlyAsync(focusProject, rest, cancellationToken),
                 "doctor" => await RunDoctorAsync(cancellationToken),
                 "setup" => await RunSetupAsync(rest, cancellationToken),
                 "scan" => await RunScanAsync(rest, cancellationToken),
@@ -102,14 +103,77 @@ public sealed class CliDispatcher
         }
     }
 
-    private static (string? LangOverride, string[] Remaining) ExtractLeadingGlobalLanguage(string[] args)
+    private static (string? LangOverride, string? FocusProject, string[] Remaining) ExtractLeadingGlobalOptions(string[] args)
     {
-        if (args.Length >= 2 && string.Equals(args[0], "--lang", StringComparison.Ordinal))
+        string? langOverride = null;
+        string? focusProject = null;
+        int cursor = 0;
+
+        while (cursor + 1 < args.Length)
         {
-            return (args[1], args[2..]);
+            if (string.Equals(args[cursor], "--lang", StringComparison.Ordinal))
+            {
+                langOverride = args[cursor + 1];
+                cursor += 2;
+                continue;
+            }
+
+            if (string.Equals(args[cursor], "--focus", StringComparison.Ordinal))
+            {
+                focusProject = args[cursor + 1];
+                cursor += 2;
+                continue;
+            }
+
+            break;
         }
 
-        return (null, args);
+        return (langOverride, focusProject, cursor == 0 ? args : args[cursor..]);
+    }
+
+    private async Task<int> LaunchDefaultTuiOrUsageAsync(string? focusProject, CancellationToken cancellationToken)
+    {
+        if (Console.IsInputRedirected || Console.IsOutputRedirected)
+        {
+            PrintUsage();
+            return EXIT_OK;
+        }
+
+        LocalConfigStore store = new();
+        LocalConfig? config = await store.LoadAsync(cancellationToken);
+        if (config is null)
+        {
+            Console.WriteLine(_loc.GetString("tui.status.not_initialized"));
+            PrintUsage();
+            return EXIT_OK;
+        }
+
+        InverTuiHost host = new(config, GetAssemblyVersion(), _git, _repoInspector, _loc);
+        return await host.RunAsync(focusProject, cancellationToken);
+    }
+
+    private async Task<int> LaunchTuiExplicitlyAsync(
+        string? leadingFocus,
+        string[] restArgs,
+        CancellationToken cancellationToken)
+    {
+        string? focusProject = leadingFocus;
+        for (int index = 0; index < restArgs.Length; index++)
+        {
+            if (string.Equals(restArgs[index], "--focus", StringComparison.Ordinal) && index + 1 < restArgs.Length)
+            {
+                index++;
+                focusProject = restArgs[index];
+            }
+            else
+            {
+                throw new ArgumentException($"tui 不支持参数: {restArgs[index]}");
+            }
+        }
+
+        LocalConfig config = await LoadRequiredConfigAsync(cancellationToken);
+        InverTuiHost host = new(config, GetAssemblyVersion(), _git, _repoInspector, _loc);
+        return await host.RunAsync(focusProject, cancellationToken);
     }
 
     private async Task InitializeProcessLanguageAsync(
