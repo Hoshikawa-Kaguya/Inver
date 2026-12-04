@@ -131,6 +131,53 @@ public sealed class VaultRepository
     }
 
     /// <summary>
+    /// 原子更新基准库 <c>meta</c> 分支中的 <c>vault.meta.json</c> 并提交，可选推送至基准远端。
+    /// </summary>
+    /// <param name="meta">更新后的基准库元信息。</param>
+    /// <param name="commitMessage">提交说明。</param>
+    /// <param name="pushMetaIfSynced">远端模式下是否顺手推送 <c>meta</c> 分支。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    public async Task SaveVaultMetaAsync(
+        VaultMeta meta,
+        string commitMessage,
+        bool pushMetaIfSynced = true,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(meta);
+
+        await using ProjectLock metaLock = await ProjectLock.AcquireAsync(
+            Paths.VaultRoot,
+            META_LOCK_KEY,
+            cancellationToken: cancellationToken);
+
+        await EnsureMetaWorktreeReadyAsync(cancellationToken);
+        await WriteJsonAtomicAsync(Paths.VaultMetaFilePath, meta, cancellationToken);
+        await CommitWorktreeIfChangedAsync(
+            Paths.MetaWorktreePath,
+            commitMessage,
+            amendIfSingleRootCommit: false,
+            cancellationToken: cancellationToken);
+
+        if (pushMetaIfSynced && !IsLocalOnlyMode)
+        {
+            await PushBranchAsync(ProjectIdGenerator.META_BRANCH_NAME, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// 按受管工程 ID 或路径解析已注册的工程条目，不存在时抛出 <see cref="KeyNotFoundException"/>。
+    /// </summary>
+    /// <param name="projectIdentifier">工程 ID、相对路径或本机绝对路径。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>匹配的受管工程登记项。</returns>
+    public Task<ManagedProjectEntry> ResolveRegisteredProjectAsync(
+        string projectIdentifier,
+        CancellationToken cancellationToken = default)
+    {
+        return ResolveRegisteredProjectOrThrowAsync(projectIdentifier, cancellationToken);
+    }
+
+    /// <summary>
     /// 向 <c>meta</c> 注册表登记一个新的受管工程（初始为待初始化状态）；若已存在则幂等返回现有条目。
     /// </summary>
     /// <param name="inputPath">相对开发根目录的路径或位于开发根目录内的绝对路径。</param>

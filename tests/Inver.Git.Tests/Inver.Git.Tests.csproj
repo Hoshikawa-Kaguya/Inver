@@ -15,6 +15,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\Inver.Core\Inver.Core.csproj" />
+    <ProjectReference Include="..\..\src\Inver.Security\Inver.Security.csproj" />
     <ProjectReference Include="..\..\src\Inver.Git\Inver.Git.csproj" />
   </ItemGroup>
 </Project>

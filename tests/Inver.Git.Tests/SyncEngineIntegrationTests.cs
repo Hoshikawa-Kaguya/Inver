@@ -1,0 +1,427 @@
+using System.Text;
+using Inver.Core.Configuration;
+using Inver.Core.Domain;
+using Inver.Core.Sync;
+using Inver.Git;
+using Inver.Security;
+using Xunit;
+
+namespace Inver.Git.Tests;
+
+public sealed class SyncEngineIntegrationTests : IDisposable
+{
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    private static readonly KdfParameters FastTestKdf = new()
+    {
+        MemoryKiB = 8192,
+        Iterations = 1,
+        Parallelism = 1,
+    };
+
+    private readonly string _sandboxDir;
+    private readonly GitCommandRunner _git;
+
+    public SyncEngineIntegrationTests()
+    {
+        _sandboxDir = Path.Combine(Path.GetTempPath(), "inver-sync-int-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_sandboxDir);
+        _git = new GitCommandRunner();
+    }
+
+    [Fact]
+    public async Task PushGuards_BlockDirtyUnpushedStaleAndLeaks_AndAllowDocsOnlyPush()
+    {
+        (VaultRepository vault, SyncEngine engine, string repoPath, ManagedProjectEntry project, string wtPath) =
+            await CreateSingleDeviceSyncedSetupAsync("guards");
+
+        // 1. 代码一行未改，仅更新笔记应正常放行推送。
+        string notePath = Path.Combine(wtPath, ContextSpaceLayout.NOTES_DIR_NAME, "research.md");
+        await File.WriteAllTextAsync(notePath, "# 仅做架构调研\n", Utf8NoBom);
+        SyncOperationResult docsOnlyRes = await engine.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Pushed, docsOnlyRes.Outcome);
+
+        // 2. 笔记中写入疑似明文密钥必须硬阻断并报告打码命中。
+        string fakeToken = "ghp_" + new string('Z', 36);
+        await File.WriteAllTextAsync(notePath, $"泄漏测试: {fakeToken}\n", Utf8NoBom);
+        SyncOperationResult leakRes = await engine.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Blocked, leakRes.Outcome);
+        Assert.NotEmpty(leakRes.LeakFindings);
+        await File.WriteAllTextAsync(notePath, "# 清理泄漏后的正常笔记\n", Utf8NoBom);
+
+        // 3. 存在归属已关闭阶段的过期活跃证据时必须拦截提醒。
+        ProjectManifest manifest = (await ContextSpaceLayout.LoadManifestAsync(wtPath))!; // SAFE: 已完成初始化必存在 manifest。
+        manifest.Phases.Add(new PhaseEntry
+        {
+            Id = "phase-old",
+            Title = "历史阶段",
+            Status = PhaseStatus.Completed,
+        });
+        manifest.Evidence.Add(new EvidenceEntry
+        {
+            Path = "evidence/stale.log",
+            PhaseId = "phase-old",
+            Purpose = "过期验证日志",
+        });
+        await ContextSpaceLayout.SaveManifestAsync(wtPath, manifest);
+
+        SyncOperationResult staleRes = await engine.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Blocked, staleRes.Outcome);
+        Assert.Contains("活跃证据", staleRes.Message, StringComparison.Ordinal);
+
+        // 清理过期台账后恢复正常。
+        manifest.Evidence.Clear();
+        await ContextSpaceLayout.SaveManifestAsync(wtPath, manifest);
+
+        // 4. 代码存在未 commit 改动默认阻断；显式 AllowDirty 放行并标记 anchor.Dirty=true。
+        await File.WriteAllTextAsync(Path.Combine(repoPath, "wip.txt"), "unfinished", Utf8NoBom);
+        SyncOperationResult dirtyBlocked = await engine.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Blocked, dirtyBlocked.Outcome);
+
+        SyncOperationResult dirtyAllowed = await engine.PushProjectAsync(project.Id, new PushOptions
+        {
+            AllowDirty = true,
+        });
+        Assert.Equal(SyncOutcome.Pushed, dirtyAllowed.Outcome);
+        ProjectManifest afterDirty = (await ContextSpaceLayout.LoadManifestAsync(wtPath))!; // SAFE: manifest 必存在。
+        Assert.True(afterDirty.Anchor?.Dirty);
+
+        // 5. 代码已 commit 但未 push：默认阻断；显式 PushCodeRepo=true 自动代推代码后再推上下文。
+        (await _git.RunAsync(["-C", repoPath, "add", "wip.txt"])).EnsureSuccess("暂存 wip");
+        (await _git.RunAsync([
+            "-C", repoPath,
+            "-c", "user.name=DevA",
+            "-c", "user.email=a@local",
+            "commit", "-m", "feat: commit wip",
+        ])).EnsureSuccess("提交 wip");
+
+        SyncOperationResult unpushedBlocked = await engine.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Blocked, unpushedBlocked.Outcome);
+
+        SyncOperationResult withCodePush = await engine.PushProjectAsync(project.Id, new PushOptions
+        {
+            PushCodeRepo = true,
+        });
+        Assert.Equal(SyncOutcome.Pushed, withCodePush.Outcome);
+
+        FourWayStatus finalStatus = await vault.InspectFourWayStatusAsync(project, fetchRemotes: true);
+        Assert.Equal(SyncHealth.Aligned, finalStatus.Health);
+    }
+
+    [Fact]
+    public async Task EndToEnd_PullAlignsCodeAndMaterializesEncryptedSecretsOnSecondDevice()
+    {
+        (VaultRepository vaultA, SyncEngine engineA, string repoA, string wtA,
+         VaultRepository vaultB, SyncEngine engineB, string repoB,
+         ManagedProjectEntry project,
+         CrossPlatformKeyStore keyStoreA, CrossPlatformKeyStore keyStoreB) =
+            await CreateTwoDeviceSetupAsync("e2ee");
+
+        // 设备 A 启用加密并添加加密凭据，再提交新代码并推送。
+        VaultMeta metaA = await vaultA.LoadVaultMetaAsync();
+        VaultKeyCreationResult createdKeys = VaultKeyService.InitializeEncryption(metaA, "shared-pass-2026", FastTestKdf);
+        await keyStoreA.SaveVdkAsync(createdKeys.UpdatedMeta.VaultId, createdKeys.RawVdk);
+        await vaultA.SaveVaultMetaAsync(createdKeys.UpdatedMeta, "启用加密", pushMetaIfSynced: true);
+
+        _ = await ProjectSecretManager.AddOrUpdateAsync(
+            wtA,
+            project.Id,
+            "api/gemini.txt",
+            Encoding.UTF8.GetBytes("gemini-real-key-424242"),
+            createdKeys.RawVdk);
+
+        await CommitAndPushCodeAsync(repoA, "app.cs", "// v2\n", "feat: v2");
+        SyncOperationResult pushA = await engineA.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Pushed, pushA.Outcome);
+
+        // 设备 B 拉取 meta 并用同一主口令解锁入本地密钥存储。
+        await vaultB.FetchVaultAsync();
+        VaultMeta metaB = await vaultB.LoadVaultMetaAsync();
+        byte[] vdkB = VaultKeyService.UnlockWithPassphrase(metaB, "shared-pass-2026");
+        await keyStoreB.SaveVdkAsync(metaB.VaultId, vdkB);
+
+        // 设备 B 执行 Pull：应同步快进代码仓、同步上下文并静默解密明文凭据。
+        SyncOperationResult pullB = await engineB.PullProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Pulled, pullB.Outcome);
+        Assert.True(File.Exists(Path.Combine(repoB, "app.cs")));
+        Assert.NotNull(pullB.SecretHookResult);
+        Assert.True(pullB.SecretHookResult.Executed);
+        Assert.Equal(1, pullB.SecretHookResult.MaterializedCount);
+
+        string wtB = vaultB.Paths.GetProjectWorktreePath(project.Id);
+        string decryptedPathB = ContextSpaceLayout.ResolveSafePath(wtB, "secrets-plain/api/gemini.txt");
+        Assert.Equal("gemini-real-key-424242", await File.ReadAllTextAsync(decryptedPathB, Utf8NoBom));
+    }
+
+    [Fact]
+    public async Task SyncAlert_RoundTrip_DeviceBRecordsMissingPush_And_DeviceAAutoResolvesAfterPushingCode()
+    {
+        (VaultRepository vaultA, SyncEngine engineA, string repoA, string wtA,
+         _, SyncEngine engineB, _,
+         ManagedProjectEntry project, _, _) =
+            await CreateTwoDeviceSetupAsync("alert-loop");
+
+        // 模拟设备 A 提交代码但忘 push，且把更新后的锚点推上了基准远端。
+        await CommitCodeOnlyAsync(repoA, "unpushed.cs", "// forgot push\n", "feat: forgot push");
+        RepoInspector inspector = new(_git);
+        RepoGitState repoStateA = await inspector.InspectAsync(repoA);
+        ProjectManifest manifestA = (await ContextSpaceLayout.LoadManifestAsync(wtA))!; // SAFE: manifest 必存在。
+        manifestA.Anchor = RepoInspector.BuildAnchor(repoStateA, "dev-a", "Desktop-A");
+        await ContextSpaceLayout.SaveManifestAsync(wtA, manifestA);
+        await vaultA.CommitProjectContextAsync(project.Id, "模拟源机未推代码却推了上下文", pushIfSynced: true);
+
+        // 1. 设备 B 拉取必须命中 MissingAnchor 阻断。
+        SyncOperationResult blockedB = await engineB.PullProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Blocked, blockedB.Outcome);
+        Assert.Equal(SyncHealth.MissingAnchor, blockedB.Health);
+
+        // 2. 设备 B 写入跨机 Sync Alert 记账并推送到基准远端。
+        SyncOperationResult alertRecorded = await engineB.RecordSyncAlertAsync(
+            project.Id,
+            SyncAlertKind.MissingAnchorCommit,
+            "请回到 Desktop-A 补推 unpushed.cs");
+        Assert.Equal(SyncOutcome.AlertRecorded, alertRecorded.Outcome);
+
+        // 3. 回到设备 A：在未补推代码前直接 Push 必须被 AlertIntercepted 拦截。
+        SyncOperationResult interceptedA = await engineA.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Blocked, interceptedA.Outcome);
+
+        // 4. 设备 A 补推代码后再次 Push：应自动快进告警提交并自动消警成功！
+        (await _git.RunAsync(["-C", repoA, "push"])).EnsureSuccess("设备 A 补推代码");
+        SyncOperationResult resolvedPushA = await engineA.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Pushed, resolvedPushA.Outcome);
+        Assert.Single(resolvedPushA.ResolvedAlertIds);
+
+        // 5. 切回设备 B 拉取：代码与上下文全部对齐且告警已消警！
+        SyncOperationResult finalPullB = await engineB.PullProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Pulled, finalPullB.Outcome);
+        FourWayStatus finalStatusA = await vaultA.InspectFourWayStatusAsync(project, fetchRemotes: true);
+        Assert.Empty(finalStatusA.AllUnresolvedAlerts);
+        Assert.Equal(SyncHealth.Aligned, finalStatusA.Health);
+    }
+
+    [Fact]
+    public async Task ContextThreeWayConflict_ExtractsBaseOursTheirs_And_ResolvesWithMergedContent()
+    {
+        (_, SyncEngine engineA, _, string wtA,
+         VaultRepository vaultB, SyncEngine engineB, _,
+         ManagedProjectEntry project, _, _) =
+            await CreateTwoDeviceSetupAsync("conflict");
+
+        string wtB = await vaultB.EnsureProjectWorktreeAsync(project);
+
+        // 设备 A 与设备 B 离线同时改写 STATE.md 的同一内容制造真实行级冲突。
+        string stateA = Path.Combine(wtA, ContextSpaceLayout.STATE_FILE_NAME);
+        string stateB = Path.Combine(wtB, ContextSpaceLayout.STATE_FILE_NAME);
+
+        await File.WriteAllTextAsync(stateA, "# Demo\n当前目标：设备 A 方案\n", Utf8NoBom);
+        SyncOperationResult pushA = await engineA.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Pushed, pushA.Outcome);
+
+        await File.WriteAllTextAsync(stateB, "# Demo\n当前目标：设备 B 方案\n", Utf8NoBom);
+
+        SyncOperationResult conflictPull = await engineB.PullProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Conflict, conflictPull.Outcome);
+        Assert.Equal(SyncHealth.ContextConflict, conflictPull.Health);
+        Assert.Single(conflictPull.ConflictFiles);
+
+        ContextConflictFile conflictFile = conflictPull.ConflictFiles[0];
+        Assert.Equal(ContextSpaceLayout.STATE_FILE_NAME, conflictFile.RelativePath);
+        Assert.NotNull(conflictFile.BaseContent);
+        Assert.Contains("设备 B 方案", conflictFile.OursContent, StringComparison.Ordinal);
+        Assert.Contains("设备 A 方案", conflictFile.TheirsContent, StringComparison.Ordinal);
+
+        // 模拟人工或 Agent 生成语义合并稿后提交解决。
+        SyncOperationResult resolved = await engineB.ResolveConflictFileAsync(
+            project.Id,
+            ContextSpaceLayout.STATE_FILE_NAME,
+            ConflictResolutionStrategy.UseMergedContent,
+            "# Demo\n当前目标：合并设备 A 与设备 B 方案\n");
+        Assert.Equal(SyncOutcome.Merged, resolved.Outcome);
+
+        SyncOperationResult pushMerged = await engineB.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Pushed, pushMerged.Outcome);
+    }
+
+    public void Dispose()
+    {
+        ForceDeleteDirectory(_sandboxDir);
+    }
+
+    private async Task<(VaultRepository Vault, SyncEngine Engine, string RepoPath, ManagedProjectEntry Project, string WorktreePath)>
+        CreateSingleDeviceSyncedSetupAsync(string tag)
+    {
+        string remoteVaultBare = Path.Combine(_sandboxDir, $"remote-vault-{tag}.git");
+        string remoteRepoBare = Path.Combine(_sandboxDir, $"remote-repo-{tag}.git");
+        await InitBareRepoAsync(remoteVaultBare);
+        await InitBareRepoAsync(remoteRepoBare);
+
+        string devRoot = Path.Combine(_sandboxDir, $"dev-{tag}");
+        string repoPath = Path.Combine(devRoot, "Projects", "Demo");
+        await CreateRepoPushedToRemoteAsync(repoPath, remoteRepoBare);
+
+        LocalConfig config = new()
+        {
+            DeviceId = "dev-a",
+            DeviceName = "Desktop-A",
+            DevRoot = devRoot,
+            VaultPath = Path.Combine(_sandboxDir, $"vault-{tag}"),
+            VaultRemote = remoteVaultBare,
+            Mode = VaultMode.Synced,
+        };
+
+        VaultRepository vault = new(config, _git);
+        await vault.InitializeVaultAsync();
+        ManagedProjectEntry project = await vault.RegisterProjectAsync("Projects/Demo");
+        (string wtPath, _) = await vault.InitializeProjectSpaceAsync(project.Id);
+
+        CrossPlatformKeyStore keyStore = new(config.VaultPath, forceFileFallback: true);
+        ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore);
+        SyncEngine engine = new(config, _git, vault, leakScanner: new SecretLeakScanner(), secretSyncHook: secretHook);
+
+        return (vault, engine, repoPath, project, wtPath);
+    }
+
+    private async Task<(
+        VaultRepository VaultA,
+        SyncEngine EngineA,
+        string RepoA,
+        string WorktreeA,
+        VaultRepository VaultB,
+        SyncEngine EngineB,
+        string RepoB,
+        ManagedProjectEntry Project,
+        CrossPlatformKeyStore KeyStoreA,
+        CrossPlatformKeyStore KeyStoreB)> CreateTwoDeviceSetupAsync(string tag)
+    {
+        string remoteVaultBare = Path.Combine(_sandboxDir, $"remote-vault-{tag}.git");
+        string remoteRepoBare = Path.Combine(_sandboxDir, $"remote-repo-{tag}.git");
+        await InitBareRepoAsync(remoteVaultBare);
+        await InitBareRepoAsync(remoteRepoBare);
+
+        string devRootA = Path.Combine(_sandboxDir, $"devA-{tag}");
+        string devRootB = Path.Combine(_sandboxDir, $"devB-{tag}");
+        string repoA = Path.Combine(devRootA, "Projects", "Demo");
+        string repoB = Path.Combine(devRootB, "Projects", "Demo");
+
+        await CreateRepoPushedToRemoteAsync(repoA, remoteRepoBare);
+        await CloneRepoAsync(remoteRepoBare, repoB);
+
+        LocalConfig configA = new()
+        {
+            DeviceId = "dev-a",
+            DeviceName = "Desktop-A",
+            DevRoot = devRootA,
+            VaultPath = Path.Combine(_sandboxDir, $"vaultA-{tag}"),
+            VaultRemote = remoteVaultBare,
+            Mode = VaultMode.Synced,
+        };
+        LocalConfig configB = new()
+        {
+            DeviceId = "dev-b",
+            DeviceName = "Laptop-B",
+            DevRoot = devRootB,
+            VaultPath = Path.Combine(_sandboxDir, $"vaultB-{tag}"),
+            VaultRemote = remoteVaultBare,
+            Mode = VaultMode.Synced,
+        };
+
+        VaultRepository vaultA = new(configA, _git);
+        await vaultA.InitializeVaultAsync();
+        ManagedProjectEntry project = await vaultA.RegisterProjectAsync("Projects/Demo");
+        (string wtA, _) = await vaultA.InitializeProjectSpaceAsync(project.Id);
+
+        VaultRepository vaultB = new(configB, _git);
+        await vaultB.InitializeVaultAsync();
+
+        CrossPlatformKeyStore keyStoreA = new(configA.VaultPath, forceFileFallback: true);
+        CrossPlatformKeyStore keyStoreB = new(configB.VaultPath, forceFileFallback: true);
+
+        SyncEngine engineA = new(
+            configA,
+            _git,
+            vaultA,
+            leakScanner: new SecretLeakScanner(),
+            secretSyncHook: new ProjectSecretManager(ct => vaultA.LoadVaultMetaAsync(ct), keyStoreA));
+        SyncEngine engineB = new(
+            configB,
+            _git,
+            vaultB,
+            leakScanner: new SecretLeakScanner(),
+            secretSyncHook: new ProjectSecretManager(ct => vaultB.LoadVaultMetaAsync(ct), keyStoreB));
+
+        return (vaultA, engineA, repoA, wtA, vaultB, engineB, repoB, project, keyStoreA, keyStoreB);
+    }
+
+    private async Task InitBareRepoAsync(string barePath)
+    {
+        Directory.CreateDirectory(barePath);
+        (await _git.RunAsync(["init", "--bare", "-b", "main", barePath])).EnsureSuccess("初始化临时裸仓");
+    }
+
+    private async Task CreateRepoPushedToRemoteAsync(string repoPath, string remoteBarePath)
+    {
+        Directory.CreateDirectory(repoPath);
+        (await _git.RunAsync(["init", "-b", "main", repoPath])).EnsureSuccess("初始化仓库");
+        await CommitCodeOnlyAsync(repoPath, "README.md", "# Demo\n", "chore: initial");
+        (await _git.RunAsync(["-C", repoPath, "remote", "add", "origin", remoteBarePath])).EnsureSuccess("添加 origin");
+        (await _git.RunAsync(["-C", repoPath, "push", "-u", "origin", "main"])).EnsureSuccess("推送初始分支");
+    }
+
+    private async Task CloneRepoAsync(string remoteBarePath, string targetPath)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!); // SAFE: 测试路径必含父目录。
+        (await _git.RunAsync(["clone", remoteBarePath, targetPath])).EnsureSuccess("克隆仓库");
+    }
+
+    private async Task CommitCodeOnlyAsync(string repoPath, string fileName, string content, string message)
+    {
+        await File.WriteAllTextAsync(Path.Combine(repoPath, fileName), content, Utf8NoBom);
+        (await _git.RunAsync(["-C", repoPath, "add", fileName])).EnsureSuccess("暂存代码文件");
+        (await _git.RunAsync([
+            "-C", repoPath,
+            "-c", "user.name=TestDev",
+            "-c", "user.email=test@inver.local",
+            "commit", "-m", message,
+        ])).EnsureSuccess("提交代码文件");
+    }
+
+    private async Task CommitAndPushCodeAsync(string repoPath, string fileName, string content, string message)
+    {
+        await CommitCodeOnlyAsync(repoPath, fileName, content, message);
+        (await _git.RunAsync(["-C", repoPath, "push"])).EnsureSuccess("推送代码文件");
+    }
+
+    private static void ForceDeleteDirectory(string path)
+    {
+        if (!Directory.Exists(path))
+        {
+            return;
+        }
+
+        foreach (string file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+        {
+            try
+            {
+                File.SetAttributes(file, FileAttributes.Normal);
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+
+        try
+        {
+            Directory.Delete(path, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+}
