@@ -7,6 +7,7 @@ using Inver.Core.Domain;
 using Inver.Core.Paths;
 using Inver.Core.Sync;
 using Inver.Git;
+using Inver.Security;
 
 namespace Inver.App.Cli;
 
@@ -23,6 +24,8 @@ public sealed class CliDispatcher
 
     private readonly GitCommandRunner _git;
     private readonly RepoInspector _repoInspector;
+    private readonly SyncCommands _syncCommands;
+    private readonly SecretCommands _secretCommands;
 
     /// <summary>
     /// 初始化命令行分发器。
@@ -31,6 +34,8 @@ public sealed class CliDispatcher
     {
         _git = new GitCommandRunner();
         _repoInspector = new RepoInspector(_git);
+        _syncCommands = new SyncCommands(_git, _repoInspector);
+        _secretCommands = new SecretCommands(_git, _repoInspector);
     }
 
     /// <summary>
@@ -63,10 +68,16 @@ public sealed class CliDispatcher
                 "scan" => await RunScanAsync(rest, cancellationToken),
                 "project" => await RunProjectAsync(rest, cancellationToken),
                 "status" => await RunStatusAsync(rest, cancellationToken),
+                "pull" => await _syncCommands.RunPullAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
+                "push" => await _syncCommands.RunPushAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
+                "sync" => await _syncCommands.RunSyncAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
+                "alert" => await _syncCommands.RunAlertAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
+                "conflict" => await _syncCommands.RunConflictAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
+                "secret" => await _secretCommands.RunAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
                 _ => PrintUnknownCommand(args[0]),
             };
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or KeyNotFoundException or IOException or TimeoutException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or KeyNotFoundException or IOException or TimeoutException or System.Security.Cryptography.CryptographicException)
         {
             await Console.Error.WriteLineAsync($"[Inver] 错误: {ex.Message}");
             return EXIT_ERROR;
@@ -108,6 +119,12 @@ public sealed class CliDispatcher
         Console.WriteLine("  project blank <path-or-id>  为受管工程创建独立孤儿分支与零 Token 空白规范骨架");
         Console.WriteLine("  project clone <path-or-id>  按注册表记录的 repoUrl 一键克隆本机缺失的受管工程");
         Console.WriteLine("  status [target] [options]   查看全部或单个受管工程的四方状态（支持 --fetch / --json）");
+        Console.WriteLine("  pull [target] [options]     拉取基准远端、对齐代码并静默解密本机凭据");
+        Console.WriteLine("  push [target] [options]     校验前置护栏、防泄漏扫描后推送工程上下文");
+        Console.WriteLine("  sync [target] [options]     智能判定并执行安全的双向同步");
+        Console.WriteLine("  alert <list|record>         查看或写入跨机同步告警（Sync Alert）");
+        Console.WriteLine("  conflict <list|resolve>     查看三方上下文冲突并按策略解决");
+        Console.WriteLine("  secret <subcommand>         管理 E2EE 加密凭据、解锁系统密钥链与轮换主口令");
         Console.WriteLine("  --version, -v               显示版本号");
         Console.WriteLine("  --help, -h                  显示帮助");
     }
@@ -149,6 +166,8 @@ public sealed class CliDispatcher
                 Console.WriteLine($"[正常] 本机配置     : 设备={config.DeviceName} | 模式={modeLabel}");
                 Console.WriteLine($"[正常] 开发根目录   : {config.DevRoot}（存在={Directory.Exists(config.DevRoot)}）");
                 Console.WriteLine($"[正常] 基准库目录   : {config.VaultPath}（裸仓存在={Directory.Exists(new VaultPaths(config.VaultPath).BareRepoPath)}）");
+                KeyStoreStatus keyStatus = new CrossPlatformKeyStore(config.VaultPath).GetStatus();
+                Console.WriteLine($"[{(keyStatus.IsAvailable ? "正常" : "提醒")}] 密钥托管后端 : {keyStatus.BackendName} — {keyStatus.SecurityNote}");
             }
         }
 

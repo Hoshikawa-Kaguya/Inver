@@ -1,0 +1,436 @@
+using Inver.Core.Configuration;
+using Inver.Core.Domain;
+using Inver.Core.Security;
+using Inver.Core.Sync;
+using Inver.Git;
+using Inver.Security;
+
+namespace Inver.App.Cli;
+
+/// <summary>
+/// 同步相关 CLI 子命令处理器（pull / push / sync / alert / conflict）。
+/// </summary>
+public sealed class SyncCommands
+{
+    private const int EXIT_OK = 0;
+    private const int EXIT_ERROR = 1;
+    private const int EXIT_USAGE = 2;
+
+    private readonly GitCommandRunner _git;
+    private readonly RepoInspector _repoInspector;
+
+    /// <summary>
+    /// 初始化同步命令处理器。
+    /// </summary>
+    /// <param name="git">Git 命令执行器。</param>
+    /// <param name="repoInspector">代码仓探测器。</param>
+    public SyncCommands(GitCommandRunner git, RepoInspector repoInspector)
+    {
+        ArgumentNullException.ThrowIfNull(git);
+        ArgumentNullException.ThrowIfNull(repoInspector);
+
+        _git = git;
+        _repoInspector = repoInspector;
+    }
+
+    /// <summary>
+    /// 执行 <c>inver pull</c> 子命令。
+    /// </summary>
+    /// <param name="config">本机配置。</param>
+    /// <param name="args">参数列表。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>退出码。</returns>
+    public async Task<int> RunPullAsync(LocalConfig config, string[] args, CancellationToken cancellationToken)
+    {
+        bool skipCodePull = false;
+        string? target = null;
+
+        foreach (string arg in args)
+        {
+            if (arg == "--skip-code")
+            {
+                skipCodePull = true;
+            }
+            else if (arg.StartsWith('-'))
+            {
+                throw new ArgumentException($"pull 不支持参数: {arg}");
+            }
+            else
+            {
+                target = arg;
+            }
+        }
+
+        (VaultRepository vault, SyncEngine engine) = await CreateEngineAsync(config, cancellationToken);
+        IReadOnlyList<string> targets = await ResolveTargetProjectIdsAsync(config, vault, target, cancellationToken);
+        if (targets.Count == 0)
+        {
+            Console.WriteLine("当前无可拉取的受管工程。");
+            return EXIT_OK;
+        }
+
+        PullOptions options = new()
+        {
+            SkipCodePull = skipCodePull,
+        };
+
+        bool anyIssue = false;
+        foreach (string projectId in targets)
+        {
+            SyncOperationResult result = await engine.PullProjectAsync(projectId, options, cancellationToken);
+            PrintSyncResult(result);
+            if (!result.IsSuccess)
+            {
+                anyIssue = true;
+            }
+        }
+
+        return anyIssue ? EXIT_ERROR : EXIT_OK;
+    }
+
+    /// <summary>
+    /// 执行 <c>inver push</c> 子命令。
+    /// </summary>
+    /// <param name="config">本机配置。</param>
+    /// <param name="args">参数列表。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>退出码。</returns>
+    public async Task<int> RunPushAsync(LocalConfig config, string[] args, CancellationToken cancellationToken)
+    {
+        PushOptions options = new();
+        string? target = null;
+
+        for (int index = 0; index < args.Length; index++)
+        {
+            string arg = args[index];
+            switch (arg)
+            {
+                case "--allow-dirty":
+                    options.AllowDirty = true;
+                    break;
+                case "--push-repo":
+                    options.PushCodeRepo = true;
+                    break;
+                case "--ignore-stale-evidence":
+                    options.IgnoreStaleEvidence = true;
+                    break;
+                case "-m":
+                case "--message":
+                    if (index + 1 >= args.Length)
+                    {
+                        throw new ArgumentException($"参数 {arg} 缺少提交说明。");
+                    }
+
+                    index++;
+                    options.CommitMessage = args[index];
+                    break;
+                default:
+                    if (arg.StartsWith('-'))
+                    {
+                        throw new ArgumentException($"push 不支持参数: {arg}");
+                    }
+
+                    target = arg;
+                    break;
+            }
+        }
+
+        (VaultRepository vault, SyncEngine engine) = await CreateEngineAsync(config, cancellationToken);
+        IReadOnlyList<string> targets = await ResolveTargetProjectIdsAsync(config, vault, target, cancellationToken);
+        if (targets.Count == 0)
+        {
+            Console.WriteLine("当前无可推送的受管工程。");
+            return EXIT_OK;
+        }
+
+        bool anyIssue = false;
+        foreach (string projectId in targets)
+        {
+            SyncOperationResult result = await engine.PushProjectAsync(projectId, options, cancellationToken);
+            PrintSyncResult(result);
+            if (!result.IsSuccess)
+            {
+                anyIssue = true;
+            }
+        }
+
+        return anyIssue ? EXIT_ERROR : EXIT_OK;
+    }
+
+    /// <summary>
+    /// 执行 <c>inver sync</c> 智能双向同步子命令。
+    /// </summary>
+    /// <param name="config">本机配置。</param>
+    /// <param name="args">参数列表。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>退出码。</returns>
+    public async Task<int> RunSyncAsync(LocalConfig config, string[] args, CancellationToken cancellationToken)
+    {
+        SyncOptions options = new();
+        string? target = null;
+
+        foreach (string arg in args)
+        {
+            switch (arg)
+            {
+                case "--allow-dirty":
+                    options.Push.AllowDirty = true;
+                    break;
+                case "--push-repo":
+                    options.Push.PushCodeRepo = true;
+                    break;
+                case "--ignore-stale-evidence":
+                    options.Push.IgnoreStaleEvidence = true;
+                    break;
+                case "--skip-code":
+                    options.Pull.SkipCodePull = true;
+                    break;
+                default:
+                    if (arg.StartsWith('-'))
+                    {
+                        throw new ArgumentException($"sync 不支持参数: {arg}");
+                    }
+
+                    target = arg;
+                    break;
+            }
+        }
+
+        (VaultRepository vault, SyncEngine engine) = await CreateEngineAsync(config, cancellationToken);
+        IReadOnlyList<string> targets = await ResolveTargetProjectIdsAsync(config, vault, target, cancellationToken);
+        if (targets.Count == 0)
+        {
+            Console.WriteLine("当前无可同步的受管工程。");
+            return EXIT_OK;
+        }
+
+        bool anyIssue = false;
+        foreach (string projectId in targets)
+        {
+            SyncOperationResult result = await engine.SyncProjectAsync(projectId, options, cancellationToken);
+            PrintSyncResult(result);
+            if (!result.IsSuccess)
+            {
+                anyIssue = true;
+            }
+        }
+
+        return anyIssue ? EXIT_ERROR : EXIT_OK;
+    }
+
+    /// <summary>
+    /// 执行 <c>inver alert</c> 跨机同步告警记账与查看子命令。
+    /// </summary>
+    /// <param name="config">本机配置。</param>
+    /// <param name="args">参数列表。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>退出码。</returns>
+    public async Task<int> RunAlertAsync(LocalConfig config, string[] args, CancellationToken cancellationToken)
+    {
+        if (args.Length == 0)
+        {
+            Console.Error.WriteLine("用法: inver alert <list|record> [project] [-m <说明>]");
+            return EXIT_USAGE;
+        }
+
+        string sub = args[0].Trim().ToLowerInvariant();
+        (VaultRepository vault, SyncEngine engine) = await CreateEngineAsync(config, cancellationToken);
+
+        switch (sub)
+        {
+            case "list":
+            {
+                IReadOnlyList<FourWayStatus> statuses = await vault.InspectAllStatusesAsync(fetchRemotes: false, cancellationToken);
+                int totalAlerts = 0;
+                foreach (FourWayStatus status in statuses)
+                {
+                    foreach (SyncAlert alert in status.AllUnresolvedAlerts)
+                    {
+                        totalAlerts++;
+                        string tag = string.Equals(alert.TargetDeviceId, config.DeviceId, StringComparison.OrdinalIgnoreCase)
+                            ? "[本机待处理]"
+                            : $"[指向 {alert.TargetDeviceName}]";
+                        Console.WriteLine($"{tag} {status.Project.RelPath} | {alert.Id} | {alert.Message} (来源: {alert.CreatedByDeviceName})");
+                    }
+                }
+
+                if (totalAlerts == 0)
+                {
+                    Console.WriteLine("当前无未决的跨机同步告警。");
+                }
+
+                return EXIT_OK;
+            }
+            case "record":
+            {
+                if (args.Length < 2)
+                {
+                    Console.Error.WriteLine("用法: inver alert record <project> [-m <说明>]");
+                    return EXIT_USAGE;
+                }
+
+                string projectTarget = args[1];
+                string? note = null;
+                for (int index = 2; index < args.Length; index++)
+                {
+                    if ((args[index] == "-m" || args[index] == "--message") && index + 1 < args.Length)
+                    {
+                        index++;
+                        note = args[index];
+                    }
+                }
+
+                SyncOperationResult result = await engine.RecordSyncAlertAsync(
+                    projectTarget,
+                    SyncAlertKind.MissingAnchorCommit,
+                    note,
+                    cancellationToken);
+                PrintSyncResult(result);
+                return result.IsSuccess ? EXIT_OK : EXIT_ERROR;
+            }
+            default:
+                Console.Error.WriteLine($"未知 alert 子命令: {sub}");
+                return EXIT_USAGE;
+        }
+    }
+
+    /// <summary>
+    /// 执行 <c>inver conflict</c> 上下文冲突查看与解决子命令。
+    /// </summary>
+    /// <param name="config">本机配置。</param>
+    /// <param name="args">参数列表。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>退出码。</returns>
+    public async Task<int> RunConflictAsync(LocalConfig config, string[] args, CancellationToken cancellationToken)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("用法: inver conflict list <project> | inver conflict resolve <project> <file> --ours|--theirs");
+            return EXIT_USAGE;
+        }
+
+        string sub = args[0].Trim().ToLowerInvariant();
+        string projectTarget = args[1];
+        (_, SyncEngine engine) = await CreateEngineAsync(config, cancellationToken);
+
+        switch (sub)
+        {
+            case "list":
+            {
+                IReadOnlyList<ContextConflictFile> files = await engine.GetConflictFilesAsync(projectTarget, cancellationToken);
+                if (files.Count == 0)
+                {
+                    Console.WriteLine("当前工程上下文无未解决的合并冲突。");
+                    return EXIT_OK;
+                }
+
+                Console.WriteLine($"共发现 {files.Count} 个冲突文件:");
+                foreach (ContextConflictFile file in files)
+                {
+                    Console.WriteLine($"  - {file.RelativePath} (base={(file.BaseContent is not null ? "有" : "无")}, ours={(file.OursContent is not null ? "有" : "无")}, theirs={(file.TheirsContent is not null ? "有" : "无")})");
+                }
+
+                return EXIT_OK;
+            }
+            case "resolve":
+            {
+                if (args.Length < 4)
+                {
+                    Console.Error.WriteLine("用法: inver conflict resolve <project> <file> --ours|--theirs");
+                    return EXIT_USAGE;
+                }
+
+                string fileRelPath = args[2];
+                ConflictResolutionStrategy strategy = args[3] switch
+                {
+                    "--ours" => ConflictResolutionStrategy.UseOurs,
+                    "--theirs" => ConflictResolutionStrategy.UseTheirs,
+                    _ => throw new ArgumentException($"不支持的冲突解决选项: {args[3]}（仅支持 --ours 或 --theirs）"),
+                };
+
+                SyncOperationResult result = await engine.ResolveConflictFileAsync(
+                    projectTarget,
+                    fileRelPath,
+                    strategy,
+                    cancellationToken: cancellationToken);
+                PrintSyncResult(result);
+                return result.IsSuccess ? EXIT_OK : EXIT_ERROR;
+            }
+            default:
+                Console.Error.WriteLine($"未知 conflict 子命令: {sub}");
+                return EXIT_USAGE;
+        }
+    }
+
+    private async Task<(VaultRepository Vault, SyncEngine Engine)> CreateEngineAsync(
+        LocalConfig config,
+        CancellationToken cancellationToken)
+    {
+        VaultRepository vault = new(config, _git, _repoInspector);
+        await vault.InitializeVaultAsync(cancellationToken);
+
+        CrossPlatformKeyStore keyStore = new(config.VaultPath);
+        ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore);
+        SecretLeakScanner leakScanner = new();
+
+        SyncEngine engine = new(config, _git, vault, _repoInspector, leakScanner, secretHook);
+        return (vault, engine);
+    }
+
+    private static async Task<IReadOnlyList<string>> ResolveTargetProjectIdsAsync(
+        LocalConfig config,
+        VaultRepository vault,
+        string? explicitTarget,
+        CancellationToken cancellationToken)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitTarget))
+        {
+            ManagedProjectEntry resolved = await vault.ResolveRegisteredProjectAsync(explicitTarget, cancellationToken);
+            return [resolved.Id];
+        }
+
+        VaultRegistry registry = await vault.LoadRegistryAsync(cancellationToken);
+        HashSet<string>? enabledFilter = config.EnabledProjects.Count > 0
+            ? new HashSet<string>(config.EnabledProjects, StringComparer.OrdinalIgnoreCase)
+            : null;
+
+        return
+        [
+            .. registry.Projects
+                .Where(entry => !entry.Archived && entry.Initialized)
+                .Where(entry => enabledFilter is null || enabledFilter.Contains(entry.Id))
+                .OrderBy(entry => entry.RelPath, StringComparer.OrdinalIgnoreCase)
+                .Select(entry => entry.Id),
+        ];
+    }
+
+    private static void PrintSyncResult(SyncOperationResult result)
+    {
+        string badge = result.Outcome switch
+        {
+            SyncOutcome.UpToDate or SyncOutcome.Pulled or SyncOutcome.Pushed or SyncOutcome.Merged => "[✓]",
+            SyncOutcome.AlertRecorded => "[!]",
+            SyncOutcome.Conflict => "[⚡]",
+            SyncOutcome.Blocked => "[阻断]",
+            SyncOutcome.Failed => "[失败]",
+            _ => "[?]",
+        };
+
+        Console.WriteLine($"{badge} {result.Project.RelPath} ({result.Outcome}) — {result.Message}");
+
+        if (!string.IsNullOrWhiteSpace(result.NextStepHint))
+        {
+            Console.WriteLine($"    建议: {result.NextStepHint}");
+        }
+
+        foreach (SecretLeakFinding leak in result.LeakFindings)
+        {
+            Console.WriteLine($"    [泄漏拦截] {leak.RelativePath}:{leak.LineNumber} ({leak.RuleName}) -> {leak.MaskedPreview}");
+        }
+
+        foreach (ContextConflictFile conflict in result.ConflictFiles)
+        {
+            Console.WriteLine($"    [冲突文件] {conflict.RelativePath}");
+        }
+    }
+}
