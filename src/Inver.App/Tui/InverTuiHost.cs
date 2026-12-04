@@ -1,13 +1,17 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using Inver.Agents;
+using Inver.App.Cli;
+using Inver.Core.Concurrency;
 using Inver.Core.Configuration;
 using Inver.Core.Discovery;
 using Inver.Core.Domain;
 using Inver.Core.Import;
 using Inver.Core.Inspection;
 using Inver.Core.Localization;
+using Inver.Core.Paths;
 using Inver.Core.Sync;
 using Inver.Git;
 using Inver.Mcp;
@@ -42,7 +46,7 @@ public sealed class InverTuiHost
     private List<FourWayStatus> _statuses = [];
     private List<DiscoveredRepo> _unregisteredRepos = [];
     private KeyStoreStatus _keyStoreStatus = new();
-    private bool _isBusy;
+    private int _isBusy;
 
     /// <summary>
     /// 初始化 TUI 主控制台宿主。
@@ -83,7 +87,7 @@ public sealed class InverTuiHost
         string? initialFocusProject = null,
         CancellationToken cancellationToken = default)
     {
-        VaultRepository vault = new(_config, _git, _repoInspector);
+        VaultRepository vault = new(_config, _git, _repoInspector, _loc);
         await vault.InitializeVaultAsync(cancellationToken);
 
         await using TuiIpcServer ipcServer = new(_config.VaultPath, HandleIpcMessage);
@@ -221,19 +225,18 @@ public sealed class InverTuiHost
 
     private void TriggerRefresh(string? focusTarget, bool fetchRemotes)
     {
-        if (_isBusy)
+        if (!TryBeginBusy())
         {
             return;
         }
 
-        _isBusy = true;
         AppendActivity(_loc.GetString("tui.status.loading"));
 
         _ = Task.Run(async () =>
         {
             try
             {
-                VaultRepository vault = new(_config, _git, _repoInspector);
+                VaultRepository vault = new(_config, _git, _repoInspector, _loc);
                 IReadOnlyList<FourWayStatus> loaded = await vault.InspectAllStatusesAsync(fetchRemotes: fetchRemotes);
                 KeyStoreStatus keyStatus = new CrossPlatformKeyStore(_config.VaultPath).GetStatus();
 
@@ -245,13 +248,13 @@ public sealed class InverTuiHost
                     AppendActivity(_loc.Format("tui.status.ready", _statuses.Count));
                 });
             }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException or ArgumentException)
+            catch (Exception ex) when (IsHandledOperationalException(ex))
             {
                 AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
             }
             finally
             {
-                _isBusy = false;
+                EndBusy();
             }
         });
     }
@@ -347,19 +350,18 @@ public sealed class InverTuiHost
 
     private void TriggerScan()
     {
-        if (_isBusy || _app is null)
+        if (_app is null || !TryBeginBusy())
         {
             return;
         }
 
-        _isBusy = true;
         AppendActivity(_loc.Format("tui.status.busy", "scan"));
 
         _ = Task.Run(async () =>
         {
             try
             {
-                VaultRepository vault = new(_config, _git, _repoInspector);
+                VaultRepository vault = new(_config, _git, _repoInspector, _loc);
                 VaultRegistry registry = await vault.LoadRegistryAsync();
                 IEnumerable<string> registered = registry.Projects
                     .Where(entry => !entry.Archived)
@@ -397,29 +399,40 @@ public sealed class InverTuiHost
                     }
                 });
             }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException or ArgumentException)
+            catch (Exception ex) when (IsHandledOperationalException(ex))
             {
                 AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
             }
             finally
             {
-                _isBusy = false;
+                EndBusy();
             }
         });
     }
 
     private void EnrollRepositoriesInBackground(List<DiscoveredRepo> repos)
     {
+        if (!TryBeginBusy())
+        {
+            return;
+        }
+
         _ = Task.Run(async () =>
         {
             try
             {
-                VaultRepository vault = new(_config, _git, _repoInspector);
+                VaultRepository vault = new(_config, _git, _repoInspector, _loc);
                 foreach (DiscoveredRepo repo in repos)
                 {
-                    _ = await vault.RegisterProjectAsync(repo.RelPath);
+                    _ = await vault.RegisterProjectAsync(repo.RelPath, pushMetaIfSynced: false);
                 }
 
+                if (!vault.IsLocalOnlyMode && repos.Count > 0)
+                {
+                    await vault.PushBranchAsync(ProjectIdGenerator.META_BRANCH_NAME);
+                }
+
+                EndBusy();
                 _app?.Invoke(() =>
                 {
                     _unregisteredRepos = [];
@@ -427,9 +440,13 @@ public sealed class InverTuiHost
                     TriggerRefresh(null, fetchRemotes: false);
                 });
             }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException or ArgumentException)
+            catch (Exception ex) when (IsHandledOperationalException(ex))
             {
                 AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
+            }
+            finally
+            {
+                EndBusy();
             }
         });
     }
@@ -443,12 +460,11 @@ public sealed class InverTuiHost
             return;
         }
 
-        if (_isBusy)
+        if (!TryBeginBusy())
         {
             return;
         }
 
-        _isBusy = true;
         AppendActivity(_loc.Format("tui.status.busy", $"{mode} {selected.Project.RelPath}"));
 
         _ = Task.Run(async () =>
@@ -463,6 +479,7 @@ public sealed class InverTuiHost
                     _ => await engine.SyncProjectAsync(selected.Project.Id),
                 };
 
+                EndBusy();
                 _app?.Invoke(() =>
                 {
                     string summary = string.IsNullOrWhiteSpace(result.NextStepHint)
@@ -474,14 +491,16 @@ public sealed class InverTuiHost
                         _ = MessageBox.ErrorQuery(_app, mode.ToUpperInvariant(), summary, _loc.GetString("tui.dialog.ok"));
                     }
 
-                    _isBusy = false;
                     TriggerRefresh(selected.Project.Id, fetchRemotes: false);
                 });
             }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException or ArgumentException)
+            catch (Exception ex) when (IsHandledOperationalException(ex))
             {
                 AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
-                _isBusy = false;
+            }
+            finally
+            {
+                EndBusy();
             }
         });
     }
@@ -495,31 +514,33 @@ public sealed class InverTuiHost
             return;
         }
 
-        if (_isBusy)
+        if (!TryBeginBusy())
         {
             return;
         }
 
-        _isBusy = true;
         AppendActivity(_loc.Format("tui.status.busy", $"blank {selected.Project.RelPath}"));
 
         _ = Task.Run(async () =>
         {
             try
             {
-                VaultRepository vault = new(_config, _git, _repoInspector);
+                VaultRepository vault = new(_config, _git, _repoInspector, _loc);
                 _ = await vault.InitializeProjectSpaceAsync(selected.Project.Id);
+                EndBusy();
                 _app?.Invoke(() =>
                 {
                     AppendActivity(_loc.Format("inspect.init_done", selected.Project.RelPath));
-                    _isBusy = false;
                     TriggerRefresh(selected.Project.Id, fetchRemotes: false);
                 });
             }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException or ArgumentException)
+            catch (Exception ex) when (IsHandledOperationalException(ex))
             {
                 AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
-                _isBusy = false;
+            }
+            finally
+            {
+                EndBusy();
             }
         });
     }
@@ -533,12 +554,11 @@ public sealed class InverTuiHost
             return;
         }
 
-        if (_isBusy)
+        if (!TryBeginBusy())
         {
             return;
         }
 
-        _isBusy = true;
         AppendActivity(_loc.Format("tui.status.busy", $"inspect {selected.Project.RelPath}"));
 
         _ = Task.Run(async () =>
@@ -552,15 +572,9 @@ public sealed class InverTuiHost
                     history,
                     _loc);
 
-                if (!selected.Project.Initialized)
-                {
-                    VaultRepository vault = new(_config, _git, _repoInspector);
-                    _ = await vault.InitializeProjectSpaceAsync(selected.Project.Id);
-                }
-
+                EndBusy();
                 _app.Invoke(() =>
                 {
-                    _isBusy = false;
                     string summary = FormatInspectionPopupSummary(selected.Project.RelPath, report);
                     int? choice = MessageBox.Query(
                         _app,
@@ -582,13 +596,50 @@ public sealed class InverTuiHost
                         ? _promptBuilder.BuildInitLightweightPrompt(selected.Project.RelPath, selected.LocalRepoPath, report)
                         : _promptBuilder.BuildInitFullPrompt(selected.Project.RelPath, selected.LocalRepoPath, report);
 
-                    LaunchAgentModal(selected.Project.Id, selected.LocalRepoPath, workflow, prompt);
+                    PrepareSpaceAndLaunchAgent(selected, workflow, prompt);
                 });
             }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException or ArgumentException)
+            catch (Exception ex) when (IsHandledOperationalException(ex))
             {
                 AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
-                _isBusy = false;
+            }
+            finally
+            {
+                EndBusy();
+            }
+        });
+    }
+
+    // 仅在用户确认初始化模式后才创建孤儿分支与骨架，避免取消弹窗时产生副作用写入。
+    private void PrepareSpaceAndLaunchAgent(FourWayStatus selected, AgentWorkflowKind workflow, string prompt)
+    {
+        if (selected.Project.Initialized)
+        {
+            LaunchAgentModal(selected.Project.Id, selected.LocalRepoPath, workflow, prompt);
+            return;
+        }
+
+        if (!TryBeginBusy())
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                VaultRepository vault = new(_config, _git, _repoInspector, _loc);
+                _ = await vault.InitializeProjectSpaceAsync(selected.Project.Id);
+                EndBusy();
+                _app?.Invoke(() => LaunchAgentModal(selected.Project.Id, selected.LocalRepoPath, workflow, prompt));
+            }
+            catch (Exception ex) when (IsHandledOperationalException(ex))
+            {
+                AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
+            }
+            finally
+            {
+                EndBusy();
             }
         });
     }
@@ -675,7 +726,11 @@ public sealed class InverTuiHost
 
     private void RunImportInBackground(FourWayStatus selected, string sourceDir, bool launchAgent)
     {
-        _isBusy = true;
+        if (!TryBeginBusy())
+        {
+            return;
+        }
+
         AppendActivity(_loc.Format("tui.status.busy", $"import {sourceDir}"));
 
         _ = Task.Run(async () =>
@@ -688,19 +743,23 @@ public sealed class InverTuiHost
                     new SecretLeakScanner(),
                     _loc);
 
-                VaultRepository vault = new(_config, _git, _repoInspector);
+                VaultRepository vault = new(_config, _git, _repoInspector, _loc);
                 string wtPath = selected.Project.Initialized
                     ? await vault.EnsureProjectWorktreeAsync(selected.Project)
                     : (await vault.InitializeProjectSpaceAsync(selected.Project.Id)).WorktreePath;
 
-                ImportExecutionResult result = await ExternalContextImporter.ExecuteFastImportAsync(
-                    plan,
-                    wtPath,
-                    _config.Limits);
+                ImportExecutionResult result;
+                await using (ProjectLock projectLock = await ProjectLock.AcquireAsync(vault.Paths.VaultRoot, selected.Project.Id))
+                {
+                    result = await ExternalContextImporter.ExecuteFastImportAsync(
+                        plan,
+                        wtPath,
+                        _config.Limits);
+                }
 
+                EndBusy();
                 _app?.Invoke(() =>
                 {
-                    _isBusy = false;
                     AppendActivity(_loc.Format(
                         "import.done",
                         result.ImportedTrackedFiles.Count,
@@ -725,10 +784,13 @@ public sealed class InverTuiHost
                     }
                 });
             }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException or ArgumentException)
+            catch (Exception ex) when (IsHandledOperationalException(ex))
             {
                 AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
-                _isBusy = false;
+            }
+            finally
+            {
+                EndBusy();
             }
         });
     }
@@ -761,7 +823,7 @@ public sealed class InverTuiHost
                         AgentWorkflowKind.ContextConflictMerge,
                         prompt));
                 }
-                catch (Exception ex) when (ex is IOException or InvalidOperationException or ArgumentException)
+                catch (Exception ex) when (IsHandledOperationalException(ex))
                 {
                     AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
                 }
@@ -788,7 +850,7 @@ public sealed class InverTuiHost
                         AgentWorkflowKind.CodeConflictDiagnose,
                         prompt));
                 }
-                catch (Exception ex) when (ex is IOException or InvalidOperationException or ArgumentException)
+                catch (Exception ex) when (IsHandledOperationalException(ex))
                 {
                     AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
                 }
@@ -834,12 +896,11 @@ public sealed class InverTuiHost
 
     private void TriggerRules()
     {
-        if (_app is null || _isBusy)
+        if (_app is null || !TryBeginBusy())
         {
             return;
         }
 
-        _isBusy = true;
         _ = Task.Run(async () =>
         {
             try
@@ -858,9 +919,9 @@ public sealed class InverTuiHost
                     sb.AppendLine(CultureInfo.InvariantCulture, $"{st.Target.Name,-12} | Rules: {ruleText} | MCP: {mcpText}");
                 }
 
+                EndBusy();
                 _app.Invoke(() =>
                 {
-                    _isBusy = false;
                     int? choice = MessageBox.Query(
                         _app,
                         _loc.GetString("tui.dialog.rules.title"),
@@ -879,10 +940,13 @@ public sealed class InverTuiHost
                     }
                 });
             }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException or ArgumentException)
+            catch (Exception ex) when (IsHandledOperationalException(ex))
             {
                 AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
-                _isBusy = false;
+            }
+            finally
+            {
+                EndBusy();
             }
         });
     }
@@ -896,7 +960,7 @@ public sealed class InverTuiHost
                 AgentBindingService service = new(localization: _loc);
                 if (inject)
                 {
-                    string cmd = ResolveCurrentExecutable();
+                    string cmd = CliDispatcher.ResolveCurrentExecutable();
                     _ = await service.InjectAsync(cmd, languageCode: _loc.CurrentLanguage);
                     AppendActivity(_loc.Format("rules.inject.done", _loc.CurrentLanguage, cmd));
                 }
@@ -906,7 +970,7 @@ public sealed class InverTuiHost
                     AppendActivity(_loc.GetString("rules.eject.done"));
                 }
             }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException or ArgumentException)
+            catch (Exception ex) when (IsHandledOperationalException(ex))
             {
                 AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
             }
@@ -946,12 +1010,24 @@ public sealed class InverTuiHost
 
     private async Task<SyncEngine> CreateSyncEngineAsync()
     {
-        VaultRepository vault = new(_config, _git, _repoInspector);
+        VaultRepository vault = new(_config, _git, _repoInspector, _loc);
         await vault.InitializeVaultAsync();
         CrossPlatformKeyStore keyStore = new(_config.VaultPath);
         ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore);
         return new SyncEngine(_config, _git, vault, _repoInspector, new SecretLeakScanner(), secretHook, _loc);
     }
+
+    private bool TryBeginBusy() => Interlocked.CompareExchange(ref _isBusy, 1, 0) == 0;
+
+    private void EndBusy() => Volatile.Write(ref _isBusy, 0);
+
+    private static bool IsHandledOperationalException(Exception ex) => ex is
+        IOException
+        or InvalidOperationException
+        or ArgumentException
+        or KeyNotFoundException
+        or TimeoutException
+        or CryptographicException;
 
     private FourWayStatus? GetSelectedManagedStatus()
     {
@@ -1028,18 +1104,6 @@ public sealed class InverTuiHost
         }
 
         return ProjectSecretManager.ListSecrets(worktreePath).Count;
-    }
-
-    private static string ResolveCurrentExecutable()
-    {
-        string? processPath = Environment.ProcessPath;
-        if (!string.IsNullOrWhiteSpace(processPath)
-            && !Path.GetFileNameWithoutExtension(processPath).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
-        {
-            return processPath;
-        }
-
-        return "inver";
     }
 
     private sealed class TuiViewHandles

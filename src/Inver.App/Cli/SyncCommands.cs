@@ -399,14 +399,7 @@ public sealed class SyncCommands
             }
         }
 
-        VaultRegistry registry = await vault.LoadRegistryAsync(cancellationToken);
-        ManagedProjectEntry? project = registry.FindById(projectTarget)
-            ?? registry.FindByRelativePath(RelativePathNormalizer.ToRelativePath(config.DevRoot, projectTarget));
-        if (project is null)
-        {
-            throw new KeyNotFoundException($"注册表中未找到受管工程: {projectTarget}");
-        }
-
+        ManagedProjectEntry project = await vault.ResolveRegisteredProjectAsync(projectTarget, cancellationToken);
         FourWayStatus status = await vault.InspectFourWayStatusAsync(project, fetchRemotes: false, cancellationToken);
         string localRepoPath = RelativePathNormalizer.ResolveLocalPath(config.DevRoot, project.RelPath);
         HeadlessSessionConsole consoleHost = new(localization: _loc);
@@ -458,14 +451,14 @@ public sealed class SyncCommands
         LocalConfig config,
         CancellationToken cancellationToken)
     {
-        VaultRepository vault = new(config, _git, _repoInspector);
+        VaultRepository vault = new(config, _git, _repoInspector, _loc);
         await vault.InitializeVaultAsync(cancellationToken);
 
         CrossPlatformKeyStore keyStore = new(config.VaultPath);
         ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore);
         SecretLeakScanner leakScanner = new();
 
-        SyncEngine engine = new(config, _git, vault, _repoInspector, leakScanner, secretHook);
+        SyncEngine engine = new(config, _git, vault, _repoInspector, leakScanner, secretHook, _loc);
         return (vault, engine);
     }
 

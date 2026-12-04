@@ -46,17 +46,25 @@ public sealed class McpCommand
     /// <returns>退出码。</returns>
     public async Task<int> RunAsync(LocalConfig config, CancellationToken cancellationToken)
     {
-        VaultRepository vault = new(config, _git, _repoInspector);
+        VaultRepository vault = new(config, _git, _repoInspector, _localization);
         await vault.InitializeVaultAsync(cancellationToken);
 
         CrossPlatformKeyStore keyStore = new(config.VaultPath);
         ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore);
         SecretLeakScanner leakScanner = new();
         TuiIpcCoordinator tuiCoordinator = new(config.VaultPath);
-        ContextToolService toolService = new(config, vault, leakScanner, secretHook, tuiCoordinator, _localization);
+        string executablePath = CliDispatcher.ResolveCurrentExecutable();
+        ContextToolService toolService = new(
+            config,
+            vault,
+            leakScanner,
+            secretHook,
+            tuiCoordinator,
+            _localization,
+            executablePath);
 
         // 异步触发单实例 TUI 检测与独立终端拉起，绝不阻塞或污染 MCP stdio 协议通道。
-        _ = Task.Run(() => TryEnsureTuiOnMcpStartupAsync(config, vault, toolService, tuiCoordinator, cancellationToken), cancellationToken);
+        _ = Task.Run(() => TryEnsureTuiOnMcpStartupAsync(config, vault, toolService, tuiCoordinator, executablePath, cancellationToken), cancellationToken);
 
         StdioMcpServer server = new(toolService, Console.In, Console.Out, _localization);
         await server.RunAsync(cancellationToken);
@@ -68,6 +76,7 @@ public sealed class McpCommand
         VaultRepository vault,
         ContextToolService toolService,
         TuiIpcCoordinator tuiCoordinator,
+        string executablePath,
         CancellationToken cancellationToken)
     {
         try
@@ -82,7 +91,6 @@ public sealed class McpCommand
                 requiresAttention = status.Health != SyncHealth.Aligned || status.StaleEvidenceCount > 0;
             }
 
-            string executablePath = ResolveInverExecutablePath();
             _ = await tuiCoordinator.EnsureTuiRunningAsync(
                 config,
                 matched?.Id,
@@ -94,17 +102,5 @@ public sealed class McpCommand
         {
             // 启动期 TUI 协调失败不影响 MCP 协议服务运行。
         }
-    }
-
-    private static string ResolveInverExecutablePath()
-    {
-        string? processPath = Environment.ProcessPath;
-        if (!string.IsNullOrWhiteSpace(processPath)
-            && !Path.GetFileNameWithoutExtension(processPath).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
-        {
-            return processPath;
-        }
-
-        return "inver";
     }
 }

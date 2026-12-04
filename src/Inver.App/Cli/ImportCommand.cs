@@ -1,4 +1,5 @@
 using Inver.Agents;
+using Inver.Core.Concurrency;
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
 using Inver.Core.Import;
@@ -83,7 +84,19 @@ public sealed class ImportCommand
             return EXIT_OK;
         }
 
-        VaultRepository vault = new(config, _git, _repoInspector);
+        if (!options.AssumeYes && !Console.IsInputRedirected)
+        {
+            Console.Write(_loc.Format("import.confirm.prompt", options.Target));
+            string answer = (Console.ReadLine() ?? string.Empty).Trim();
+            if (string.Equals(answer, "n", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(answer, "no", StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine(_loc.GetString("import.cancelled"));
+                return EXIT_OK;
+            }
+        }
+
+        VaultRepository vault = new(config, _git, _repoInspector, _loc);
         await vault.InitializeVaultAsync(cancellationToken);
 
         VaultRegistry registry = await vault.LoadRegistryAsync(cancellationToken);
@@ -107,12 +120,19 @@ public sealed class ImportCommand
             UpdateStateEntry = true,
         };
 
-        ImportExecutionResult importResult = await ExternalContextImporter.ExecuteFastImportAsync(
-            plan,
-            worktreePath,
-            config.Limits,
-            execOptions,
-            cancellationToken);
+        ImportExecutionResult importResult;
+        await using (ProjectLock projectLock = await ProjectLock.AcquireAsync(
+            vault.Paths.VaultRoot,
+            project.Id,
+            cancellationToken: cancellationToken))
+        {
+            importResult = await ExternalContextImporter.ExecuteFastImportAsync(
+                plan,
+                worktreePath,
+                config.Limits,
+                execOptions,
+                cancellationToken);
+        }
 
         Console.WriteLine(_loc.Format(
             "import.done",

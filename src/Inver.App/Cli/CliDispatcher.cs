@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Reflection;
 using System.Text.Json;
+using Inver.Agents;
 using Inver.App.Tui;
 using Inver.Core.Configuration;
 using Inver.Core.Discovery;
@@ -264,7 +265,7 @@ public sealed class CliDispatcher
 
         foreach (string binary in SupportedAgentBinaries)
         {
-            string? resolvedPath = FindExecutableInPath(binary);
+            string? resolvedPath = AgentExecutableLocator.FindInPath(binary);
             string cliStatus = resolvedPath is null
                 ? _loc.GetString("doctor.agents.missing")
                 : _loc.Format("doctor.agents.ready", resolvedPath);
@@ -388,8 +389,8 @@ public sealed class CliDispatcher
             config.Language = explicitLanguage;
         }
 
-        VaultRepository vault = new(config, _git, _repoInspector);
-        await vault.InitializeVaultAsync(cancellationToken);
+        VaultRepository vault = new(config, _git, _repoInspector, _loc);
+        await vault.InitializeVaultAsync(fetchRemote: true, cancellationToken);
         await configStore.SaveAsync(config, cancellationToken);
 
         Console.WriteLine("[Inver] 初始化完成:");
@@ -430,7 +431,7 @@ public sealed class CliDispatcher
             }
         }
 
-        VaultRepository vault = new(config, _git, _repoInspector);
+        VaultRepository vault = new(config, _git, _repoInspector, _loc);
         VaultRegistry registry = await vault.LoadRegistryAsync(cancellationToken);
         IEnumerable<string> registeredPaths = registry.Projects
             .Where(entry => !entry.Archived)
@@ -460,7 +461,7 @@ public sealed class CliDispatcher
         string target = args[1];
 
         LocalConfig config = await LoadRequiredConfigAsync(cancellationToken);
-        VaultRepository vault = new(config, _git, _repoInspector);
+        VaultRepository vault = new(config, _git, _repoInspector, _loc);
         await vault.InitializeVaultAsync(cancellationToken);
 
         switch (subCommand)
@@ -483,14 +484,7 @@ public sealed class CliDispatcher
             }
             case "clone":
             {
-                VaultRegistry registry = await vault.LoadRegistryAsync(cancellationToken);
-                ManagedProjectEntry? entry = registry.FindById(target)
-                    ?? registry.FindByRelativePath(RelativePathNormalizer.ToRelativePath(config.DevRoot, target));
-                if (entry is null)
-                {
-                    throw new KeyNotFoundException($"注册表中未找到受管工程: {target}");
-                }
-
+                ManagedProjectEntry entry = await vault.ResolveRegisteredProjectAsync(target, cancellationToken);
                 if (string.IsNullOrWhiteSpace(entry.RepoUrl))
                 {
                     throw new InvalidOperationException($"受管工程 {entry.RelPath} 未记录 repoUrl，请手动克隆。");
@@ -541,20 +535,13 @@ public sealed class CliDispatcher
         }
 
         LocalConfig config = await LoadRequiredConfigAsync(cancellationToken);
-        VaultRepository vault = new(config, _git, _repoInspector);
+        VaultRepository vault = new(config, _git, _repoInspector, _loc);
         await vault.InitializeVaultAsync(cancellationToken);
 
         IReadOnlyList<FourWayStatus> statuses;
         if (targetProject is not null)
         {
-            VaultRegistry registry = await vault.LoadRegistryAsync(cancellationToken);
-            ManagedProjectEntry? entry = registry.FindById(targetProject)
-                ?? registry.FindByRelativePath(RelativePathNormalizer.ToRelativePath(config.DevRoot, targetProject));
-            if (entry is null)
-            {
-                throw new KeyNotFoundException($"注册表中未找到受管工程: {targetProject}");
-            }
-
+            ManagedProjectEntry entry = await vault.ResolveRegisteredProjectAsync(targetProject, cancellationToken);
             FourWayStatus single = await vault.InspectFourWayStatusAsync(entry, fetchRemotes: fetch, cancellationToken: cancellationToken);
             statuses = [single];
         }
@@ -577,7 +564,7 @@ public sealed class CliDispatcher
 
         foreach (FourWayStatus status in statuses)
         {
-            string badge = GetHealthBadge(status.Health);
+            string badge = TuiDashboardFormatter.GetHealthBadge(status.Health, _loc);
             Console.WriteLine($"{badge} {status.Project.RelPath} ({status.Health})");
             Console.WriteLine($"    摘要: {status.Summary}");
             Console.WriteLine($"    建议: {status.RecommendedAction}");
@@ -664,19 +651,16 @@ public sealed class CliDispatcher
         return string.IsNullOrWhiteSpace(line) ? defaultValue : line.Trim();
     }
 
-    private static string GetHealthBadge(SyncHealth health)
+    internal static string ResolveCurrentExecutable()
     {
-        return health switch
+        string? processPath = Environment.ProcessPath;
+        if (!string.IsNullOrWhiteSpace(processPath)
+            && !Path.GetFileNameWithoutExtension(processPath).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
         {
-            SyncHealth.Aligned => "[✓]",
-            SyncHealth.NeedPull => "[↓]",
-            SyncHealth.NeedPush => "[↑]",
-            SyncHealth.PendingInit => "[○]",
-            SyncHealth.MissingLocalRepo => "[未克隆]",
-            SyncHealth.ContextConflict or SyncHealth.RepoDiverged or SyncHealth.BothChanged or SyncHealth.DirtyConflict => "[⚡]",
-            SyncHealth.AlertIntercepted or SyncHealth.MissingAnchor or SyncHealth.BranchMismatch or SyncHealth.InvalidRepo => "[!]",
-            _ => "[?]",
-        };
+            return processPath;
+        }
+
+        return "inver";
     }
 
     private static string GetAssemblyVersion()
@@ -690,33 +674,5 @@ public sealed class CliDispatcher
 
         Version? version = assembly.GetName().Version;
         return version is null ? "0.1.0" : version.ToString(3);
-    }
-
-    private static string? FindExecutableInPath(string commandName)
-    {
-        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
-        if (string.IsNullOrWhiteSpace(pathEnv))
-        {
-            return null;
-        }
-
-        string[] extensions = OperatingSystem.IsWindows()
-            ? [".exe", ".cmd", ".bat", ".ps1"]
-            : [string.Empty];
-
-        string[] directories = pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries);
-        foreach (string dir in directories)
-        {
-            foreach (string ext in extensions)
-            {
-                string candidate = Path.Combine(dir.Trim(), commandName + ext);
-                if (File.Exists(candidate))
-                {
-                    return candidate;
-                }
-            }
-        }
-
-        return null;
     }
 }

@@ -66,7 +66,7 @@ public sealed class InitCommand
             return EXIT_USAGE;
         }
 
-        VaultRepository vault = new(config, _git, _repoInspector);
+        VaultRepository vault = new(config, _git, _repoInspector, _loc);
         await vault.InitializeVaultAsync(cancellationToken);
 
         ManagedProjectEntry project = await ResolveOrRegisterProjectAsync(config, vault, options.Target, cancellationToken);

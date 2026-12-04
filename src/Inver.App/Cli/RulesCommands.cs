@@ -97,7 +97,7 @@ public sealed class RulesCommands
     {
         string targetLang = ruleLanguage ?? loc.CurrentLanguage;
         string inverCommand = string.IsNullOrWhiteSpace(customCommand)
-            ? ResolveCurrentInverCommand()
+            ? CliDispatcher.ResolveCurrentExecutable()
             : customCommand.Trim();
 
         IReadOnlyList<AgentBindingActionResult> results = await service.InjectAsync(
@@ -187,17 +187,5 @@ public sealed class RulesCommands
         }
 
         return (filter, ruleLanguage, customCommand);
-    }
-
-    private static string ResolveCurrentInverCommand()
-    {
-        string? processPath = Environment.ProcessPath;
-        if (!string.IsNullOrWhiteSpace(processPath)
-            && !Path.GetFileNameWithoutExtension(processPath).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
-        {
-            return processPath;
-        }
-
-        return "inver";
     }
 }

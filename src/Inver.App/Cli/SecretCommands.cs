@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using Inver.Core.Concurrency;
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
 using Inver.Git;
@@ -268,6 +269,11 @@ public sealed class SecretCommands
 
         try
         {
+            await using ProjectLock projectLock = await ProjectLock.AcquireAsync(
+                vault.Paths.VaultRoot,
+                project.Id,
+                cancellationToken: cancellationToken);
+
             SecretDescriptor descriptor = await ProjectSecretManager.AddOrUpdateAsync(
                 worktreePath,
                 project.Id,
@@ -301,7 +307,14 @@ public sealed class SecretCommands
 
         ManagedProjectEntry project = await vault.ResolveRegisteredProjectAsync(args[0], cancellationToken);
         string worktreePath = vault.Paths.GetProjectWorktreePath(project.Id);
-        bool removed = ProjectSecretManager.Remove(worktreePath, args[1]);
+        bool removed;
+        await using (ProjectLock projectLock = await ProjectLock.AcquireAsync(
+            vault.Paths.VaultRoot,
+            project.Id,
+            cancellationToken: cancellationToken))
+        {
+            removed = ProjectSecretManager.Remove(worktreePath, args[1]);
+        }
         Console.WriteLine(removed
             ? $"[Inver] 已移除凭据 {args[1]} 的密文与本机副本。"
             : $"[Inver] 未找到凭据: {args[1]}");

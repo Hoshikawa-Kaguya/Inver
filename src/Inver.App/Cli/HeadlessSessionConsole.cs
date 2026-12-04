@@ -11,18 +11,26 @@ public sealed class HeadlessSessionConsole
 {
     private readonly AgentRunnerRegistry _registry;
     private readonly ILocalizationService _loc;
+    private readonly TextWriter _output;
+    private readonly TextWriter _errorOutput;
 
     /// <summary>
     /// 初始化无头会话控制台宿主。
     /// </summary>
     /// <param name="registry">Agent 驱动注册表。</param>
     /// <param name="localization">多语言服务。</param>
+    /// <param name="output">标准输出写入器（默认 <see cref="Console.Out"/>）。</param>
+    /// <param name="errorOutput">标准错误写入器（默认 <see cref="Console.Error"/>）。</param>
     public HeadlessSessionConsole(
         AgentRunnerRegistry? registry = null,
-        ILocalizationService? localization = null)
+        ILocalizationService? localization = null,
+        TextWriter? output = null,
+        TextWriter? errorOutput = null)
     {
         _registry = registry ?? new AgentRunnerRegistry();
         _loc = localization ?? LocalizationService.Default;
+        _output = output ?? Console.Out;
+        _errorOutput = errorOutput ?? Console.Error;
     }
 
     /// <summary>
@@ -42,7 +50,7 @@ public sealed class HeadlessSessionConsole
         CancellationToken cancellationToken = default)
     {
         IAgentRunner runner = _registry.ResolveAvailableRunner(explicitAgent, config.DefaultAgent);
-        Console.WriteLine(_loc.Format("agent.session.starting", runner.BinaryName, request.Workflow));
+        _output.WriteLine(_loc.Format("agent.session.starting", runner.BinaryName, request.Workflow));
 
         await using IAgentSession session = await runner.StartSessionAsync(request, cancellationToken);
         string? currentPrompt = initialPrompt;
@@ -50,84 +58,14 @@ public sealed class HeadlessSessionConsole
 
         while (!string.IsNullOrWhiteSpace(currentPrompt) && !cancellationToken.IsCancellationRequested)
         {
-            bool emittedDelta = false;
-            await foreach (AgentStreamEvent evt in session.SendTurnAsync(currentPrompt, cancellationToken))
-            {
-                switch (evt.Kind)
-                {
-                    case AgentEventKind.SessionStarted:
-                        Console.WriteLine(_loc.Format("agent.session.started", evt.SessionId ?? "N/A"));
-                        break;
-
-                    case AgentEventKind.ToolUse:
-                        if (emittedDelta)
-                        {
-                            Console.WriteLine();
-                            emittedDelta = false;
-                        }
-
-                        Console.WriteLine(_loc.Format("agent.session.tool", evt.ToolName ?? evt.Text));
-                        break;
-
-                    case AgentEventKind.AssistantTextDelta:
-                        Console.Write(evt.Text);
-                        emittedDelta = true;
-                        break;
-
-                    case AgentEventKind.AssistantMessage:
-                        if (!emittedDelta && !string.IsNullOrEmpty(evt.Text))
-                        {
-                            Console.WriteLine(evt.Text);
-                        }
-                        else if (emittedDelta)
-                        {
-                            Console.WriteLine();
-                            emittedDelta = false;
-                        }
-
-                        break;
-
-                    case AgentEventKind.Status:
-                        if (!string.IsNullOrWhiteSpace(evt.Text))
-                        {
-                            Console.WriteLine($"  {evt.Text}");
-                        }
-
-                        break;
-
-                    case AgentEventKind.Error:
-                        if (emittedDelta)
-                        {
-                            Console.WriteLine();
-                            emittedDelta = false;
-                        }
-
-                        Console.Error.WriteLine(_loc.Format("agent.session.error", evt.Text));
-                        hadError = true;
-                        break;
-
-                    case AgentEventKind.TurnCompleted:
-                        if (emittedDelta)
-                        {
-                            Console.WriteLine();
-                            emittedDelta = false;
-                        }
-                        else if (!string.IsNullOrWhiteSpace(evt.Text))
-                        {
-                            Console.WriteLine(evt.Text);
-                        }
-
-                        break;
-                }
-            }
-
+            hadError = await RenderTurnEventsAsync(session.SendTurnAsync(currentPrompt, cancellationToken), cancellationToken);
             if (hadError || Console.IsInputRedirected)
             {
                 break;
             }
 
-            Console.WriteLine();
-            Console.Write(_loc.GetString("agent.session.prompt_input"));
+            _output.WriteLine();
+            _output.Write(_loc.GetString("agent.session.prompt_input"));
             string? nextReply = Console.ReadLine();
             if (string.IsNullOrWhiteSpace(nextReply)
                 || string.Equals(nextReply.Trim(), "/done", StringComparison.OrdinalIgnoreCase)
@@ -140,7 +78,96 @@ public sealed class HeadlessSessionConsole
             currentPrompt = nextReply.Trim();
         }
 
-        Console.WriteLine(_loc.GetString("agent.session.finished"));
+        _output.WriteLine(_loc.GetString("agent.session.finished"));
         return !hadError;
+    }
+
+    /// <summary>
+    /// 消费单轮结构化事件流并向输出流去重渲染文本与工具调用；若出现错误事件返回 <c>true</c>。
+    /// </summary>
+    /// <param name="events">结构化事件流。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>若本轮发生错误事件返回 <c>true</c>。</returns>
+    public async Task<bool> RenderTurnEventsAsync(
+        IAsyncEnumerable<AgentStreamEvent> events,
+        CancellationToken cancellationToken = default)
+    {
+        bool emittedDelta = false;
+        bool emittedAssistantOutput = false;
+        bool hadError = false;
+
+        await foreach (AgentStreamEvent evt in events.WithCancellation(cancellationToken))
+        {
+            switch (evt.Kind)
+            {
+                case AgentEventKind.SessionStarted:
+                    _output.WriteLine(_loc.Format("agent.session.started", evt.SessionId ?? "N/A"));
+                    break;
+
+                case AgentEventKind.ToolUse:
+                    if (emittedDelta)
+                    {
+                        _output.WriteLine();
+                        emittedDelta = false;
+                    }
+
+                    _output.WriteLine(_loc.Format("agent.session.tool", evt.ToolName ?? evt.Text));
+                    break;
+
+                case AgentEventKind.AssistantTextDelta:
+                    _output.Write(evt.Text);
+                    emittedDelta = true;
+                    emittedAssistantOutput = true;
+                    break;
+
+                case AgentEventKind.AssistantMessage:
+                    if (!emittedDelta && !string.IsNullOrEmpty(evt.Text))
+                    {
+                        _output.WriteLine(evt.Text);
+                        emittedAssistantOutput = true;
+                    }
+                    else if (emittedDelta)
+                    {
+                        _output.WriteLine();
+                        emittedDelta = false;
+                    }
+
+                    break;
+
+                case AgentEventKind.Status:
+                    if (!string.IsNullOrWhiteSpace(evt.Text))
+                    {
+                        _output.WriteLine($"  {evt.Text}");
+                    }
+
+                    break;
+
+                case AgentEventKind.Error:
+                    if (emittedDelta)
+                    {
+                        _output.WriteLine();
+                        emittedDelta = false;
+                    }
+
+                    _errorOutput.WriteLine(_loc.Format("agent.session.error", evt.Text));
+                    hadError = true;
+                    break;
+
+                case AgentEventKind.TurnCompleted:
+                    if (emittedDelta)
+                    {
+                        _output.WriteLine();
+                        emittedDelta = false;
+                    }
+                    else if (!emittedAssistantOutput && !string.IsNullOrWhiteSpace(evt.Text))
+                    {
+                        _output.WriteLine(evt.Text);
+                    }
+
+                    break;
+            }
+        }
+
+        return hadError;
     }
 }

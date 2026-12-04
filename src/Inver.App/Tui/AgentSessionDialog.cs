@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using System.Text;
 using Inver.Agents;
 using Inver.Core.Localization;
 using Terminal.Gui.App;
@@ -18,12 +17,14 @@ public sealed class AgentSessionDialog : IDisposable
     private readonly AgentSessionRequest _request;
     private readonly string _initialPrompt;
     private readonly ILocalizationService _loc;
-    private readonly StringBuilder _transcript = new();
+    private readonly List<string> _transcriptLines = [string.Empty];
     private readonly Lock _transcriptLock = new();
 
     private IAgentSession? _session;
     private CancellationTokenSource? _sessionCts;
-    private bool _turnInFlight;
+    private int _turnInFlight;
+    private int _uiFlushScheduled;
+    private volatile bool _isClosed;
 
     /// <summary>
     /// 初始化无头 Agent 模态会话窗。
@@ -57,6 +58,7 @@ public sealed class AgentSessionDialog : IDisposable
     /// </summary>
     public void ShowModal()
     {
+        _isClosed = false;
         _sessionCts?.Dispose();
         _sessionCts = new CancellationTokenSource();
 
@@ -108,7 +110,7 @@ public sealed class AgentSessionDialog : IDisposable
         void TriggerSend()
         {
             string reply = (inputField.Text ?? string.Empty).Trim();
-            if (_turnInFlight || string.IsNullOrEmpty(reply))
+            if (Volatile.Read(ref _turnInFlight) != 0 || string.IsNullOrEmpty(reply))
             {
                 return;
             }
@@ -127,6 +129,7 @@ public sealed class AgentSessionDialog : IDisposable
         closeButton.Accepting += (_, args) =>
         {
             args.Handled = true;
+            _isClosed = true;
             _sessionCts.Cancel();
             _app.RequestStop(dialog);
         };
@@ -140,6 +143,7 @@ public sealed class AgentSessionDialog : IDisposable
         StartInitialSessionInBackground(transcriptView, sendButton, _sessionCts.Token);
 
         _app.Run(dialog);
+        _isClosed = true;
         CleanupSession();
     }
 
@@ -154,7 +158,7 @@ public sealed class AgentSessionDialog : IDisposable
         Button sendButton,
         CancellationToken cancellationToken)
     {
-        _turnInFlight = true;
+        Volatile.Write(ref _turnInFlight, 1);
         _ = Task.Run(
             async () =>
             {
@@ -172,8 +176,17 @@ public sealed class AgentSessionDialog : IDisposable
                 }
                 finally
                 {
-                    _turnInFlight = false;
-                    _app.Invoke(() => sendButton.Enabled = true);
+                    Volatile.Write(ref _turnInFlight, 0);
+                    if (!_isClosed)
+                    {
+                        _app.Invoke(() =>
+                        {
+                            if (!_isClosed)
+                            {
+                                sendButton.Enabled = true;
+                            }
+                        });
+                    }
                 }
             },
             cancellationToken);
@@ -185,12 +198,11 @@ public sealed class AgentSessionDialog : IDisposable
         Button sendButton,
         CancellationToken cancellationToken)
     {
-        if (_session is null)
+        if (_session is null || Interlocked.CompareExchange(ref _turnInFlight, 1, 0) != 0)
         {
             return;
         }
 
-        _turnInFlight = true;
         sendButton.Enabled = false;
 
         _ = Task.Run(
@@ -209,8 +221,17 @@ public sealed class AgentSessionDialog : IDisposable
                 }
                 finally
                 {
-                    _turnInFlight = false;
-                    _app.Invoke(() => sendButton.Enabled = true);
+                    Volatile.Write(ref _turnInFlight, 0);
+                    if (!_isClosed)
+                    {
+                        _app.Invoke(() =>
+                        {
+                            if (!_isClosed)
+                            {
+                                sendButton.Enabled = true;
+                            }
+                        });
+                    }
                 }
             },
             cancellationToken);
@@ -227,6 +248,7 @@ public sealed class AgentSessionDialog : IDisposable
         }
 
         bool emittedDelta = false;
+        bool emittedAssistantOutput = false;
         await foreach (AgentStreamEvent evt in _session.SendTurnAsync(prompt, cancellationToken))
         {
             switch (evt.Kind)
@@ -245,12 +267,14 @@ public sealed class AgentSessionDialog : IDisposable
                 case AgentEventKind.AssistantTextDelta:
                     AppendTranscript(transcriptView, evt.Text);
                     emittedDelta = true;
+                    emittedAssistantOutput = true;
                     break;
 
                 case AgentEventKind.AssistantMessage:
                     if (!emittedDelta && !string.IsNullOrEmpty(evt.Text))
                     {
                         AppendTranscript(transcriptView, evt.Text + "\n");
+                        emittedAssistantOutput = true;
                     }
                     else if (emittedDelta)
                     {
@@ -271,7 +295,7 @@ public sealed class AgentSessionDialog : IDisposable
                         AppendTranscript(transcriptView, "\n");
                         emittedDelta = false;
                     }
-                    else if (!string.IsNullOrWhiteSpace(evt.Text))
+                    else if (!emittedAssistantOutput && !string.IsNullOrWhiteSpace(evt.Text))
                     {
                         AppendTranscript(transcriptView, evt.Text + "\n");
                     }
@@ -281,18 +305,46 @@ public sealed class AgentSessionDialog : IDisposable
         }
     }
 
+    // 按增量块追加行并合并同一帧内的高频 UI 刷新，避免每个流式 Token 都全量重切整篇对话。
     private void AppendTranscript(ListView transcriptView, string chunk)
     {
-        List<string> lines;
+        if (_isClosed || string.IsNullOrEmpty(chunk))
+        {
+            return;
+        }
+
+        string normalized = chunk.Replace("\r\n", "\n", StringComparison.Ordinal);
+        string[] parts = normalized.Split('\n');
+
         lock (_transcriptLock)
         {
-            _transcript.Append(chunk);
-            lines = TuiDashboardFormatter.SplitLines(_transcript.ToString());
+            _transcriptLines[^1] += parts[0];
+            for (int index = 1; index < parts.Length; index++)
+            {
+                _transcriptLines.Add(parts[index]);
+            }
+        }
+
+        if (Interlocked.Exchange(ref _uiFlushScheduled, 1) != 0)
+        {
+            return;
         }
 
         _app.Invoke(() =>
         {
-            transcriptView.SetSource(new ObservableCollection<string>(lines));
+            Interlocked.Exchange(ref _uiFlushScheduled, 0);
+            if (_isClosed)
+            {
+                return;
+            }
+
+            List<string> snapshot;
+            lock (_transcriptLock)
+            {
+                snapshot = [.. _transcriptLines];
+            }
+
+            transcriptView.SetSource(new ObservableCollection<string>(snapshot));
             transcriptView.MoveEnd(false);
         });
     }
