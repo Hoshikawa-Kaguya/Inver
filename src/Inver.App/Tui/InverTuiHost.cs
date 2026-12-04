@@ -18,6 +18,7 @@ using Inver.Mcp;
 using Inver.Rules;
 using Inver.Security;
 using Terminal.Gui.App;
+using Terminal.Gui.Drivers;
 using Terminal.Gui.Input;
 using Terminal.Gui.ViewBase;
 using Terminal.Gui.Views;
@@ -190,6 +191,23 @@ public sealed class InverTuiHost
             new Shortcut(Key.Q, _loc.GetString("tui.bar.quit"), () => app.RequestStop(window)),
         ]);
 
+        Dictionary<KeyCode, Action> shortcutHandlers = new()
+        {
+            [KeyCode.A] = TriggerScan,
+            [KeyCode.S] = () => TriggerSyncOperation("sync"),
+            [KeyCode.P] = () => TriggerSyncOperation("pull"),
+            [KeyCode.U] = () => TriggerSyncOperation("push"),
+            [KeyCode.I] = TriggerInit,
+            [KeyCode.B] = TriggerBlankInit,
+            [KeyCode.M] = TriggerImport,
+            [KeyCode.C] = TriggerConflict,
+            [KeyCode.K] = TriggerSecrets,
+            [KeyCode.R] = TriggerRules,
+            [KeyCode.F5] = () => TriggerRefresh(null, fetchRemotes: true),
+            [KeyCode.Q] = () => app.RequestStop(window),
+        };
+        BindMainWindowShortcuts(window, app, shortcutHandlers);
+
         window.Add(alertBanner, projectsFrame, detailFrame, statusBar);
 
         views = new TuiViewHandles
@@ -202,6 +220,42 @@ public sealed class InverTuiHost
         };
 
         return window;
+    }
+
+    /// <summary>
+    /// 在应用键盘管线入口为主窗口绑定快捷键分派（先于 <see cref="ListView"/> 字符导航执行），
+    /// 仅当主窗口为当前顶层可运行视图时生效，绝不干扰任何模态对话框或文本输入控件。
+    /// </summary>
+    internal static void BindMainWindowShortcuts(
+        Window window,
+        IApplication app,
+        IReadOnlyDictionary<KeyCode, Action> handlers)
+    {
+        void HandleKeyDown(object? sender, Key key)
+        {
+            if (key.Handled || !ReferenceEquals(app.TopRunnable, window))
+            {
+                return;
+            }
+
+            // 仅响应无 Ctrl/Alt 修饰的裸快捷键（兼容大小写字母与 CapsLock，不截获 Ctrl+C 等组合键）。
+            if (key.IsCtrl || key.IsAlt)
+            {
+                return;
+            }
+
+            KeyCode baseCode = key.KeyCode & ~(KeyCode.ShiftMask | KeyCode.CtrlMask | KeyCode.AltMask);
+            if (!handlers.TryGetValue(baseCode, out Action? action))
+            {
+                return;
+            }
+
+            key.Handled = true;
+            action();
+        }
+
+        app.Keyboard.KeyDown += HandleKeyDown;
+        window.Disposing += (_, _) => app.Keyboard.KeyDown -= HandleKeyDown;
     }
 
     private void HandleIpcMessage(TuiIpcMessage message)
@@ -462,6 +516,7 @@ public sealed class InverTuiHost
 
         if (!TryBeginBusy())
         {
+            AppendActivity(_loc.GetString("tui.status.busy_ignored"));
             return;
         }
 
@@ -508,14 +563,31 @@ public sealed class InverTuiHost
     private void TriggerBlankInit()
     {
         FourWayStatus? selected = GetSelectedManagedStatus();
-        if (selected is null)
+        if (selected is null || _app is null)
         {
             ShowSelectProjectNotice();
             return;
         }
 
+        string confirmMessage = selected.Project.Initialized
+            ? _loc.Format("tui.dialog.blank.confirm_overwrite", selected.Project.RelPath)
+            : _loc.Format("tui.dialog.blank.confirm_new", selected.Project.RelPath);
+
+        // 将取消置于默认第 0 项，防止手滑误触快捷键或连按回车直接创建/覆盖空白骨架。
+        int? choice = MessageBox.Query(
+            _app,
+            _loc.GetString("tui.dialog.blank.title"),
+            confirmMessage,
+            _loc.GetString("tui.dialog.cancel"),
+            _loc.GetString("tui.dialog.blank.proceed"));
+        if (choice != 1)
+        {
+            return;
+        }
+
         if (!TryBeginBusy())
         {
+            AppendActivity(_loc.GetString("tui.status.busy_ignored"));
             return;
         }
 
@@ -576,6 +648,11 @@ public sealed class InverTuiHost
                 _app.Invoke(() =>
                 {
                     string summary = FormatInspectionPopupSummary(selected.Project.RelPath, report);
+                    if (selected.Project.Initialized)
+                    {
+                        summary = _loc.GetString("tui.dialog.init.overwrite_warning") + "\n" + summary;
+                    }
+
                     int? choice = MessageBox.Query(
                         _app,
                         _loc.GetString("tui.dialog.init.title"),
@@ -728,10 +805,11 @@ public sealed class InverTuiHost
     {
         if (!TryBeginBusy())
         {
+            AppendActivity(_loc.GetString("tui.status.busy_ignored"));
             return;
         }
 
-        AppendActivity(_loc.Format("tui.status.busy", $"import {sourceDir}"));
+        AppendActivity(_loc.Format("tui.status.busy", $"preview import {sourceDir}"));
 
         _ = Task.Run(async () =>
         {
@@ -743,6 +821,65 @@ public sealed class InverTuiHost
                     new SecretLeakScanner(),
                     _loc);
 
+                EndBusy();
+                _app?.Invoke(() =>
+                {
+                    string overwriteNote = selected.Project.Initialized
+                        ? _loc.GetString("tui.dialog.import.confirm_overwrite_note")
+                        : string.Empty;
+                    string body = _loc.Format(
+                        "tui.dialog.import.confirm_body",
+                        selected.Project.RelPath,
+                        sourceDir,
+                        plan.CountByCategory(ImportCategory.StateEntry),
+                        plan.CountByCategory(ImportCategory.Plan),
+                        plan.CountByCategory(ImportCategory.Note),
+                        plan.CountByCategory(ImportCategory.Archive),
+                        plan.CountByCategory(ImportCategory.Evidence),
+                        plan.CountByCategory(ImportCategory.Scratch),
+                        plan.CountByCategory(ImportCategory.SecretCandidate),
+                        overwriteNote);
+
+                    int? confirm = MessageBox.Query(
+                        _app,
+                        _loc.GetString("tui.dialog.import.confirm_title"),
+                        body,
+                        _loc.GetString("tui.dialog.cancel"),
+                        _loc.GetString("tui.dialog.import.proceed"));
+                    if (confirm != 1)
+                    {
+                        AppendActivity(_loc.GetString("import.cancelled"));
+                        return;
+                    }
+
+                    ExecuteConfirmedImportInBackground(selected, plan, launchAgent);
+                });
+            }
+            catch (Exception ex) when (IsHandledOperationalException(ex))
+            {
+                AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
+            }
+            finally
+            {
+                EndBusy();
+            }
+        });
+    }
+
+    private void ExecuteConfirmedImportInBackground(FourWayStatus selected, ImportPlan plan, bool launchAgent)
+    {
+        if (!TryBeginBusy())
+        {
+            AppendActivity(_loc.GetString("tui.status.busy_ignored"));
+            return;
+        }
+
+        AppendActivity(_loc.Format("tui.status.busy", $"import {plan.SourceDirectory}"));
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
                 VaultRepository vault = new(_config, _git, _repoInspector, _loc);
                 string wtPath = selected.Project.Initialized
                     ? await vault.EnsureProjectWorktreeAsync(selected.Project)
@@ -936,7 +1073,16 @@ public sealed class InverTuiHost
                     }
                     else if (choice == 1)
                     {
-                        RunRulesActionInBackground(inject: false);
+                        int? confirmEject = MessageBox.Query(
+                            _app,
+                            _loc.GetString("tui.dialog.rules.title"),
+                            _loc.GetString("tui.dialog.rules.eject_confirm"),
+                            _loc.GetString("tui.dialog.cancel"),
+                            _loc.GetString("tui.dialog.rules.eject_proceed"));
+                        if (confirmEject == 1)
+                        {
+                            RunRulesActionInBackground(inject: false);
+                        }
                     }
                 });
             }
@@ -1081,12 +1227,14 @@ public sealed class InverTuiHost
             report.SourceFileCount,
             report.TopLevelDirCount,
             report.SecondLevelDirCount));
+        string yesLabel = _loc.GetString("common.state.yes");
+        string noLabel = _loc.GetString("common.state.no");
         sb.AppendLine(_loc.Format(
             "inspect.card.clarity",
             report.ClarityScore,
-            report.HasReadme,
-            report.HasArchitectureDocs,
-            report.HasAutomatedTests));
+            report.HasReadme ? yesLabel : noLabel,
+            report.HasArchitectureDocs ? yesLabel : noLabel,
+            report.HasAutomatedTests ? yesLabel : noLabel));
         sb.AppendLine(_loc.Format("inspect.card.risk", report.RiskLevel, report.RecommendedInitMode));
         foreach (string reason in report.RiskReasons)
         {

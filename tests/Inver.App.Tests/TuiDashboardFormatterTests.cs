@@ -1,9 +1,15 @@
+using System.Collections.ObjectModel;
 using Inver.App.Tui;
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
 using Inver.Core.Localization;
 using Inver.Core.Sync;
 using Inver.Security;
+using Terminal.Gui.App;
+using Terminal.Gui.Drivers;
+using Terminal.Gui.Input;
+using Terminal.Gui.ViewBase;
+using Terminal.Gui.Views;
 using Xunit;
 
 namespace Inver.App.Tests;
@@ -115,5 +121,122 @@ public sealed class TuiDashboardFormatterTests
 
         (_, bool emptyAlerts) = TuiDashboardFormatter.BuildAlertBanner([], enLoc);
         Assert.False(emptyAlerts);
+    }
+
+    [Fact]
+    public void BindMainWindowShortcuts_FiresOnceEvenWhenListViewFocused_And_DoesNotHijackModalTextField()
+    {
+        using IApplication app = Application.Create();
+        app.Init("ansi");
+
+        List<string> fired = [];
+        using Window window = new()
+        {
+            X = 0,
+            Y = 0,
+            Width = Dim.Fill(),
+            Height = Dim.Fill(),
+        };
+
+        FrameView leftFrame = new()
+        {
+            X = 0,
+            Y = 0,
+            Width = Dim.Percent(40),
+            Height = Dim.Fill(1),
+        };
+        ListView projectList = new()
+        {
+            X = 0,
+            Y = 0,
+            Width = Dim.Fill(),
+            Height = Dim.Fill(),
+        };
+        projectList.SetSource(new ObservableCollection<string>(
+        [
+            "[↑] Projects/Agent/Inver",
+            "[○] Projects/BotProjects/Sora",
+            "[↑] Projects/Hsin",
+        ]));
+        leftFrame.Add(projectList);
+
+        FrameView rightFrame = new()
+        {
+            X = Pos.Right(leftFrame),
+            Y = 0,
+            Width = Dim.Fill(),
+            Height = Dim.Fill(1),
+        };
+        ListView detailList = new()
+        {
+            X = 0,
+            Y = 0,
+            Width = Dim.Fill(),
+            Height = Dim.Fill(),
+        };
+        detailList.SetSource(new ObservableCollection<string>(["uncommitted changes", "Under test"]));
+        rightFrame.Add(detailList);
+
+        StatusBar statusBar = new(
+        [
+            new Shortcut(Key.U, "Push", () => fired.Add("U")),
+            new Shortcut(Key.B, "Blank", () => fired.Add("B")),
+            new Shortcut(Key.F5, "Refresh", () => fired.Add("F5")),
+        ]);
+
+        Dictionary<KeyCode, Action> handlers = new()
+        {
+            [KeyCode.U] = () => fired.Add("U"),
+            [KeyCode.B] = () => fired.Add("B"),
+            [KeyCode.F5] = () => fired.Add("F5"),
+        };
+        InverTuiHost.BindMainWindowShortcuts(window, app, handlers);
+
+        window.Add(leftFrame, rightFrame, statusBar);
+        app.Begin(window);
+        projectList.SelectedItem = 0;
+
+        // 1. 焦点在 ProjectList 时按 u / Shift+U / b / F5 均应恰好触发一次，不被 ListView 吞键也不重复触发。
+        projectList.SetFocus();
+        foreach ((Key key, string expected) in new (Key, string)[]
+        {
+            (Key.U, "U"),
+            (Key.U.WithShift, "U"),
+            (Key.B, "B"),
+            (Key.F5, "F5"),
+        })
+        {
+            fired.Clear();
+            Assert.True(app.Keyboard.RaiseKeyDownEvent(key));
+            Assert.Equal([expected], fired);
+        }
+
+        // 2. 焦点在 DetailList（含 u 开头文本行）时按 u 仍应精确触发 Push 一次。
+        detailList.SetFocus();
+        fired.Clear();
+        Assert.True(app.Keyboard.RaiseKeyDownEvent(Key.U));
+        Assert.Equal(["U"], fired);
+
+        // 3. 弹出模态对话框且焦点在 TextField 时，按 u / b 必须输入进文本框，绝不劫持触发主窗口快捷键。
+        using Dialog modal = new()
+        {
+            Width = 40,
+            Height = 8,
+        };
+        TextField field = new()
+        {
+            X = 1,
+            Y = 1,
+            Width = Dim.Fill(1),
+        };
+        modal.Add(field);
+        app.Begin(modal);
+        field.SetFocus();
+
+        fired.Clear();
+        _ = app.Keyboard.RaiseKeyDownEvent(Key.U);
+        _ = app.Keyboard.RaiseKeyDownEvent(Key.B);
+        Assert.Empty(fired);
+        Assert.Equal("ub", field.Text);
     }
 }
