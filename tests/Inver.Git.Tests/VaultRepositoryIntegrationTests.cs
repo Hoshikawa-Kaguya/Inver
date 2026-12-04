@@ -275,6 +275,113 @@ public sealed class VaultRepositoryIntegrationTests : IDisposable
         Assert.Equal(SyncHealth.BranchMismatch, mismatch.Health);
     }
 
+    [Fact]
+    public async Task SyncedVault_UsesMetaAsDefaultBranchWithReadme_WithoutCreatingMainOrMaster()
+    {
+        string remoteBare = Path.Combine(_sandboxDir, "vault-meta-default.git");
+        await InitBareRepoAsync(remoteBare);
+
+        LocalConfig config = new()
+        {
+            DeviceId = "dev-meta-1",
+            DeviceName = "MetaBox",
+            DevRoot = Path.Combine(_sandboxDir, "dev1"),
+            VaultPath = Path.Combine(_sandboxDir, "vault1"),
+            VaultRemote = remoteBare,
+            Mode = VaultMode.Synced,
+        };
+        Directory.CreateDirectory(config.DevRoot);
+
+        VaultRepository vault = new(config, _git);
+        await vault.InitializeVaultAsync();
+
+        // 本地裸仓 HEAD 应直接指向 meta，且不创建 main 或 master 分支。
+        GitCommandResult localHead = await _git.RunAsync(["--git-dir", vault.Paths.BareRepoPath, "symbolic-ref", "HEAD"]);
+        Assert.True(localHead.IsSuccess);
+        Assert.Equal("refs/heads/meta", localHead.StandardOutput.Trim());
+
+        GitCommandResult remoteMain = await _git.RunAsync(["--git-dir", remoteBare, "show-ref", "--verify", "refs/heads/main"]);
+        GitCommandResult remoteMaster = await _git.RunAsync(["--git-dir", remoteBare, "show-ref", "--verify", "refs/heads/master"]);
+        Assert.False(remoteMain.IsSuccess);
+        Assert.False(remoteMaster.IsSuccess);
+
+        // meta 分支内应自带 README.md 以便托管平台设为默认分支后正常展示首页。
+        GitCommandResult metaReadme = await _git.RunAsync(["--git-dir", remoteBare, "show", "meta:README.md"]);
+        Assert.True(metaReadme.IsSuccess);
+        Assert.Contains("# Inver Vault", metaReadme.StandardOutput, StringComparison.Ordinal);
+
+        // 当远端 HEAD 仍指向未创建的 main 时，探测器应返回 null 以便 setup 提示用户在远端将默认分支设为 meta。
+        Assert.Null(await vault.TryDetectRemoteDefaultBranchAsync());
+
+        // 将远端 HEAD 指向 meta 后，探测器应准确返回 "meta"。
+        (await _git.RunAsync(["--git-dir", remoteBare, "symbolic-ref", "HEAD", "refs/heads/meta"])).EnsureSuccess("设置远端默认分支为 meta");
+        Assert.Equal("meta", await vault.TryDetectRemoteDefaultBranchAsync());
+    }
+
+    [Fact]
+    public async Task SyncedVault_AutoMatchesSha256Remote_And_SelfHealsUnpushedSha1LocalVault()
+    {
+        string sha256Remote = Path.Combine(_sandboxDir, "vault-sha256-remote.git");
+        Directory.CreateDirectory(sha256Remote);
+        (await _git.RunAsync(["init", "--bare", "--object-format=sha256", "-b", "main", sha256Remote]))
+            .EnsureSuccess("初始化 SHA-256 测试远端裸仓");
+
+        string devRoot = Path.Combine(_sandboxDir, "dev-sha256");
+        string repoPath = Path.Combine(devRoot, "DemoSha256");
+        await CreateLocalRepoWithInitialCommitAsync(repoPath);
+
+        // 1. 全新初始化应自动通过 git clone --bare 匹配远端 sha256 哈希算法并成功推送 meta 与工程孤儿分支。
+        LocalConfig freshConfig = new()
+        {
+            DeviceId = "dev-sha256-1",
+            DeviceName = "Sha256Box",
+            DevRoot = devRoot,
+            VaultPath = Path.Combine(_sandboxDir, "vault-sha256-fresh"),
+            VaultRemote = sha256Remote,
+            Mode = VaultMode.Synced,
+        };
+
+        VaultRepository freshVault = new(freshConfig, _git);
+        await freshVault.InitializeVaultAsync();
+
+        GitCommandResult fmt = await _git.RunAsync(["--git-dir", freshVault.Paths.BareRepoPath, "rev-parse", "--show-object-format"]);
+        Assert.Equal("sha256", fmt.StandardOutput.Trim());
+
+        ManagedProjectEntry entry = await freshVault.RegisterProjectAsync("DemoSha256");
+        _ = await freshVault.InitializeProjectSpaceAsync(entry.Id, pushIfSynced: true);
+        GitCommandResult remoteBranch = await _git.RunAsync(["--git-dir", sha256Remote, "show-ref", "--verify", $"refs/heads/{entry.Branch}"]);
+        Assert.True(remoteBranch.IsSuccess);
+
+        // 2. 模拟此前以默认 sha1 建库并推送失败的残留空裸仓：再次运行初始化应自动按远端 sha256 重建并推送成功。
+        string sha256Remote2 = Path.Combine(_sandboxDir, "vault-sha256-remote2.git");
+        Directory.CreateDirectory(sha256Remote2);
+        (await _git.RunAsync(["init", "--bare", "--object-format=sha256", "-b", "main", sha256Remote2]))
+            .EnsureSuccess("初始化第二个 SHA-256 远端裸仓");
+
+        LocalConfig brokenConfig = new()
+        {
+            DeviceId = "dev-sha256-2",
+            DeviceName = "HealBox",
+            DevRoot = devRoot,
+            VaultPath = Path.Combine(_sandboxDir, "vault-sha256-heal"),
+            VaultRemote = sha256Remote2,
+            Mode = VaultMode.Synced,
+        };
+
+        VaultPaths healPaths = new(brokenConfig.VaultPath);
+        Directory.CreateDirectory(healPaths.VaultRoot);
+        (await _git.RunAsync(["init", "--bare", "--object-format=sha1", "-b", "meta", healPaths.BareRepoPath]))
+            .EnsureSuccess("构造旧 sha1 残留空裸仓");
+
+        VaultRepository healVault = new(brokenConfig, _git);
+        await healVault.InitializeVaultAsync();
+
+        GitCommandResult healedFmt = await _git.RunAsync(["--git-dir", healVault.Paths.BareRepoPath, "rev-parse", "--show-object-format"]);
+        Assert.Equal("sha256", healedFmt.StandardOutput.Trim());
+        GitCommandResult healedMeta = await _git.RunAsync(["--git-dir", sha256Remote2, "show-ref", "--verify", "refs/heads/meta"]);
+        Assert.True(healedMeta.IsSuccess);
+    }
+
     public void Dispose()
     {
         ForceDeleteDirectory(_sandboxDir);

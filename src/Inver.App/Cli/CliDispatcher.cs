@@ -398,6 +398,15 @@ public sealed class CliDispatcher
         Console.WriteLine($"  开发根目录 : {config.DevRoot}");
         Console.WriteLine($"  基准库路径 : {config.VaultPath}");
         Console.WriteLine($"  同步模式   : {(config.Mode == VaultMode.Local ? "纯本地保密模式" : $"远端同步 ({config.VaultRemote})")}");
+        if (!vault.IsLocalOnlyMode)
+        {
+            string? remoteDefault = await vault.TryDetectRemoteDefaultBranchAsync(cancellationToken);
+            if (string.IsNullOrWhiteSpace(remoteDefault))
+            {
+                Console.WriteLine(_loc.Format("setup.remote_head_unbound", ProjectIdGenerator.META_BRANCH_NAME));
+            }
+        }
+
         Console.WriteLine("提示: 可运行 `inver scan` 发现开发根目录下的已有 Git 工程。");
         return EXIT_OK;
     }

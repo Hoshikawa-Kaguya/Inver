@@ -18,7 +18,18 @@ public sealed class VaultRepository
     private const string REMOTE_ORIGIN_NAME = "origin";
     private const string ORIGIN_FETCH_REFSPEC = "+refs/heads/*:refs/remotes/origin/*";
     private const string DEFAULT_COMMITTER_EMAIL = "inver@local";
+    private const string META_README_FILE_NAME = "README.md";
+    private const string DEFAULT_VAULT_README_CONTENT =
+        "# Inver Vault\n\n" +
+        "This repository is an **Inver** Context Vault managed automatically by the `inver` CLI / TUI / MCP Server.\n\n" +
+        "## Branch Topology\n\n" +
+        "- `meta` — Default metadata branch (`README.md`, `registry.json`, `vault.meta.json`).\n" +
+        "- `ctx/<project-id>` — Isolated orphan Context Space branch per Managed Project (`STATE.md`, `plans/`, `notes/`, `archive/`, `evidence/`, `secrets/*.invsec`).\n\n" +
+        "## Notes\n\n" +
+        "- Do not commit plaintext credentials into this repository; secrets under `secrets/*.invsec` are client-side E2EE encrypted (Argon2id + AES-256-GCM).\n" +
+        "- Manage branches and sync state through `inver pull` / `inver push` / `inver sync` rather than editing branches directly.\n";
 
+    private static readonly int[] DeleteRetryDelaysMs = [100, 200, 300, 500, 800, 1000];
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly LocalConfig _config;
@@ -74,26 +85,67 @@ public sealed class VaultRepository
         bool isNewBare = !Directory.Exists(Paths.BareRepoPath);
         if (isNewBare)
         {
-            GitCommandResult initResult = await _git.RunAsync(
-                ["init", "--bare", Paths.BareRepoPath],
-                cancellationToken: cancellationToken);
-            initResult.EnsureSuccess("初始化基准库裸仓");
+            await CreateBareRepositoryAsync(cancellationToken);
         }
 
         await ConfigureRemoteAsync(cancellationToken);
 
-        if (!IsLocalOnlyMode)
+        try
         {
-            // 远端可能尚未包含任何分支（全新空裸仓），fetch 允许空返回。
-            GitCommandResult fetchResult = await FetchBareOriginAsync(cancellationToken);
-            if (!fetchResult.IsSuccess)
+            if (!IsLocalOnlyMode)
             {
-                throw new InvalidOperationException(
-                    $"连接基准远端失败（{_config.VaultRemote}）: {fetchResult.StandardError.Trim()}");
+                // 远端可能尚未包含任何分支（全新空裸仓），fetch 允许空返回。
+                GitCommandResult fetchResult = await FetchBareOriginAsync(cancellationToken);
+                if (!fetchResult.IsSuccess)
+                {
+                    throw new InvalidOperationException(
+                        $"连接基准远端失败（{_config.VaultRemote}）: {fetchResult.StandardError.Trim()}");
+                }
             }
+
+            await EnsureMetaWorktreeReadyAsync(cancellationToken);
+        }
+        catch (InvalidOperationException ex)
+            when (!isNewBare
+                && !IsLocalOnlyMode
+                && ex.Message.Contains("hash algorithm", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!await IsUnpushedEmptyLocalVaultAsync(cancellationToken))
+            {
+                throw;
+            }
+
+            // 首次初始化若曾以不匹配的哈希算法（如本地 sha1 vs 远端 sha256）残留空裸仓且尚未产生任何工程数据，自动按远端格式重建。
+            _ = await _git.RunAsync(
+                ["--git-dir", Paths.BareRepoPath, "worktree", "remove", "--force", Paths.MetaWorktreePath],
+                cancellationToken: cancellationToken);
+            await DeleteDirectoryForcefullyAsync(
+                Paths.MetaWorktreePath,
+                allowEmptyDirResidue: true,
+                cancellationToken);
+            await DeleteOrQuarantineDirectoryAsync(Paths.BareRepoPath, cancellationToken);
+            await CreateBareRepositoryAsync(cancellationToken);
+            await ConfigureRemoteAsync(cancellationToken);
+            (await FetchBareOriginAsync(cancellationToken)).EnsureSuccess("重建后同步基准远端");
+            await EnsureMetaWorktreeReadyAsync(cancellationToken);
         }
 
-        await EnsureMetaWorktreeReadyAsync(cancellationToken);
+        await SetBareHeadAsync($"refs/heads/{ProjectIdGenerator.META_BRANCH_NAME}", cancellationToken);
+    }
+
+    /// <summary>
+    /// 探测基准远端当前声明的默认主分支名（<c>HEAD</c> 指向的分支）；若远端尚未绑定有效默认分支或处于纯本地模式，返回 <c>null</c>。
+    /// </summary>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>远端默认分支短名（例如 <c>meta</c>），或 <c>null</c>。</returns>
+    public async Task<string?> TryDetectRemoteDefaultBranchAsync(CancellationToken cancellationToken = default)
+    {
+        if (IsLocalOnlyMode || !Directory.Exists(Paths.BareRepoPath))
+        {
+            return null;
+        }
+
+        return await TryDetectRemoteHeadBranchAsync(cancellationToken);
     }
 
     /// <summary>
@@ -631,6 +683,16 @@ public sealed class VaultRepository
             createdInitialFiles = true;
         }
 
+        string metaReadmePath = Path.Combine(Paths.MetaWorktreePath, META_README_FILE_NAME);
+        if (!File.Exists(metaReadmePath))
+        {
+            await WriteTextAtomicAsync(metaReadmePath, DEFAULT_VAULT_README_CONTENT, cancellationToken);
+            createdInitialFiles = true;
+        }
+
+        bool remoteMetaExists = !IsLocalOnlyMode
+            && await RefExistsAsync($"refs/remotes/{REMOTE_ORIGIN_NAME}/{ProjectIdGenerator.META_BRANCH_NAME}", cancellationToken);
+
         if (createdInitialFiles)
         {
             await CommitWorktreeIfChangedAsync(
@@ -638,12 +700,11 @@ public sealed class VaultRepository
                 "inver: 初始化基准库 meta 注册表",
                 amendIfSingleRootCommit: true,
                 cancellationToken: cancellationToken);
+        }
 
-            if (!IsLocalOnlyMode
-                && !await RefExistsAsync($"refs/remotes/{REMOTE_ORIGIN_NAME}/{ProjectIdGenerator.META_BRANCH_NAME}", cancellationToken))
-            {
-                await PushBranchAsync(ProjectIdGenerator.META_BRANCH_NAME, cancellationToken);
-            }
+        if (!IsLocalOnlyMode && (createdInitialFiles || !remoteMetaExists))
+        {
+            await PushBranchAsync(ProjectIdGenerator.META_BRANCH_NAME, cancellationToken);
         }
     }
 
@@ -744,6 +805,199 @@ public sealed class VaultRepository
             ["--git-dir", Paths.BareRepoPath, "update-ref", $"refs/heads/{branchName}", rootCommitSha],
             cancellationToken: cancellationToken);
         refResult.EnsureSuccess($"写入孤儿分支引用 {branchName}");
+    }
+
+    private async Task<string?> TryDetectRemoteHeadBranchAsync(CancellationToken cancellationToken)
+    {
+        GitCommandResult lsResult = await _git.RunAsync(
+            ["--git-dir", Paths.BareRepoPath, "ls-remote", "--symref", REMOTE_ORIGIN_NAME, "HEAD"],
+            timeout: TimeSpan.FromSeconds(GitCommandRunner.DEFAULT_NETWORK_TIMEOUT_SECONDS),
+            cancellationToken: cancellationToken);
+        if (!lsResult.IsSuccess || string.IsNullOrWhiteSpace(lsResult.StandardOutput))
+        {
+            return null;
+        }
+
+        const string SYMREF_PREFIX = "ref: refs/heads/";
+        foreach (string rawLine in lsResult.StandardOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string line = rawLine.TrimEnd('\r');
+            if (!line.StartsWith(SYMREF_PREFIX, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            int tabIndex = line.IndexOf('\t');
+            if (tabIndex > SYMREF_PREFIX.Length)
+            {
+                return line[SYMREF_PREFIX.Length..tabIndex].Trim();
+            }
+        }
+
+        return null;
+    }
+
+    private async Task CreateBareRepositoryAsync(CancellationToken cancellationToken)
+    {
+        if (IsLocalOnlyMode)
+        {
+            GitCommandResult initResult = await _git.RunAsync(
+                ["init", "--bare", "-b", ProjectIdGenerator.META_BRANCH_NAME, Paths.BareRepoPath],
+                cancellationToken: cancellationToken);
+            initResult.EnsureSuccess("初始化基准库裸仓");
+            return;
+        }
+
+        // 远端同步模式通过 git clone --bare 自动协商并匹配远端对象哈希算法（同时兼容 SHA-1 与 SHA-256 空仓及非空仓）。
+        string remoteUrl = _config.VaultRemote!.Trim(); // SAFE: IsLocalOnlyMode 已排除 VaultRemote 为空的情况。
+        GitCommandResult cloneResult = await _git.RunAsync(
+            ["clone", "--bare", remoteUrl, Paths.BareRepoPath],
+            timeout: TimeSpan.FromSeconds(GitCommandRunner.DEFAULT_NETWORK_TIMEOUT_SECONDS),
+            cancellationToken: cancellationToken);
+        if (!cloneResult.IsSuccess)
+        {
+            throw new InvalidOperationException(
+                $"连接基准远端失败（{remoteUrl}）: {cloneResult.StandardError.Trim()}");
+        }
+
+        // clone --bare 会把远端分支直接落入 refs/heads/*；先清掉未挂载工作树的本地分支头（对象包保留在 objects/），
+        // 让后续 fetch 统一落入 refs/remotes/origin/*，各工程分支仅在真正检出工作树时按远端最新提交创建跟踪分支。
+        await ClearLocalHeadRefsAsync(cancellationToken);
+        await SetBareHeadAsync($"refs/heads/{ProjectIdGenerator.META_BRANCH_NAME}", cancellationToken);
+    }
+
+    private async Task ClearLocalHeadRefsAsync(CancellationToken cancellationToken)
+    {
+        GitCommandResult refsResult = await _git.RunAsync(
+            ["--git-dir", Paths.BareRepoPath, "for-each-ref", "--format=%(refname)", "refs/heads/"],
+            cancellationToken: cancellationToken);
+        if (!refsResult.IsSuccess || string.IsNullOrWhiteSpace(refsResult.StandardOutput))
+        {
+            return;
+        }
+
+        foreach (string rawRef in refsResult.StandardOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string fullRef = rawRef.Trim();
+            if (string.IsNullOrEmpty(fullRef))
+            {
+                continue;
+            }
+
+            _ = await _git.RunAsync(
+                ["--git-dir", Paths.BareRepoPath, "update-ref", "-d", fullRef],
+                cancellationToken: cancellationToken);
+        }
+    }
+
+    private async Task<bool> IsUnpushedEmptyLocalVaultAsync(CancellationToken cancellationToken)
+    {
+        GitCommandResult remoteRefs = await _git.RunAsync(
+            ["--git-dir", Paths.BareRepoPath, "for-each-ref", "--count=1", $"refs/remotes/{REMOTE_ORIGIN_NAME}/"],
+            cancellationToken: cancellationToken);
+        if (remoteRefs.IsSuccess && !string.IsNullOrWhiteSpace(remoteRefs.StandardOutput))
+        {
+            return false;
+        }
+
+        GitCommandResult ctxRefs = await _git.RunAsync(
+            ["--git-dir", Paths.BareRepoPath, "for-each-ref", "--count=1", $"refs/heads/{ProjectIdGenerator.CONTEXT_BRANCH_PREFIX}"],
+            cancellationToken: cancellationToken);
+        return ctxRefs.IsSuccess && string.IsNullOrWhiteSpace(ctxRefs.StandardOutput);
+    }
+
+    private static async Task DeleteOrQuarantineDirectoryAsync(
+        string directoryPath,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await DeleteDirectoryForcefullyAsync(directoryPath, allowEmptyDirResidue: false, cancellationToken);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (!Directory.Exists(directoryPath))
+            {
+                return;
+            }
+
+            // Windows 杀软或索引器短暂占用句柄导致删除失败时，原子移至旁路目录让新裸仓立即重建。
+            string quarantinePath = $"{directoryPath}.stale.{Guid.NewGuid():N}";
+            Directory.Move(directoryPath, quarantinePath);
+        }
+    }
+
+    private static async Task DeleteDirectoryForcefullyAsync(
+        string directoryPath,
+        bool allowEmptyDirResidue,
+        CancellationToken cancellationToken)
+    {
+        if (!Directory.Exists(directoryPath))
+        {
+            return;
+        }
+
+        for (int attempt = 0; attempt <= DeleteRetryDelaysMs.Length; attempt++)
+        {
+            ClearDirectoryReadOnlyAttributes(directoryPath);
+            try
+            {
+                Directory.Delete(directoryPath, recursive: true);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (!Directory.Exists(directoryPath))
+                {
+                    return;
+                }
+
+                // 若目录内文件已全部清空且调用方允许保留空目录（如 git worktree add 支持写入已有空目录），直接放行。
+                if (allowEmptyDirResidue && !Directory.EnumerateFileSystemEntries(directoryPath).Any())
+                {
+                    return;
+                }
+
+                if (attempt == DeleteRetryDelaysMs.Length)
+                {
+                    throw;
+                }
+
+                await Task.Delay(DeleteRetryDelaysMs[attempt], cancellationToken);
+            }
+        }
+    }
+
+    private static void ClearDirectoryReadOnlyAttributes(string directoryPath)
+    {
+        foreach (string file in Directory.EnumerateFiles(directoryPath, "*", SearchOption.AllDirectories))
+        {
+            try
+            {
+                File.SetAttributes(file, FileAttributes.Normal);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        foreach (string dir in Directory.EnumerateDirectories(directoryPath, "*", SearchOption.AllDirectories))
+        {
+            try
+            {
+                File.SetAttributes(dir, FileAttributes.Normal);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    private async Task SetBareHeadAsync(string targetRef, CancellationToken cancellationToken)
+    {
+        _ = await _git.RunAsync(
+            ["--git-dir", Paths.BareRepoPath, "symbolic-ref", "HEAD", targetRef],
+            cancellationToken: cancellationToken);
     }
 
     private async Task<bool> CommitWorktreeIfChangedAsync(
@@ -1013,6 +1267,33 @@ public sealed class VaultRepository
     private string GetCommitterName()
     {
         return string.IsNullOrWhiteSpace(_config.DeviceName) ? "Inver" : _config.DeviceName.Trim();
+    }
+
+    private static async Task WriteTextAtomicAsync(
+        string filePath,
+        string content,
+        CancellationToken cancellationToken)
+    {
+        string? directory = Path.GetDirectoryName(filePath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        string tempPath = $"{filePath}.{Guid.NewGuid():N}.tmp";
+
+        try
+        {
+            await File.WriteAllTextAsync(tempPath, content, Utf8NoBom, cancellationToken);
+            File.Move(tempPath, filePath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                File.Delete(tempPath);
+            }
+        }
     }
 
     private static async Task WriteJsonAtomicAsync<T>(

@@ -26,6 +26,7 @@
   "cli.error.prefix": "[Inver] Error: {0}",
   "cli.error.unknown_command": "[Inver] Unknown command: {0}",
   "cli.error.not_initialized": "Local configuration is not initialized. Run `inver setup` first.",
+  "setup.remote_head_unbound": "[INFO] Vault Remote default branch (HEAD) is not bound to `{0}` yet (standard Git push cannot change a host's default branch); if the Web UI shows an empty-repo setup screen, set Default Branch to `{0}` in your Git host settings.",
 
   "doctor.title": "=== Inver Environment Doctor ===",
   "doctor.git.missing": "[FAIL] Git           : git executable not found; install Git and add it to PATH",

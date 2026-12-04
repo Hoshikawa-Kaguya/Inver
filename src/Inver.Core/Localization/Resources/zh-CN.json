@@ -26,6 +26,7 @@
   "cli.error.prefix": "[Inver] 错误: {0}",
   "cli.error.unknown_command": "[Inver] 未知命令: {0}",
   "cli.error.not_initialized": "尚未初始化本机配置，请先运行 `inver setup`。",
+  "setup.remote_head_unbound": "[提示] 基准远端默认分支（HEAD）尚未指向 `{0}`（Git 协议无法由客户端远程修改托管平台的默认分支）；若远端 Web 页面停留在待初始化界面，请在仓库设置中将默认分支设为 `{0}`。",
 
   "doctor.title": "=== Inver 环境体检 ===",
   "doctor.git.missing": "[失败] Git          : 未找到 git 命令，请先安装 Git 并加入 PATH",

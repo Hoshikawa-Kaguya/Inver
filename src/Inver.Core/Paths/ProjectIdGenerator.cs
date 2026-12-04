@@ -9,7 +9,7 @@ namespace Inver.Core.Paths;
 public static class ProjectIdGenerator
 {
     /// <summary>
-    /// 基准库全局元数据分支名。
+    /// 基准库全局元数据与默认主分支名。
     /// </summary>
     public const string META_BRANCH_NAME = "meta";
 

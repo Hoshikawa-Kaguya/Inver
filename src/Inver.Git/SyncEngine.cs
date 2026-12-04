@@ -711,6 +711,22 @@ public sealed class SyncEngine
             case (true, _, _):
             {
                 string mountedPath = await EnsureWorktreeDirectAsync(project, cancellationToken);
+                if (needPullRemote)
+                {
+                    string remoteRef = $"refs/remotes/{REMOTE_ORIGIN_NAME}/{project.Branch}";
+                    GitCommandResult ffAfterMount = await _git.RunAsync(
+                        ["-C", mountedPath, "merge", "--ff-only", remoteRef],
+                        cancellationToken: cancellationToken);
+                    if (!ffAfterMount.IsSuccess)
+                    {
+                        return new ContextPullStepResult
+                        {
+                            WorktreePath = mountedPath,
+                            ImmediateResult = Failed(project, status.Health, $"快进工程上下文失败: {ffAfterMount.StandardError.Trim()}"),
+                        };
+                    }
+                }
+
                 return new ContextPullStepResult
                 {
                     WorktreePath = mountedPath,
