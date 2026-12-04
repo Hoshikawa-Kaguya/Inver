@@ -1,5 +1,6 @@
 using System.Text;
 using Inver.Core.Configuration;
+using Inver.Core.Localization;
 
 namespace Inver.Rules;
 
@@ -26,10 +27,12 @@ public sealed class AgentBindingService
     /// 查询全部或指定 Agent 的规则块与 MCP 挂载状态。
     /// </summary>
     /// <param name="filter">可选的单个 Agent 过滤条件。</param>
+    /// <param name="expectedLanguage">可选的期望规则语言，用于判断是否需要跨语言更新。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <returns>状态报告列表。</returns>
     public async Task<IReadOnlyList<AgentBindingStatus>> InspectAsync(
         AgentKind? filter = null,
+        ResolvedLanguage? expectedLanguage = null,
         CancellationToken cancellationToken = default)
     {
         IReadOnlyList<AgentBindingTarget> selected = SelectTargets(filter);
@@ -40,7 +43,7 @@ public sealed class AgentBindingService
             string? rulesContent = File.Exists(target.RulesFilePath)
                 ? await File.ReadAllTextAsync(target.RulesFilePath, Utf8NoBom, cancellationToken)
                 : null;
-            RuleBlockInspection ruleInspection = RuleBlockPatcher.Inspect(rulesContent);
+            RuleBlockInspection ruleInspection = RuleBlockPatcher.Inspect(rulesContent, expectedLanguage);
 
             bool mcpExists = !string.IsNullOrWhiteSpace(target.McpConfigFilePath) && File.Exists(target.McpConfigFilePath);
             string? mcpContent = mcpExists
@@ -53,6 +56,7 @@ public sealed class AgentBindingService
                 RulesFileExists = rulesContent is not null,
                 RulesInstalled = ruleInspection.IsInstalled,
                 RulesVersion = ruleInspection.InstalledVersion,
+                RulesLanguageCode = ruleInspection.InstalledLanguageCode,
                 RulesUpToDate = ruleInspection.IsUpToDate,
                 McpConfigFileExists = mcpExists,
                 McpRegistered = McpConfigPatcher.IsRegistered(target.McpFormat, mcpContent),
@@ -63,17 +67,20 @@ public sealed class AgentBindingService
     }
 
     /// <summary>
-    /// 为全部或指定 Agent 执行幂等规则挂载（注入/升级规则标记块 + 注册 <c>inver</c> stdio MCP）。
+    /// 为全部或指定 Agent 执行幂等规则挂载（注入/升级/切换指定语言规则标记块 + 注册 <c>inver</c> stdio MCP）。
     /// </summary>
     /// <param name="inverCommand">Inver 可执行文件绝对路径或命令名。</param>
     /// <param name="filter">可选的单个 Agent 过滤条件。</param>
+    /// <param name="language">规则提示词语言（默认跟随当前全局本地化语言）。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <returns>逐目标操作结果列表。</returns>
     public async Task<IReadOnlyList<AgentBindingActionResult>> InjectAsync(
         string inverCommand,
         AgentKind? filter = null,
+        ResolvedLanguage? language = null,
         CancellationToken cancellationToken = default)
     {
+        ResolvedLanguage targetLanguage = language ?? InverLocalizer.Current.Language;
         IReadOnlyList<AgentBindingTarget> selected = SelectTargets(filter);
         List<AgentBindingActionResult> results = new(selected.Count);
 
@@ -83,7 +90,7 @@ public sealed class AgentBindingService
                 ? await File.ReadAllTextAsync(target.RulesFilePath, Utf8NoBom, cancellationToken)
                 : string.Empty;
 
-            (string updatedRules, bool rulesChanged) = RuleBlockPatcher.InjectOrUpgrade(existingRules);
+            (string updatedRules, bool rulesChanged) = RuleBlockPatcher.InjectOrUpgrade(existingRules, targetLanguage);
             if (rulesChanged)
             {
                 await WriteWithBackupAsync(target.RulesFilePath, updatedRules, cancellationToken);
@@ -229,6 +236,11 @@ public sealed class AgentBindingStatus
     /// 已注入规则块版本号。
     /// </summary>
     public int RulesVersion { get; set; }
+
+    /// <summary>
+    /// 已注入规则块语言标签（如 <c>zh-CN</c>、<c>en-US</c> 或 <c>legacy</c>）。
+    /// </summary>
+    public string? RulesLanguageCode { get; set; }
 
     /// <summary>
     /// 规则块是否为最新版本。

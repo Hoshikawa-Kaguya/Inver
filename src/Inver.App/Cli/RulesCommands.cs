@@ -1,10 +1,11 @@
 using Inver.Core.Configuration;
+using Inver.Core.Localization;
 using Inver.Rules;
 
 namespace Inver.App.Cli;
 
 /// <summary>
-/// 多 AI Agent 全局规则与 MCP 挂载管理 CLI 子命令处理器（<c>inver rules</c>）。
+/// 多 AI Agent 全局规则与 MCP 挂载管理 CLI 子命令处理器（<c>inver rules</c>），支持独立指定中英文提示词版本。
 /// </summary>
 public sealed class RulesCommands
 {
@@ -21,20 +22,20 @@ public sealed class RulesCommands
     {
         if (args.Length == 0)
         {
-            PrintUsage();
+            Console.WriteLine(InverLocalizer.Current.Get("rules.usage"));
             return EXIT_USAGE;
         }
 
         string sub = args[0].Trim().ToLowerInvariant();
         string[] rest = args.Length > 1 ? args[1..] : [];
 
-        (AgentKind? filter, string? customCommand) = ParseOptions(rest);
+        (AgentKind? filter, ResolvedLanguage? ruleLanguage, string? customCommand) = ParseOptions(rest);
         AgentBindingService service = new();
 
         return sub switch
         {
-            "status" => await RunStatusAsync(service, filter, cancellationToken),
-            "inject" => await RunInjectAsync(service, filter, customCommand, cancellationToken),
+            "status" => await RunStatusAsync(service, filter, ruleLanguage, cancellationToken),
+            "inject" => await RunInjectAsync(service, filter, ruleLanguage, customCommand, cancellationToken),
             "eject" => await RunEjectAsync(service, filter, cancellationToken),
             _ => PrintUnknown(sub),
         };
@@ -42,34 +43,39 @@ public sealed class RulesCommands
 
     private static int PrintUnknown(string sub)
     {
-        Console.Error.WriteLine($"[Inver] 未知 rules 子命令: {sub}");
-        PrintUsage();
+        Console.Error.WriteLine(InverLocalizer.Current.Format("rules.unknown_sub", sub));
+        Console.WriteLine(InverLocalizer.Current.Get("rules.usage"));
         return EXIT_USAGE;
-    }
-
-    private static void PrintUsage()
-    {
-        Console.WriteLine("用法: inver rules <status|inject|eject> [--agent agy|claude|codex|all] [--command <inver路径>]");
     }
 
     private static async Task<int> RunStatusAsync(
         AgentBindingService service,
         AgentKind? filter,
+        ResolvedLanguage? expectedLanguage,
         CancellationToken cancellationToken)
     {
-        IReadOnlyList<AgentBindingStatus> statuses = await service.InspectAsync(filter, cancellationToken);
-        Console.WriteLine("=== AI Agent 规则挂载与 MCP 状态 ===");
+        InverLocalizer loc = InverLocalizer.Current;
+        IReadOnlyList<AgentBindingStatus> statuses = await service.InspectAsync(filter, expectedLanguage, cancellationToken);
+        Console.WriteLine(loc.Get("rules.status.header"));
+
         foreach (AgentBindingStatus status in statuses)
         {
+            string langLabel = status.RulesLanguageCode ?? "legacy";
             string ruleState = status.RulesInstalled
-                ? (status.RulesUpToDate ? $"已挂载 v{status.RulesVersion}" : $"旧版本 v{status.RulesVersion}（可升级）")
-                : "未挂载";
-            string mcpState = status.McpRegistered ? "已注册" : "未注册";
-            Console.WriteLine($"  {status.Target.Name,-12} | 规则: {ruleState,-18} | MCP: {mcpState}");
-            Console.WriteLine($"               | 规则文件: {status.Target.RulesFilePath}");
+                ? (status.RulesUpToDate
+                    ? loc.Format("rules.state.installed", status.RulesVersion, langLabel)
+                    : loc.Format("rules.state.outdated", status.RulesVersion, langLabel))
+                : loc.Get("rules.state.none");
+
+            string mcpState = status.McpRegistered
+                ? loc.Get("rules.mcp.registered")
+                : loc.Get("rules.mcp.none");
+
+            Console.WriteLine($"  {status.Target.Name,-12} | Rules: {ruleState,-26} | MCP: {mcpState}");
+            Console.WriteLine($"               | Rules File : {status.Target.RulesFilePath}");
             if (!string.IsNullOrWhiteSpace(status.Target.McpConfigFilePath))
             {
-                Console.WriteLine($"               | MCP 配置: {status.Target.McpConfigFilePath}");
+                Console.WriteLine($"               | MCP Config : {status.Target.McpConfigFilePath}");
             }
         }
 
@@ -79,9 +85,12 @@ public sealed class RulesCommands
     private static async Task<int> RunInjectAsync(
         AgentBindingService service,
         AgentKind? filter,
+        ResolvedLanguage? ruleLanguage,
         string? customCommand,
         CancellationToken cancellationToken)
     {
+        InverLocalizer loc = InverLocalizer.Current;
+        ResolvedLanguage targetLang = ruleLanguage ?? loc.Language;
         string inverCommand = string.IsNullOrWhiteSpace(customCommand)
             ? ResolveCurrentInverCommand()
             : customCommand.Trim();
@@ -89,14 +98,15 @@ public sealed class RulesCommands
         IReadOnlyList<AgentBindingActionResult> results = await service.InjectAsync(
             inverCommand,
             filter,
+            targetLang,
             cancellationToken);
 
-        Console.WriteLine($"[Inver] 已完成规则与 MCP 挂载（命令: {inverCommand}）:");
+        Console.WriteLine(loc.Format("rules.inject.done", LanguageResolver.ToCode(targetLang), inverCommand));
         foreach (AgentBindingActionResult item in results)
         {
-            string ruleText = item.RulesChanged ? "已更新/写入" : "已是最新";
-            string mcpText = item.McpChanged ? "已注册/更新" : "已是最新";
-            Console.WriteLine($"  {item.Target.Name,-12} | 规则: {ruleText} | MCP: {mcpText}");
+            string ruleText = item.RulesChanged ? loc.Get("rules.action.updated") : loc.Get("rules.action.uptodate");
+            string mcpText = item.McpChanged ? loc.Get("rules.action.updated") : loc.Get("rules.action.uptodate");
+            Console.WriteLine($"  {item.Target.Name,-12} | Rules: {ruleText} | MCP: {mcpText}");
         }
 
         return EXIT_OK;
@@ -107,21 +117,24 @@ public sealed class RulesCommands
         AgentKind? filter,
         CancellationToken cancellationToken)
     {
+        InverLocalizer loc = InverLocalizer.Current;
         IReadOnlyList<AgentBindingActionResult> results = await service.EjectAsync(filter, cancellationToken);
-        Console.WriteLine("[Inver] 已执行无痕规则与 MCP 卸载:");
+        Console.WriteLine(loc.Get("rules.eject.done"));
+
         foreach (AgentBindingActionResult item in results)
         {
-            string ruleText = item.RulesChanged ? "已移除" : "未发现";
-            string mcpText = item.McpChanged ? "已移除" : "未发现";
-            Console.WriteLine($"  {item.Target.Name,-12} | 规则: {ruleText} | MCP: {mcpText}");
+            string ruleText = item.RulesChanged ? loc.Get("rules.action.removed") : loc.Get("rules.action.absent");
+            string mcpText = item.McpChanged ? loc.Get("rules.action.removed") : loc.Get("rules.action.absent");
+            Console.WriteLine($"  {item.Target.Name,-12} | Rules: {ruleText} | MCP: {mcpText}");
         }
 
         return EXIT_OK;
     }
 
-    private static (AgentKind? Filter, string? CustomCommand) ParseOptions(string[] args)
+    private static (AgentKind? Filter, ResolvedLanguage? RuleLanguage, string? CustomCommand) ParseOptions(string[] args)
     {
         AgentKind? filter = null;
+        ResolvedLanguage? ruleLanguage = null;
         string? customCommand = null;
 
         for (int index = 0; index < args.Length; index++)
@@ -140,6 +153,16 @@ public sealed class RulesCommands
                     filter = rawAgent == "all" ? null : AgentBindingTarget.ParseAgentAlias(rawAgent);
                     break;
 
+                case "--lang":
+                    if (index + 1 >= args.Length)
+                    {
+                        throw new ArgumentException("参数 --lang 缺少语言代码（zh / en）。");
+                    }
+
+                    index++;
+                    ruleLanguage = LanguageResolver.ParseResolved(args[index]);
+                    break;
+
                 case "--command":
                     if (index + 1 >= args.Length)
                     {
@@ -155,7 +178,7 @@ public sealed class RulesCommands
             }
         }
 
-        return (filter, customCommand);
+        return (filter, ruleLanguage, customCommand);
     }
 
     private static string ResolveCurrentInverCommand()

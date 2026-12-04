@@ -4,6 +4,7 @@ using System.Text.Json;
 using Inver.Core.Configuration;
 using Inver.Core.Discovery;
 using Inver.Core.Domain;
+using Inver.Core.Localization;
 using Inver.Core.Paths;
 using Inver.Core.Sync;
 using Inver.Git;
@@ -51,14 +52,17 @@ public sealed class CliDispatcher
     {
         ArgumentNullException.ThrowIfNull(args);
 
-        if (args.Length == 0)
+        (string? globalLangOverride, string[] commandArgs) = ExtractLeadingGlobalLanguage(args);
+        await InitializeProcessLanguageAsync(globalLangOverride, cancellationToken);
+
+        if (commandArgs.Length == 0)
         {
             PrintUsage();
             return EXIT_OK;
         }
 
-        string command = args[0].Trim().ToLowerInvariant();
-        string[] rest = args.Length > 1 ? args[1..] : [];
+        string command = commandArgs[0].Trim().ToLowerInvariant();
+        string[] rest = commandArgs.Length > 1 ? commandArgs[1..] : [];
 
         try
         {
@@ -79,14 +83,47 @@ public sealed class CliDispatcher
                 "secret" => await _secretCommands.RunAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
                 "rules" => await RulesCommands.RunAsync(rest, cancellationToken),
                 "mcp" => await _mcpCommand.RunAsync(await LoadRequiredConfigAsync(cancellationToken), cancellationToken),
-                _ => PrintUnknownCommand(args[0]),
+                _ => PrintUnknownCommand(commandArgs[0]),
             };
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or KeyNotFoundException or IOException or TimeoutException or System.Security.Cryptography.CryptographicException)
         {
-            await Console.Error.WriteLineAsync($"[Inver] 错误: {ex.Message}");
+            await Console.Error.WriteLineAsync(InverLocalizer.Current.Format("cli.error.prefix", ex.Message));
             return EXIT_ERROR;
         }
+    }
+
+    private static (string? LangOverride, string[] Remaining) ExtractLeadingGlobalLanguage(string[] args)
+    {
+        if (args.Length >= 2 && string.Equals(args[0], "--lang", StringComparison.Ordinal))
+        {
+            return (args[1], args[2..]);
+        }
+
+        return (null, args);
+    }
+
+    private static async Task InitializeProcessLanguageAsync(
+        string? cliLangOverride,
+        CancellationToken cancellationToken)
+    {
+        AppLanguage configLang = AppLanguage.Auto;
+        try
+        {
+            LocalConfigStore store = new();
+            LocalConfig? cfg = await store.LoadAsync(cancellationToken);
+            if (cfg is not null)
+            {
+                configLang = cfg.Language;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or InvalidDataException)
+        {
+            // 配置文件损坏时仍需保持 CLI 帮助与 doctor 可正常输出错误。
+        }
+
+        ResolvedLanguage resolved = LanguageResolver.Resolve(cliLangOverride, configLang);
+        InverLocalizer.SetCurrentLanguage(resolved);
     }
 
     private static int PrintUsageAndReturnOk()
@@ -104,47 +141,49 @@ public sealed class CliDispatcher
 
     private static int PrintUnknownCommand(string rawCommand)
     {
-        Console.Error.WriteLine($"[Inver] 未知命令: {rawCommand}");
+        Console.Error.WriteLine(InverLocalizer.Current.Format("cli.error.unknown_command", rawCommand));
         PrintUsage();
         return EXIT_USAGE;
     }
 
     private static void PrintUsage()
     {
+        InverLocalizer loc = InverLocalizer.Current;
         string version = GetAssemblyVersion();
-        Console.WriteLine($"Inver (逆元) v{version} — 跨设备、多 Agent 工程上下文同步与版本治理工具");
+        Console.WriteLine(loc.Format("cli.banner", version));
         Console.WriteLine();
-        Console.WriteLine("用法: inver <command> [options]");
+        Console.WriteLine(loc.Get("cli.usage.header"));
         Console.WriteLine();
-        Console.WriteLine("可用命令:");
-        Console.WriteLine("  setup [options]             初始化本机配置与基准库（支持 --dev-root / --vault-path / --remote / --local / --device-name）");
-        Console.WriteLine("  doctor                      体检本机 git、配置、基准库与主流 Agent CLI 可用性");
-        Console.WriteLine("  scan [--depth <n>]          扫描开发根目录下的本地 Git 仓库并展示纳管状态");
-        Console.WriteLine("  project add <path>          将指定工程纳入基准库注册表（待初始化）");
-        Console.WriteLine("  project blank <path-or-id>  为受管工程创建独立孤儿分支与零 Token 空白规范骨架");
-        Console.WriteLine("  project clone <path-or-id>  按注册表记录的 repoUrl 一键克隆本机缺失的受管工程");
-        Console.WriteLine("  status [target] [options]   查看全部或单个受管工程的四方状态（支持 --fetch / --json）");
-        Console.WriteLine("  pull [target] [options]     拉取基准远端、对齐代码并静默解密本机凭据");
-        Console.WriteLine("  push [target] [options]     校验前置护栏、防泄漏扫描后推送工程上下文");
-        Console.WriteLine("  sync [target] [options]     智能判定并执行安全的双向同步");
-        Console.WriteLine("  alert <list|record>         查看或写入跨机同步告警（Sync Alert）");
-        Console.WriteLine("  conflict <list|resolve>     查看三方上下文冲突并按策略解决");
-        Console.WriteLine("  secret <subcommand>         管理 E2EE 加密凭据、解锁系统密钥链与轮换主口令");
-        Console.WriteLine("  rules <status|inject|eject> 管理 Antigravity / Claude Code / Codex 规则挂载与 MCP 注册");
-        Console.WriteLine("  mcp                         启动内置 stdio MCP Server（供各 AI Agent 自动调用）");
-        Console.WriteLine("  --version, -v               显示版本号");
-        Console.WriteLine("  --help, -h                  显示帮助");
+        Console.WriteLine(loc.Get("cli.usage.commands"));
+        Console.WriteLine(loc.Get("cli.usage.setup"));
+        Console.WriteLine(loc.Get("cli.usage.doctor"));
+        Console.WriteLine(loc.Get("cli.usage.scan"));
+        Console.WriteLine(loc.Get("cli.usage.project.add"));
+        Console.WriteLine(loc.Get("cli.usage.project.blank"));
+        Console.WriteLine(loc.Get("cli.usage.project.clone"));
+        Console.WriteLine(loc.Get("cli.usage.status"));
+        Console.WriteLine(loc.Get("cli.usage.pull"));
+        Console.WriteLine(loc.Get("cli.usage.push"));
+        Console.WriteLine(loc.Get("cli.usage.sync"));
+        Console.WriteLine(loc.Get("cli.usage.alert"));
+        Console.WriteLine(loc.Get("cli.usage.conflict"));
+        Console.WriteLine(loc.Get("cli.usage.secret"));
+        Console.WriteLine(loc.Get("cli.usage.rules"));
+        Console.WriteLine(loc.Get("cli.usage.mcp"));
+        Console.WriteLine(loc.Get("cli.usage.version"));
+        Console.WriteLine(loc.Get("cli.usage.help"));
     }
 
     private async Task<int> RunDoctorAsync(CancellationToken cancellationToken)
     {
-        Console.WriteLine("=== Inver 环境体检 ===");
+        InverLocalizer loc = InverLocalizer.Current;
+        Console.WriteLine(loc.Get("doctor.title"));
         bool hasFatal = false;
         string? gitVersion = await _git.GetVersionAsync(cancellationToken);
-        hasFatal |= PrintGitCheck(gitVersion);
-        hasFatal |= await PrintLocalConfigCheckAsync(cancellationToken);
+        hasFatal |= PrintGitCheck(gitVersion, loc);
+        hasFatal |= await PrintLocalConfigCheckAsync(loc, cancellationToken);
 
-        Console.WriteLine("--- 本机 AI Agent CLI 与规则挂载探测 ---");
+        Console.WriteLine(loc.Get("doctor.agents.header"));
         IReadOnlyList<AgentBindingStatus> bindingStatuses = await new AgentBindingService().InspectAsync(cancellationToken: cancellationToken);
         Dictionary<string, AgentBindingStatus> bindingByBinary = bindingStatuses
             .ToDictionary(item => item.Target.CliBinaryName, StringComparer.OrdinalIgnoreCase);
@@ -152,56 +191,64 @@ public sealed class CliDispatcher
         foreach (string binary in SupportedAgentBinaries)
         {
             string? resolvedPath = FindExecutableInPath(binary);
-            string cliStatus = resolvedPath is null ? "[未安装]" : $"[已就绪] {resolvedPath}";
-            string bindingNote = bindingByBinary.TryGetValue(binary, out AgentBindingStatus? binding)
-                ? $"规则={(binding.RulesInstalled ? $"v{binding.RulesVersion}" : "未挂载")}, MCP={(binding.McpRegistered ? "已注册" : "未注册")}"
-                : string.Empty;
+            string cliStatus = resolvedPath is null
+                ? loc.Get("doctor.agents.missing")
+                : loc.Format("doctor.agents.ready", resolvedPath);
             Console.WriteLine($"  {binary,-8} : {cliStatus}");
-            if (!string.IsNullOrEmpty(bindingNote))
+
+            if (bindingByBinary.TryGetValue(binary, out AgentBindingStatus? binding))
             {
-                Console.WriteLine($"             挂载状态: {bindingNote}");
+                string ruleLabel = binding.RulesInstalled
+                    ? loc.Format("rules.state.installed", binding.RulesVersion, binding.RulesLanguageCode ?? "legacy")
+                    : loc.Get("rules.state.none");
+                string mcpLabel = binding.McpRegistered
+                    ? loc.Get("rules.mcp.registered")
+                    : loc.Get("rules.mcp.none");
+                Console.WriteLine($"             {loc.Format("doctor.agents.binding", ruleLabel, mcpLabel)}");
             }
         }
 
         return hasFatal ? EXIT_ERROR : EXIT_OK;
     }
 
-    private static bool PrintGitCheck(string? gitVersion)
+    private static bool PrintGitCheck(string? gitVersion, InverLocalizer loc)
     {
         if (gitVersion is null)
         {
-            Console.WriteLine("[失败] Git          : 未找到 git 命令，请先安装 Git 并加入 PATH");
+            Console.WriteLine(loc.Get("doctor.git.missing"));
             return true;
         }
 
-        Console.WriteLine($"[正常] Git          : {gitVersion}");
+        Console.WriteLine(loc.Format("doctor.git.ok", gitVersion));
         return false;
     }
 
-    private static async Task<bool> PrintLocalConfigCheckAsync(CancellationToken cancellationToken)
+    private static async Task<bool> PrintLocalConfigCheckAsync(InverLocalizer loc, CancellationToken cancellationToken)
     {
         LocalConfigStore configStore = new();
         if (!configStore.Exists)
         {
-            Console.WriteLine($"[提示] 本机配置     : 尚未初始化（预期路径：{configStore.ConfigPath}），请运行 inver setup");
+            Console.WriteLine(loc.Format("doctor.config.missing", configStore.ConfigPath));
             return false;
         }
 
         LocalConfig? config = await configStore.LoadAsync(cancellationToken);
         if (config is null)
         {
-            Console.WriteLine($"[失败] 本机配置     : 无法解析 {configStore.ConfigPath}");
+            Console.WriteLine(loc.Format("doctor.config.invalid", configStore.ConfigPath));
             return true;
         }
 
         string modeLabel = config.Mode == VaultMode.Local
-            ? "纯本地模式"
-            : $"远端同步 ({config.VaultRemote ?? "未配置"})";
-        Console.WriteLine($"[正常] 本机配置     : 设备={config.DeviceName} | 模式={modeLabel}");
-        Console.WriteLine($"[正常] 开发根目录   : {config.DevRoot}（存在={Directory.Exists(config.DevRoot)}）");
-        Console.WriteLine($"[正常] 基准库目录   : {config.VaultPath}（裸仓存在={Directory.Exists(new VaultPaths(config.VaultPath).BareRepoPath)}）");
+            ? loc.Get("doctor.mode.local")
+            : loc.Format("doctor.mode.synced", config.VaultRemote ?? "N/A");
+        Console.WriteLine(loc.Format("doctor.config.ok", config.DeviceName, modeLabel, config.Language));
+        Console.WriteLine(loc.Format("doctor.devroot", config.DevRoot, Directory.Exists(config.DevRoot)));
+        Console.WriteLine(loc.Format("doctor.vault", config.VaultPath, Directory.Exists(new VaultPaths(config.VaultPath).BareRepoPath)));
+
         KeyStoreStatus keyStatus = new CrossPlatformKeyStore(config.VaultPath).GetStatus();
-        Console.WriteLine($"[{(keyStatus.IsAvailable ? "正常" : "提醒")}] 密钥托管后端 : {keyStatus.BackendName} — {keyStatus.SecurityNote}");
+        string keyState = keyStatus.IsAvailable ? loc.Get("doctor.state.ok") : loc.Get("doctor.state.warn");
+        Console.WriteLine(loc.Format("doctor.keystore", keyState, keyStatus.BackendName, keyStatus.SecurityNote));
         return false;
     }
 
@@ -211,6 +258,7 @@ public sealed class CliDispatcher
         string? vaultPath = null;
         string? vaultRemote = null;
         string? deviceName = null;
+        AppLanguage? explicitLanguage = null;
         bool forceLocal = false;
 
         for (int index = 0; index < args.Length; index++)
@@ -229,6 +277,9 @@ public sealed class CliDispatcher
                     break;
                 case "--device-name":
                     deviceName = ReadNextValue(args, ref index, arg);
+                    break;
+                case "--lang":
+                    explicitLanguage = LanguageResolver.ParseConfigLanguage(ReadNextValue(args, ref index, arg));
                     break;
                 case "--local":
                     forceLocal = true;
@@ -258,6 +309,10 @@ public sealed class CliDispatcher
         config.VaultPath = RelativePathNormalizer.NormalizeRootPath(vaultPath);
         config.VaultRemote = effectiveRemote;
         config.Mode = mode;
+        if (explicitLanguage is not null)
+        {
+            config.Language = explicitLanguage.Value;
+        }
 
         VaultRepository vault = new(config, _git, _repoInspector);
         await vault.InitializeVaultAsync(cancellationToken);
@@ -484,7 +539,7 @@ public sealed class CliDispatcher
         LocalConfig? config = await store.LoadAsync(cancellationToken);
         if (config is null)
         {
-            throw new InvalidOperationException("尚未初始化本机配置，请先运行 `inver setup`。");
+            throw new InvalidOperationException(InverLocalizer.Current.Get("cli.error.not_initialized"));
         }
 
         return config;

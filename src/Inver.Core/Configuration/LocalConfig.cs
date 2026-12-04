@@ -1,3 +1,5 @@
+using Inver.Core.Localization;
+
 namespace Inver.Core.Configuration;
 
 /// <summary>
@@ -19,6 +21,11 @@ public sealed class LocalConfig
     /// 配置文件模式版本。
     /// </summary>
     public int SchemaVersion { get; set; } = CURRENT_SCHEMA_VERSION;
+
+    /// <summary>
+    /// 本机界面、CLI 输出与默认规则提示词的语言偏好（自动 / 简体中文 / 英文）。
+    /// </summary>
+    public AppLanguage Language { get; set; } = AppLanguage.Auto;
 
     /// <summary>
     /// 当前设备的唯一稳定标识。

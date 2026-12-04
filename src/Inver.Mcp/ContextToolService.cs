@@ -2,6 +2,7 @@ using System.Text;
 using Inver.Core.Concurrency;
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
+using Inver.Core.Localization;
 using Inver.Core.Paths;
 using Inver.Core.Security;
 using Inver.Core.Sync;
@@ -171,7 +172,7 @@ public sealed class ContextToolService
 
         if (BlockedReadPrefixes.Contains(topSegment))
         {
-            return McpToolResult.Fail("禁止通过 inver_read 读取加密凭据目录或本机明文隔离区；请使用 inver_secret_list 查询本地路径。");
+            return McpToolResult.Fail(InverLocalizer.Current.Get("mcp.read_secret_blocked"));
         }
 
         string fullPath = ContextSpaceLayout.ResolveSafePath(worktreePath, normalized);
@@ -223,7 +224,7 @@ public sealed class ContextToolService
         {
             return McpToolResult.Fail(new
             {
-                error = "写入已拦截：检测到疑似明文密钥或已知凭据值，严禁将密钥写入普通上下文文档。",
+                error = InverLocalizer.Current.Get("mcp.write_leak_blocked"),
                 findings = leaks,
             });
         }
@@ -247,7 +248,7 @@ public sealed class ContextToolService
         int lineCount = CountLines(normalizedContent);
         string? warning = string.Equals(normalized, ContextSpaceLayout.STATE_FILE_NAME, StringComparison.OrdinalIgnoreCase)
             && lineCount > _config.Limits.MaxStateLines
-            ? $"提醒：{ContextSpaceLayout.STATE_FILE_NAME} 当前共 {lineCount} 行，已超过推荐上限（{_config.Limits.MaxStateLines} 行），请精简细节并将长篇内容移入 plans/ 或 notes/。"
+            ? InverLocalizer.Current.Format("mcp.state_line_warning", ContextSpaceLayout.STATE_FILE_NAME, lineCount, _config.Limits.MaxStateLines)
             : null;
 
         return McpToolResult.Ok(new
@@ -460,8 +461,8 @@ public sealed class ContextToolService
         {
             return McpToolResult.Fail(new
             {
-                error = $"阶段 {cleanId} 下仍有 {lingering.Count} 个活跃证据文件未处置，禁止静默关闭阶段。",
-                actionRequired = "请先对下方每个文件调用 inver_evidence_demote（移入本机 scratch/）、inver_evidence_clean（删除）或重新登记到下一活跃阶段。",
+                error = InverLocalizer.Current.Format("mcp.phase_close_blocked", cleanId, lingering.Count),
+                actionRequired = InverLocalizer.Current.Get("mcp.phase_close_action"),
                 pendingEvidence = lingering,
             });
         }
@@ -711,7 +712,7 @@ public sealed class ContextToolService
         {
             projectId = project.Id,
             relPath = project.RelPath,
-            note = "仅返回凭据索引与本机解密文件路径，严禁将凭据明文写入对话或普通上下文文档。",
+            note = InverLocalizer.Current.Get("mcp.secret_list_note"),
             secrets = list.Select(item => new
             {
                 item.Name,

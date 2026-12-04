@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json.Nodes;
 using Inver.Core.Configuration;
+using Inver.Core.Localization;
 using Inver.Rules;
 using Xunit;
 
@@ -44,6 +45,42 @@ public sealed class AgentBindingTests : IDisposable
         Assert.True(removed);
         Assert.Equal(ORIGINAL, ejected);
         Assert.False(RuleBlockPatcher.Inspect(ejected).IsInstalled);
+    }
+
+    [Fact]
+    public void RuleBlockPatcher_SwitchesBetweenEnglishAndChineseInPlace_And_UpgradesLegacyHeader()
+    {
+        const string USER_RULES = "# Custom Rules\n\n- Keep diffs small.\n";
+
+        // 注入英文版规则块。
+        (string enDoc, bool changedEn) = RuleBlockPatcher.InjectOrUpgrade(USER_RULES, ResolvedLanguage.EnUs);
+        Assert.True(changedEn);
+        Assert.Contains("lang=en-US", enDoc, StringComparison.Ordinal);
+        Assert.Contains("# Inver Project Context Protocol", enDoc, StringComparison.Ordinal);
+
+        RuleBlockInspection inspectEn = RuleBlockPatcher.Inspect(enDoc, ResolvedLanguage.EnUs);
+        Assert.True(inspectEn.IsInstalled);
+        Assert.True(inspectEn.IsUpToDate);
+        Assert.Equal(ResolvedLanguage.EnUs, inspectEn.InstalledLanguage);
+
+        // 检查若期望语言改为中文，应判定为非最新并原地切换为中文块而不重复追加。
+        Assert.False(RuleBlockPatcher.Inspect(enDoc, ResolvedLanguage.ZhCn).IsUpToDate);
+        (string zhDoc, bool changedZh) = RuleBlockPatcher.InjectOrUpgrade(enDoc, ResolvedLanguage.ZhCn);
+        Assert.True(changedZh);
+        Assert.Contains("lang=zh-CN", zhDoc, StringComparison.Ordinal);
+        Assert.Contains("# Inver 工程上下文规范", zhDoc, StringComparison.Ordinal);
+        Assert.DoesNotContain("# Inver Project Context Protocol", zhDoc, StringComparison.Ordinal);
+
+        // 兼容无 lang= 属性的历史标记块并能无痕卸载还原。
+        string legacyNoLang = USER_RULES + "\n<!-- inver:rules:start version=1 -->\nlegacy\n<!-- inver:rules:end -->\n";
+        Assert.Equal("legacy", RuleBlockPatcher.Inspect(legacyNoLang).InstalledLanguageCode);
+        (string upgradedEn, bool changedLegacy) = RuleBlockPatcher.InjectOrUpgrade(legacyNoLang, ResolvedLanguage.EnUs);
+        Assert.True(changedLegacy);
+        Assert.Contains("lang=en-US", upgradedEn, StringComparison.Ordinal);
+
+        (string restored, bool removed) = RuleBlockPatcher.Eject(upgradedEn);
+        Assert.True(removed);
+        Assert.Equal(USER_RULES, restored);
     }
 
     [Fact]

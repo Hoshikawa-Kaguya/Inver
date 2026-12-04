@@ -1,9 +1,10 @@
 using Inver.Core.Domain;
+using Inver.Core.Localization;
 
 namespace Inver.Core.Sync;
 
 /// <summary>
-/// 将四方 Git 探测原始数据确定性地映射为统一的同步健康状态、摘要与下一步建议动作。
+/// 将四方 Git 探测原始数据确定性地映射为统一的同步健康状态、多语言摘要与下一步建议动作。
 /// </summary>
 public static class FourWayStatusEvaluator
 {
@@ -17,6 +18,7 @@ public static class FourWayStatusEvaluator
     /// <param name="context">工程上下文探测快照。</param>
     /// <param name="currentDeviceId">当前运行设备的唯一标识。</param>
     /// <param name="isLocalOnlyMode">是否运行在纯本地保密模式。</param>
+    /// <param name="localizer">可选本地化器；未提供时使用 <see cref="InverLocalizer.Current"/>。</param>
     /// <returns>评估后的完整四方状态。</returns>
     public static FourWayStatus Evaluate(
         ManagedProjectEntry project,
@@ -25,11 +27,14 @@ public static class FourWayStatusEvaluator
         RepoGitState localRepo,
         ContextGitState context,
         string currentDeviceId,
-        bool isLocalOnlyMode)
+        bool isLocalOnlyMode,
+        InverLocalizer? localizer = null)
     {
         ArgumentNullException.ThrowIfNull(project);
         ArgumentNullException.ThrowIfNull(localRepo);
         ArgumentNullException.ThrowIfNull(context);
+
+        InverLocalizer loc = localizer ?? InverLocalizer.Current;
 
         List<SyncAlert> unresolvedAlerts = context.Manifest is null
             ? []
@@ -50,7 +55,8 @@ public static class FourWayStatusEvaluator
             localRepo,
             context,
             alertsForThisDevice,
-            isLocalOnlyMode);
+            isLocalOnlyMode,
+            loc);
 
         return new FourWayStatus
         {
@@ -114,7 +120,8 @@ public static class FourWayStatusEvaluator
         RepoGitState localRepo,
         ContextGitState context,
         List<SyncAlert> alertsForThisDevice,
-        bool isLocalOnlyMode)
+        bool isLocalOnlyMode,
+        InverLocalizer loc)
     {
         RepoAnchor? anchor = context.Manifest?.Anchor;
 
@@ -123,84 +130,91 @@ public static class FourWayStatusEvaluator
         {
             { MissingLocalRepo: true } => (
                 SyncHealth.MissingLocalRepo,
-                "本机尚未克隆该受管工程",
+                loc.Get("status.missing_local_repo.summary"),
                 string.IsNullOrWhiteSpace(project.RepoUrl)
-                    ? $"请先将代码仓库克隆至 {project.RelPath}"
-                    : $"可执行 inver project clone {project.RelPath} 按相对路径一键补克隆"),
+                    ? loc.Format("status.missing_local_repo.action_manual", project.RelPath)
+                    : loc.Format("status.missing_local_repo.action_clone", project.RelPath)),
 
             { InvalidRepo: true } => (
                 SyncHealth.InvalidRepo,
                 string.IsNullOrWhiteSpace(localRepo.InvalidReason)
-                    ? "目录不是有效的 Git 仓库"
+                    ? loc.Get("status.invalid_repo.default_reason")
                     : localRepo.InvalidReason,
-                "请确认该目录已初始化 Git 仓库并至少包含一次提交"),
+                loc.Get("status.invalid_repo.action")),
 
             { PendingInit: true } => (
                 SyncHealth.PendingInit,
-                "已纳管但尚未初始化工程上下文",
-                "可选择 Init（体检问答初始化）、Import（导入已有目录）或 Blank（创建空白骨架）"),
+                loc.Get("status.pending_init.summary"),
+                loc.Get("status.pending_init.action")),
 
             { HasMergeConflict: true } => (
                 SyncHealth.ContextConflict,
-                "工程上下文存在未解决的 Git 合并冲突",
-                "请进入冲突视图选择保留本机、采用远端、手动合并或交由 Agent 协助合并"),
+                loc.Get("status.context_conflict.summary"),
+                loc.Get("status.context_conflict.action")),
 
             { HasDeviceAlert: true } => (
                 SyncHealth.AlertIntercepted,
-                $"存在 {alertsForThisDevice.Count} 条指向本机的未决同步告警：{alertsForThisDevice[0].Message}",
-                "请优先在本机补推代码或处理分叉，对齐后将自动消警"),
+                loc.Format("status.alert_intercepted.summary", alertsForThisDevice.Count, alertsForThisDevice[0].Message),
+                loc.Get("status.alert_intercepted.action")),
 
             { MissingAnchor: true } => (
                 SyncHealth.MissingAnchor,
-                $"锚点提交 {anchor?.ShortSha}（来源：{anchor?.DeviceName}）在代码远端缺失，疑似源设备未执行 git push",
-                "可写入跨机 Sync Alert 记账，待回到源设备补推代码后再对齐"),
+                loc.Format("status.missing_anchor.summary", anchor?.ShortSha ?? string.Empty, anchor?.DeviceName ?? string.Empty),
+                loc.Get("status.missing_anchor.action")),
 
             { BranchMismatch: true } => (
                 SyncHealth.BranchMismatch,
-                $"分支不一致（本机：{localRepo.Branch}，上下文锚点：{anchor?.Branch}）",
-                $"请先核对工作进度并将本机分支切换至 {anchor?.Branch}，或确认在当前分支重新更新锚点"),
+                loc.Format("status.branch_mismatch.summary", localRepo.Branch, anchor?.Branch ?? string.Empty),
+                loc.Format("status.branch_mismatch.action", anchor?.Branch ?? string.Empty)),
 
             { RepoDiverged: true } => (
                 SyncHealth.RepoDiverged,
-                $"代码仓与远端分叉（领先 {localRepo.AheadCount} 提交，落后 {localRepo.BehindCount} 提交）",
-                "请先手动合并/变基，或在 TUI 唤起 Agent 只读诊断风险与建议步骤"),
+                loc.Format("status.repo_diverged.summary", localRepo.AheadCount, localRepo.BehindCount),
+                loc.Get("status.repo_diverged.action")),
 
             { DirtyConflict: true } => (
                 SyncHealth.DirtyConflict,
-                "本机代码存在未提交改动，且远端存在待拉取更新",
-                "请先在代码仓库中 commit 或 stash 本地改动后再执行拉取"),
+                loc.Get("status.dirty_conflict.summary"),
+                loc.Get("status.dirty_conflict.action")),
 
             { ContextDiverged: true } => (
                 SyncHealth.BothChanged,
-                "本机与基准远端上下文均存在未同步改动",
-                "请先执行 Pull 尝试自动合并上下文，如遇冲突可由 Agent 协助合并"),
+                loc.Get("status.both_changed.summary"),
+                loc.Get("status.both_changed.action")),
 
             { NeedPull: true } => (
                 SyncHealth.NeedPull,
-                BuildPullSummary(localRepo.BehindCount, context.BehindCount, signals.NeedCheckoutWorktree),
-                "可执行 inver pull 安全快进对齐代码与上下文"),
+                BuildPullSummary(localRepo.BehindCount, context.BehindCount, signals.NeedCheckoutWorktree, loc),
+                loc.Get("status.need_pull.action")),
 
             { NeedPush: true } => (
                 SyncHealth.NeedPush,
-                BuildPushSummary(localRepo, context, signals.AnchorBehindHead, isLocalOnlyMode),
-                BuildPushAction(localRepo, isLocalOnlyMode)),
+                BuildPushSummary(localRepo, context, signals.AnchorBehindHead, isLocalOnlyMode, loc),
+                BuildPushAction(localRepo, isLocalOnlyMode, loc)),
 
-            _ => (SyncHealth.Aligned, "代码与工程上下文已完全对齐", "可直接开始开发"),
+            _ => (
+                SyncHealth.Aligned,
+                loc.Get("status.aligned.summary"),
+                loc.Get("status.aligned.action")),
         };
     }
 
-    private static string BuildPullSummary(int repoBehind, int contextBehind, bool needCheckoutWorktree)
+    private static string BuildPullSummary(
+        int repoBehind,
+        int contextBehind,
+        bool needCheckoutWorktree,
+        InverLocalizer loc)
     {
         List<string> parts = [];
         if (repoBehind > 0)
         {
-            parts.Add($"代码落后远端 {repoBehind} 提交");
+            parts.Add(loc.Format("status.part.repo_behind", repoBehind));
         }
 
         string? contextPart = (needCheckoutWorktree, contextBehind > 0) switch
         {
-            (true, _) => "本机尚未检出上下文工作树",
-            (false, true) => $"上下文落后基准远端 {contextBehind} 提交",
+            (true, _) => loc.Get("status.part.checkout_worktree"),
+            (false, true) => loc.Format("status.part.context_behind", contextBehind),
             _ => null,
         };
         if (contextPart is not null)
@@ -208,30 +222,32 @@ public static class FourWayStatusEvaluator
             parts.Add(contextPart);
         }
 
-        return string.Join("；", parts);
+        string separator = loc.Language == ResolvedLanguage.ZhCn ? "；" : "; ";
+        return string.Join(separator, parts);
     }
 
     private static string BuildPushSummary(
         RepoGitState localRepo,
         ContextGitState context,
         bool anchorBehindHead,
-        bool isLocalOnlyMode)
+        bool isLocalOnlyMode,
+        InverLocalizer loc)
     {
         List<string> parts = [];
         if (localRepo.IsDirty)
         {
-            parts.Add("本机代码有未提交改动");
+            parts.Add(loc.Get("status.part.repo_dirty"));
         }
 
         if (localRepo.AheadCount > 0)
         {
-            parts.Add($"代码领先远端 {localRepo.AheadCount} 提交（未 push）");
+            parts.Add(loc.Format("status.part.repo_ahead", localRepo.AheadCount));
         }
 
         string? contextPart = (context.HasLocalChanges, !isLocalOnlyMode && context.AheadCount > 0) switch
         {
-            (true, _) => "本机上下文有未提交修改",
-            (false, true) => $"上下文领先基准远端 {context.AheadCount} 提交",
+            (true, _) => loc.Get("status.part.context_dirty"),
+            (false, true) => loc.Format("status.part.context_ahead", context.AheadCount),
             _ => null,
         };
         if (contextPart is not null)
@@ -241,20 +257,21 @@ public static class FourWayStatusEvaluator
 
         if (anchorBehindHead)
         {
-            parts.Add("代码锚点需刷新至最新 HEAD");
+            parts.Add(loc.Get("status.part.anchor_behind"));
         }
 
-        return string.Join("；", parts);
+        string separator = loc.Language == ResolvedLanguage.ZhCn ? "；" : "; ";
+        return string.Join(separator, parts);
     }
 
-    private static string BuildPushAction(RepoGitState localRepo, bool isLocalOnlyMode)
+    private static string BuildPushAction(RepoGitState localRepo, bool isLocalOnlyMode, InverLocalizer loc)
     {
         return (localRepo.IsDirty, localRepo.AheadCount > 0, isLocalOnlyMode) switch
         {
-            (true, _, _) => "请先在代码仓库执行 git commit，再执行 inver push",
-            (false, true, _) => "请先在代码仓库执行 git push，再执行 inver push 推送上下文",
-            (false, false, true) => "可执行 inver push 创建本地上下文检查点快照",
-            (false, false, false) => "可执行 inver push 刷新锚点并推送工程上下文",
+            (true, _, _) => loc.Get("status.push_action.commit"),
+            (false, true, _) => loc.Get("status.push_action.push_code"),
+            (false, false, true) => loc.Get("status.push_action.local_checkpoint"),
+            (false, false, false) => loc.Get("status.push_action.push_context"),
         };
     }
 

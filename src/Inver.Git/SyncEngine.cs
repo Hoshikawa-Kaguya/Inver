@@ -2,6 +2,7 @@ using System.Text;
 using Inver.Core.Concurrency;
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
+using Inver.Core.Localization;
 using Inver.Core.Paths;
 using Inver.Core.Security;
 using Inver.Core.Sync;
@@ -88,8 +89,8 @@ public sealed class SyncEngine
             return Blocked(
                 project,
                 status.Health,
-                "本机代码仓库存在未提交改动，已阻断上下文推送以防代码与上下文脱节。",
-                "请先执行 git commit，或在极端中途换机场景显式启用 --allow-dirty（锚点将标脏提醒）。");
+                InverLocalizer.Current.Get("sync.dirty_blocked"),
+                InverLocalizer.Current.Get("sync.dirty_hint"));
         }
 
         (SyncOperationResult? codePushBlocker, FourWayStatus refreshedStatus) = await TryEnsureCodeRepoPushedAsync(
@@ -152,7 +153,7 @@ public sealed class SyncEngine
                 Project = project,
                 Outcome = SyncOutcome.UpToDate,
                 Health = SyncHealth.Aligned,
-                Message = "工程上下文已是最新，无需推送。",
+                Message = InverLocalizer.Current.Get("sync.push_uptodate"),
             };
         }
 
@@ -175,11 +176,11 @@ public sealed class SyncEngine
         }
 
         string modeSummary = _vault.IsLocalOnlyMode
-            ? $"已在纯本地模式创建上下文检查点（锚点 {status.LocalRepo.ShortSha}）"
-            : $"已推送工程上下文至基准远端（锚点 {status.LocalRepo.ShortSha}）";
+            ? InverLocalizer.Current.Format("sync.push_local_ok", status.LocalRepo.ShortSha)
+            : InverLocalizer.Current.Format("sync.push_remote_ok", status.LocalRepo.ShortSha);
         if (resolvedAlertIds.Count > 0)
         {
-            modeSummary += $"，并自动消警 {resolvedAlertIds.Count} 条跨机告警";
+            modeSummary += InverLocalizer.Current.Format("sync.push_alerts_resolved_suffix", resolvedAlertIds.Count);
         }
 
         return new SyncOperationResult
@@ -257,7 +258,7 @@ public sealed class SyncEngine
                 Project = project,
                 Outcome = SyncOutcome.UpToDate,
                 Health = status.Health,
-                Message = "代码与工程上下文无需拉取。",
+                Message = InverLocalizer.Current.Get("sync.pull_uptodate"),
                 SecretHookResult = secretHookResult,
             };
         }
@@ -508,8 +509,8 @@ public sealed class SyncEngine
                 Blocked(
                     project,
                     SyncHealth.NeedPush,
-                    $"本机代码领先代码远端 {status.LocalRepo.AheadCount} 个提交且尚未 git push，已阻止推送上下文。",
-                    "请先在代码仓库执行 git push，或传入 --push-repo 授权由 Inver 代执行代码推送。"),
+                    InverLocalizer.Current.Format("sync.unpushed_blocked", status.LocalRepo.AheadCount),
+                    InverLocalizer.Current.Get("sync.unpushed_hint")),
                 status);
         }
 
@@ -632,8 +633,8 @@ public sealed class SyncEngine
             return Blocked(
                 project,
                 health,
-                $"检测到 {staleCount} 个归属已完结阶段的活跃证据文件尚未清理或降级至本地临时区。",
-                "请先清理/降级过期活跃证据，或使用 --ignore-stale-evidence 临时放行。");
+                InverLocalizer.Current.Format("sync.stale_evidence_blocked", staleCount),
+                InverLocalizer.Current.Get("sync.stale_evidence_hint"));
         }
 
         if (_leakScanner is null)
@@ -659,8 +660,8 @@ public sealed class SyncEngine
             Project = project,
             Outcome = SyncOutcome.Blocked,
             Health = health,
-            Message = $"明文凭据防泄漏检查拦截了推送：共发现 {leaks.Count} 处疑似敏感信息。",
-            NextStepHint = "请移除普通文档中的明文密钥，并通过 `inver secret add` 转存为加密凭据。",
+            Message = InverLocalizer.Current.Format("sync.leak_blocked", leaks.Count),
+            NextStepHint = InverLocalizer.Current.Get("sync.leak_hint"),
             LeakFindings = leaks,
         };
     }
