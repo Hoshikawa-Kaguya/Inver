@@ -90,6 +90,8 @@ public static class AgentExecutableLocator
         bool isWindowsBatchScript = OperatingSystem.IsWindows()
             && (executablePath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)
                 || executablePath.EndsWith(".bat", StringComparison.OrdinalIgnoreCase));
+        bool isWindowsPowerShellScript = OperatingSystem.IsWindows()
+            && executablePath.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase);
 
         if (isWindowsBatchScript)
         {
@@ -97,6 +99,15 @@ public static class AgentExecutableLocator
             startInfo.ArgumentList.Add("/d");
             startInfo.ArgumentList.Add("/s");
             startInfo.ArgumentList.Add("/c");
+            startInfo.ArgumentList.Add(executablePath);
+        }
+        else if (isWindowsPowerShellScript)
+        {
+            startInfo.FileName = FindInPath("pwsh") ?? FindInPath("powershell") ?? "powershell.exe";
+            startInfo.ArgumentList.Add("-NoProfile");
+            startInfo.ArgumentList.Add("-ExecutionPolicy");
+            startInfo.ArgumentList.Add("Bypass");
+            startInfo.ArgumentList.Add("-File");
             startInfo.ArgumentList.Add(executablePath);
         }
         else
@@ -111,4 +122,25 @@ public static class AgentExecutableLocator
 
         return startInfo;
     }
+
+    internal static string ResolveExecutableOrThrow(AgentSessionRequest request, string binaryName, string displayName)
+    {
+        if (!string.IsNullOrWhiteSpace(request.ExecutableOverride))
+        {
+            return request.ExecutableOverride;
+        }
+
+        string? path = FindInPath(binaryName);
+        if (path is not null)
+        {
+            return path;
+        }
+
+        throw new InvalidOperationException($"未在本机 PATH 中找到 {binaryName}，请先安装 {displayName} CLI 或改用其他已安装的 Agent。");
+    }
+
+    internal static string ResolveWorkingDirectory(string? workingDirectory) =>
+        string.IsNullOrWhiteSpace(workingDirectory)
+            ? Directory.GetCurrentDirectory()
+            : workingDirectory;
 }

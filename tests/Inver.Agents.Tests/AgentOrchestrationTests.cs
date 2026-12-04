@@ -49,12 +49,15 @@ public sealed class AgentOrchestrationTests : IDisposable
         Assert.Equal(AgentEventKind.TurnCompleted, resultEvents[0].Kind);
         Assert.True(resultEvents[0].IsFinalTurnEvent);
 
-        // Codex JSONL 事件解析校验。
+        // Codex JSONL 事件解析校验：item.updated 不应重复产出消息，仅 item.completed 产出一次。
         IReadOnlyList<AgentStreamEvent> codexStart = StreamJsonEventParser.ParseCodexJsonLine(
             """{"type":"thread.started","thread_id":"thr-codex-42"}""");
         Assert.Single(codexStart);
         Assert.Equal(AgentEventKind.SessionStarted, codexStart[0].Kind);
         Assert.Equal("thr-codex-42", codexStart[0].SessionId);
+
+        Assert.Empty(StreamJsonEventParser.ParseCodexJsonLine(
+            """{"type":"item.updated","item":{"type":"agent_message","text":"Analyz"}}"""));
 
         IReadOnlyList<AgentStreamEvent> codexMsg = StreamJsonEventParser.ParseCodexJsonLine(
             """{"type":"item.completed","item":{"type":"agent_message","text":"Analyzed."}}""");
@@ -123,10 +126,34 @@ public sealed class AgentOrchestrationTests : IDisposable
                 OursContent = "ours",
                 TheirsContent = "theirs",
             },
+            new ContextConflictFile
+            {
+                RelativePath = "notes/same-base.md",
+                BaseContent = "same",
+                OursContent = "same",
+                TheirsContent = "changed",
+            },
         ];
         string zhMerge = zhBuilder.BuildContextConflictMergePrompt("Projects/Demo", @"D:\DEV\Demo", conflicts);
         Assert.Contains("STATE.md", zhMerge, StringComparison.Ordinal);
+        Assert.Contains("--- BASE ---", zhMerge, StringComparison.Ordinal);
         Assert.Contains("--- OURS (Local) ---", zhMerge, StringComparison.Ordinal);
+        Assert.Single(zhMerge.Split("--- BASE ---", StringSplitOptions.None).Skip(1));
+
+        // 超过总 Token 预算的多冲突文件必须按预算截断并仅列路径交由按需读取。
+        List<ContextConflictFile> manyConflicts =
+        [
+            .. Enumerable.Range(1, 10).Select(i => new ContextConflictFile
+            {
+                RelativePath = $"notes/c{i}.md",
+                BaseContent = new string('B', 4000),
+                OursContent = new string('O', 4000),
+                TheirsContent = new string('T', 4000),
+            }),
+        ];
+        string budgetedMerge = enBuilder.BuildContextConflictMergePrompt("Projects/Demo", @"D:\DEV\Demo", manyConflicts);
+        Assert.Contains("omitted for token budget", budgetedMerge, StringComparison.Ordinal);
+        Assert.Contains("notes/c10.md", budgetedMerge, StringComparison.Ordinal);
     }
 
     [Fact]

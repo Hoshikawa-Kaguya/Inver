@@ -31,10 +31,8 @@ public sealed class CodexAgentRunner : IAgentRunner
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        string executable = ResolveExecutableOrThrow(request);
-        string workingDir = string.IsNullOrWhiteSpace(request.WorkingDirectory)
-            ? Directory.GetCurrentDirectory()
-            : request.WorkingDirectory;
+        string executable = AgentExecutableLocator.ResolveExecutableOrThrow(request, BinaryName, "Codex");
+        string workingDir = AgentExecutableLocator.ResolveWorkingDirectory(request.WorkingDirectory);
 
         IAgentSession session = new CodexAgentSession(
             executable,
@@ -43,20 +41,5 @@ public sealed class CodexAgentRunner : IAgentRunner
             request.CustomLeadingArguments);
 
         return Task.FromResult(session);
-    }
-
-    private string ResolveExecutableOrThrow(AgentSessionRequest request)
-    {
-        if (!string.IsNullOrWhiteSpace(request.ExecutableOverride))
-        {
-            return request.ExecutableOverride;
-        }
-
-        if (TryResolveExecutable(out string? path) && path is not null)
-        {
-            return path;
-        }
-
-        throw new InvalidOperationException($"未在本机 PATH 中找到 {BinaryName}，请先安装 Codex CLI 或改用其他已安装的 Agent。");
     }
 }

@@ -96,7 +96,8 @@ public static class StreamJsonEventParser
         return type switch
         {
             "thread.started" or "session.started" => ParseCodexSessionStarted(obj),
-            "item.completed" or "item.updated" => ParseCodexItemEvent(obj),
+            // 仅在 item.completed 时产出完整消息与工具事件，避免 item.updated 造成重复刷屏。
+            "item.completed" => ParseCodexItemEvent(obj),
             "turn.completed" =>
             [
                 new AgentStreamEvent

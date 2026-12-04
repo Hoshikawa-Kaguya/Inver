@@ -77,14 +77,5 @@ public sealed class AgentRunnerRegistry
     /// </summary>
     /// <param name="alias">用户输入别名。</param>
     /// <returns>对应 <see cref="AgentKind"/>。</returns>
-    public static AgentKind ParseAlias(string alias)
-    {
-        return alias.Trim().ToLowerInvariant() switch
-        {
-            "agy" or "antigravity" => AgentKind.Antigravity,
-            "claude" or "claude-code" or "claudecode" => AgentKind.ClaudeCode,
-            "codex" => AgentKind.Codex,
-            _ => throw new ArgumentException($"不支持的 Agent 名称: {alias}（支持: agy / claude / codex）", nameof(alias)),
-        };
-    }
+    public static AgentKind ParseAlias(string alias) => AgentKindParser.ParseAlias(alias);
 }

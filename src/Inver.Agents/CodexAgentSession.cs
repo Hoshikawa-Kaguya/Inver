@@ -66,64 +66,85 @@ public sealed class CodexAgentSession : IAgentSession
             throw new InvalidOperationException($"无法启动 Codex 无头进程: {_executablePath}");
         }
 
-        Task<string> stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
-
-        // 通过 stdin 传入完整提示词，规避 Windows 命令行长度限制与复杂转义问题。
-        await proc.StandardInput.WriteAsync(prompt.AsMemory(), cancellationToken);
-        await proc.StandardInput.FlushAsync(cancellationToken);
-        proc.StandardInput.Close();
-
-        bool receivedFinal = false;
-        while (!cancellationToken.IsCancellationRequested)
+        try
         {
-            string? line = await proc.StandardOutput.ReadLineAsync(cancellationToken);
-            if (line is null)
-            {
-                break;
-            }
+            Task<string> stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
 
-            IReadOnlyList<AgentStreamEvent> events = StreamJsonEventParser.ParseCodexJsonLine(line);
-            foreach (AgentStreamEvent evt in events)
+            // 通过 stdin 传入完整提示词，规避 Windows 命令行长度限制与复杂转义问题。
+            await proc.StandardInput.WriteAsync(prompt.AsMemory(), cancellationToken);
+            await proc.StandardInput.FlushAsync(cancellationToken);
+            proc.StandardInput.Close();
+
+            bool receivedFinal = false;
+            while (!cancellationToken.IsCancellationRequested)
             {
-                if (!string.IsNullOrWhiteSpace(evt.SessionId))
+                string? line = await proc.StandardOutput.ReadLineAsync(cancellationToken);
+                if (line is null)
                 {
-                    SessionId = evt.SessionId;
+                    break;
                 }
 
-                yield return evt;
-                if (evt.IsFinalTurnEvent)
+                IReadOnlyList<AgentStreamEvent> events = StreamJsonEventParser.ParseCodexJsonLine(line);
+                foreach (AgentStreamEvent evt in events)
                 {
-                    receivedFinal = true;
+                    if (!string.IsNullOrWhiteSpace(evt.SessionId))
+                    {
+                        SessionId = evt.SessionId;
+                    }
+
+                    yield return evt;
+                    if (evt.IsFinalTurnEvent)
+                    {
+                        receivedFinal = true;
+                    }
+                }
+            }
+
+            await proc.WaitForExitAsync(cancellationToken);
+            string stderr = (await stderrTask).Trim();
+
+            if (!receivedFinal)
+            {
+                if (proc.ExitCode != 0)
+                {
+                    yield return new AgentStreamEvent
+                    {
+                        Kind = AgentEventKind.Error,
+                        Text = string.IsNullOrWhiteSpace(stderr)
+                            ? $"Codex process exited with code {proc.ExitCode}."
+                            : stderr,
+                        SessionId = SessionId,
+                        IsFinalTurnEvent = true,
+                    };
+                }
+                else
+                {
+                    yield return new AgentStreamEvent
+                    {
+                        Kind = AgentEventKind.TurnCompleted,
+                        SessionId = SessionId,
+                        IsFinalTurnEvent = true,
+                    };
                 }
             }
         }
-
-        await proc.WaitForExitAsync(cancellationToken);
-        string stderr = (await stderrTask).Trim();
-
-        if (!receivedFinal)
+        finally
         {
-            if (proc.ExitCode != 0)
+            TryKillProcess(proc);
+        }
+    }
+
+    private static void TryKillProcess(Process proc)
+    {
+        try
+        {
+            if (!proc.HasExited)
             {
-                yield return new AgentStreamEvent
-                {
-                    Kind = AgentEventKind.Error,
-                    Text = string.IsNullOrWhiteSpace(stderr)
-                        ? $"Codex process exited with code {proc.ExitCode}."
-                        : stderr,
-                    SessionId = SessionId,
-                    IsFinalTurnEvent = true,
-                };
+                proc.Kill(entireProcessTree: true);
             }
-            else
-            {
-                yield return new AgentStreamEvent
-                {
-                    Kind = AgentEventKind.TurnCompleted,
-                    SessionId = SessionId,
-                    IsFinalTurnEvent = true,
-                };
-            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
         }
     }
 

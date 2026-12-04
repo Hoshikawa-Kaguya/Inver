@@ -12,6 +12,10 @@ namespace Inver.Agents;
 /// </summary>
 public sealed class AgentWorkflowPromptBuilder
 {
+    private const int MAX_CONFLICT_SNIPPET_CHARS = 6_000;
+    private const int MAX_TOTAL_CONFLICT_PROMPT_CHARS = 24_000;
+    private const int MAX_IMPORTED_LIST_ITEMS = 50;
+
     private readonly ILocalizationService _loc;
 
     /// <summary>
@@ -93,9 +97,21 @@ public sealed class AgentWorkflowPromptBuilder
     {
         ArgumentNullException.ThrowIfNull(importResult);
         string lang = ResolveLanguage(languageCode);
-        string trackedList = importResult.ImportedTrackedFiles.Count > 0
-            ? string.Join('\n', importResult.ImportedTrackedFiles.Select(f => $"- {f}"))
-            : "- (none)";
+        string trackedList;
+        if (importResult.ImportedTrackedFiles.Count == 0)
+        {
+            trackedList = "- (none)";
+        }
+        else if (importResult.ImportedTrackedFiles.Count <= MAX_IMPORTED_LIST_ITEMS)
+        {
+            trackedList = string.Join('\n', importResult.ImportedTrackedFiles.Select(f => $"- {f}"));
+        }
+        else
+        {
+            int omitted = importResult.ImportedTrackedFiles.Count - MAX_IMPORTED_LIST_ITEMS;
+            trackedList = string.Join('\n', importResult.ImportedTrackedFiles.Take(MAX_IMPORTED_LIST_ITEMS).Select(f => $"- {f}"))
+                + $"\n- ... (+{omitted} more; call inver_list)";
+        }
 
         return _loc.FormatForLanguage(
             "agent.prompt.import_reorganize",
@@ -125,17 +141,43 @@ public sealed class AgentWorkflowPromptBuilder
         ArgumentNullException.ThrowIfNull(conflicts);
         string lang = ResolveLanguage(languageCode);
         StringBuilder details = new();
+        List<string> omittedPaths = [];
 
         foreach (ContextConflictFile file in conflicts)
         {
+            if (details.Length >= MAX_TOTAL_CONFLICT_PROMPT_CHARS)
+            {
+                omittedPaths.Add(file.RelativePath);
+                continue;
+            }
+
             details.Append(CultureInfo.InvariantCulture, $"### File: {file.RelativePath}\n");
-            details.Append("--- BASE ---\n");
-            details.Append(TruncateSnippet(file.BaseContent));
-            details.Append("\n--- OURS (Local) ---\n");
+
+            // 当 BASE 与某一侧完全相同时省略重复正文以节省首轮 Token。
+            bool includeBase = !string.IsNullOrEmpty(file.BaseContent)
+                && !string.Equals(file.BaseContent, file.OursContent, StringComparison.Ordinal)
+                && !string.Equals(file.BaseContent, file.TheirsContent, StringComparison.Ordinal);
+            if (includeBase)
+            {
+                details.Append("--- BASE ---\n");
+                details.Append(TruncateSnippet(file.BaseContent));
+                details.Append('\n');
+            }
+
+            details.Append("--- OURS (Local) ---\n");
             details.Append(TruncateSnippet(file.OursContent));
             details.Append("\n--- THEIRS (Remote) ---\n");
             details.Append(TruncateSnippet(file.TheirsContent));
             details.Append("\n\n");
+        }
+
+        if (omittedPaths.Count > 0)
+        {
+            details.Append("Additional conflicting files omitted for token budget (use inver_read):\n");
+            foreach (string path in omittedPaths)
+            {
+                details.Append(CultureInfo.InvariantCulture, $"- {path}\n");
+            }
         }
 
         return _loc.FormatForLanguage(
@@ -191,14 +233,13 @@ public sealed class AgentWorkflowPromptBuilder
 
     private static string TruncateSnippet(string? text)
     {
-        const int MAX_SNIPPET_CHARS = 6_000;
         if (string.IsNullOrEmpty(text))
         {
             return "(empty)";
         }
 
-        return text.Length <= MAX_SNIPPET_CHARS
+        return text.Length <= MAX_CONFLICT_SNIPPET_CHARS
             ? text
-            : text[..MAX_SNIPPET_CHARS] + "\n... (truncated)";
+            : text[..MAX_CONFLICT_SNIPPET_CHARS] + "\n... (truncated)";
     }
 }
