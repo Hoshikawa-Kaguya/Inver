@@ -1,5 +1,6 @@
 using System.Globalization;
 using Inver.Core.Domain;
+using Inver.Core.Inspection;
 using Inver.Core.Sync;
 
 namespace Inver.Git;
@@ -183,6 +184,98 @@ public sealed class RepoInspector
             AnchorExistsLocally = anchorExistsLocally,
             AnchorExistsInRemote = anchorExistsInRemote,
         };
+    }
+
+    /// <summary>
+    /// 采集本地 Git 仓库的只读历史统计线索（总提交数、近 30 天频率与近期提交摘要），用于零 Token 静态体检与轻量初始化。
+    /// </summary>
+    /// <param name="repoPath">本机代码仓库绝对路径。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>Git 历史指标对象。</returns>
+    public async Task<GitHistoryMetrics> InspectHistoryMetricsAsync(
+        string repoPath,
+        CancellationToken cancellationToken = default)
+    {
+        GitHistoryMetrics metrics = new();
+        if (!Directory.Exists(repoPath))
+        {
+            return metrics;
+        }
+
+        GitCommandResult totalResult = await _git.RunAsync(
+            ["-C", repoPath, "rev-list", "--count", "HEAD"],
+            cancellationToken: cancellationToken);
+        if (totalResult.IsSuccess
+            && int.TryParse(totalResult.StandardOutput.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int total))
+        {
+            metrics.TotalCommitCount = total;
+        }
+
+        GitCommandResult recent30Result = await _git.RunAsync(
+            ["-C", repoPath, "rev-list", "--count", "--since=30 days ago", "HEAD"],
+            cancellationToken: cancellationToken);
+        if (recent30Result.IsSuccess
+            && int.TryParse(recent30Result.StandardOutput.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int recent30))
+        {
+            metrics.Recent30DayCommitCount = recent30;
+        }
+
+        GitCommandResult logResult = await _git.RunAsync(
+            ["-C", repoPath, "log", "-n", "30", "--format=%h%x1f%s"],
+            cancellationToken: cancellationToken);
+        if (logResult.IsSuccess && !string.IsNullOrWhiteSpace(logResult.StandardOutput))
+        {
+            int subjectLenSum = 0;
+            int subjectCount = 0;
+            foreach (string rawLine in logResult.StandardOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                string line = rawLine.TrimEnd('\r');
+                int sep = line.IndexOf(FIELD_SEPARATOR);
+                if (sep <= 0 || sep + 1 >= line.Length)
+                {
+                    continue;
+                }
+
+                string shortSha = line[..sep];
+                string subject = line[(sep + 1)..].Trim();
+                metrics.RecentCommitSummaries.Add($"{shortSha} {subject}");
+                subjectLenSum += subject.Length;
+                subjectCount++;
+            }
+
+            if (subjectCount > 0)
+            {
+                metrics.AverageRecentCommitMessageLength = Math.Round((double)subjectLenSum / subjectCount, 1);
+            }
+        }
+
+        return metrics;
+    }
+
+    /// <summary>
+    /// 采集代码仓库分叉或脏冲突的只读诊断摘要（分支状态与左右分叉提交列表），供无头 Agent 只读分析风险与手工解决建议。
+    /// </summary>
+    /// <param name="repoPath">本机代码仓库绝对路径。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>只读诊断文本快照。</returns>
+    public async Task<string> CaptureDivergenceSnapshotAsync(
+        string repoPath,
+        CancellationToken cancellationToken = default)
+    {
+        GitCommandResult statusResult = await _git.RunAsync(
+            ["-C", repoPath, "status", "--short", "--branch"],
+            cancellationToken: cancellationToken);
+
+        GitCommandResult logResult = await _git.RunAsync(
+            ["-C", repoPath, "log", "--left-right", "--oneline", "-n", "20", "HEAD...@{u}"],
+            cancellationToken: cancellationToken);
+
+        string statusText = statusResult.IsSuccess ? statusResult.StandardOutput.Trim() : "(git status unavailable)";
+        string logText = logResult.IsSuccess && !string.IsNullOrWhiteSpace(logResult.StandardOutput)
+            ? logResult.StandardOutput.Trim()
+            : "(no upstream divergence log)";
+
+        return $"[git status --short --branch]\n{statusText}\n\n[git log --left-right --oneline HEAD...@{{u}}]\n{logText}";
     }
 
     /// <summary>

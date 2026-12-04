@@ -64,6 +64,23 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
     }
 
     /// <inheritdoc />
+    public async Task<IReadOnlyList<SecretLeakFinding>> ScanFileAsync(
+        string fullFilePath,
+        string relativePath,
+        IReadOnlyList<string>? knownSecretValues = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!File.Exists(fullFilePath))
+        {
+            return [];
+        }
+
+        List<SecretLeakFinding> findings = [];
+        await ScanSingleFileAsync(fullFilePath, relativePath, knownSecretValues, findings, cancellationToken);
+        return findings;
+    }
+
+    /// <inheritdoc />
     public async Task<IReadOnlyList<SecretLeakFinding>> ScanWorktreeAsync(
         string worktreePath,
         IReadOnlyList<string>? knownSecretValues = null,

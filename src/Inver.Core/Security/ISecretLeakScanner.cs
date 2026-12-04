@@ -18,6 +18,20 @@ public interface ISecretLeakScanner
         IReadOnlyList<string>? knownSecretValues = null);
 
     /// <summary>
+    /// 流式扫描单个本机文本文件是否包含已知凭据或高危密钥模式（跳过二进制与超大文件）。
+    /// </summary>
+    /// <param name="fullFilePath">本机文件绝对路径。</param>
+    /// <param name="relativePath">用于报告展示的相对路径。</param>
+    /// <param name="knownSecretValues">可选的已知明文凭据值列表。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>命中列表；空列表表示安全通过。</returns>
+    Task<IReadOnlyList<SecretLeakFinding>> ScanFileAsync(
+        string fullFilePath,
+        string relativePath,
+        IReadOnlyList<string>? knownSecretValues = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// 扫描工程上下文工作树中的全部可同步文本区域（排除密文目录与本机临时目录）。
     /// </summary>
     /// <param name="worktreePath">工程上下文工作树根目录。</param>
