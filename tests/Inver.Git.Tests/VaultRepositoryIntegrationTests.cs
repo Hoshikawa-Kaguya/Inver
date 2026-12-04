@@ -138,27 +138,22 @@ public sealed class VaultRepositoryIntegrationTests : IDisposable
     }
 
     [Fact]
-    public async Task FourWayInspection_DetectsMissingAnchor_And_SyncAlertAcrossDevices()
+    public async Task TwoDevices_DivergedMetaBranch_AutoMergesRegistriesOnFetch()
     {
-        string remoteVaultBare = Path.Combine(_sandboxDir, "remote-vault-alert.git");
-        string remoteRepoBare = Path.Combine(_sandboxDir, "remote-demo-alert.git");
+        string remoteVaultBare = Path.Combine(_sandboxDir, "remote-vault-meta.git");
         await InitBareRepoAsync(remoteVaultBare);
-        await InitBareRepoAsync(remoteRepoBare);
 
-        string devRootA = Path.Combine(_sandboxDir, "devA");
-        string devRootB = Path.Combine(_sandboxDir, "devB");
-        string repoA = Path.Combine(devRootA, "Projects", "Demo");
-        string repoB = Path.Combine(devRootB, "Projects", "Demo");
-
-        await CreateRepoPushedToRemoteAsync(repoA, remoteRepoBare);
-        await CloneRepoAsync(remoteRepoBare, repoB);
+        string devRootA = Path.Combine(_sandboxDir, "devMetaA");
+        string devRootB = Path.Combine(_sandboxDir, "devMetaB");
+        await CreateLocalRepoWithInitialCommitAsync(Path.Combine(devRootA, "Projects", "FromA"));
+        await CreateLocalRepoWithInitialCommitAsync(Path.Combine(devRootB, "Projects", "FromB"));
 
         LocalConfig configA = new()
         {
             DeviceId = "dev-a",
             DeviceName = "Desktop-A",
             DevRoot = devRootA,
-            VaultPath = Path.Combine(_sandboxDir, "vaultA"),
+            VaultPath = Path.Combine(_sandboxDir, "vaultMetaA"),
             VaultRemote = remoteVaultBare,
             Mode = VaultMode.Synced,
         };
@@ -167,64 +162,26 @@ public sealed class VaultRepositoryIntegrationTests : IDisposable
             DeviceId = "dev-b",
             DeviceName = "Laptop-B",
             DevRoot = devRootB,
-            VaultPath = Path.Combine(_sandboxDir, "vaultB"),
+            VaultPath = Path.Combine(_sandboxDir, "vaultMetaB"),
             VaultRemote = remoteVaultBare,
             Mode = VaultMode.Synced,
         };
 
         VaultRepository vaultA = new(configA, _git);
         await vaultA.InitializeVaultAsync();
-        ManagedProjectEntry project = await vaultA.RegisterProjectAsync("Projects/Demo");
-        (string wtA, _) = await vaultA.InitializeProjectSpaceAsync(project.Id);
-
-        // 初始两端全部对齐。
         VaultRepository vaultB = new(configB, _git);
         await vaultB.InitializeVaultAsync();
-        string wtB = await vaultB.EnsureProjectWorktreeAsync(project);
 
-        FourWayStatus initialB = await vaultB.InspectFourWayStatusAsync(project, fetchRemotes: true);
-        Assert.Equal(SyncHealth.Aligned, initialB.Health);
+        // 设备 A 离线纳管 FromA（未推远端），同时设备 B 纳管 FromB 并推送至远端，制造真实 meta 分叉。
+        _ = await vaultA.RegisterProjectAsync("Projects/FromA", pushMetaIfSynced: false);
+        _ = await vaultB.RegisterProjectAsync("Projects/FromB", pushMetaIfSynced: true);
 
-        // 模拟设备 A 提交了新代码但忘了 git push，却更新了上下文锚点并推送至基准远端。
-        await CommitFileInRepoAsync(repoA, "feature.txt", "unpushed change", "feat: 未推送提交");
-        RepoInspector inspector = new(_git);
-        RepoGitState unpushedRepoA = await inspector.InspectAsync(repoA);
-        ProjectManifest manifestA = (await ContextSpaceLayout.LoadManifestAsync(wtA))!; // SAFE: 已完成初始化必存在 manifest。
-        manifestA.Anchor = RepoInspector.BuildAnchor(unpushedRepoA, configA.DeviceId, configA.DeviceName);
-        await ContextSpaceLayout.SaveManifestAsync(wtA, manifestA);
-        await vaultA.CommitProjectContextAsync(project.Id, "模拟源机忘 push 代码却推了上下文", pushIfSynced: true);
-
-        // 设备 B 拉取探测时，应精准识别 MissingAnchor！
-        FourWayStatus missingAnchorB = await vaultB.InspectFourWayStatusAsync(project, fetchRemotes: true);
-        Assert.Equal(SyncHealth.MissingAnchor, missingAnchorB.Health);
-        Assert.Equal(false, missingAnchorB.LocalRepo.AnchorExistsInRemote);
-
-        // 模拟设备 B 快进上下文并写入指向设备 A 的跨机 Sync Alert 后推送到基准远端。
-        GitCommandResult ffMerge = await _git.RunAsync(["-C", wtB, "merge", "--ff-only", $"refs/remotes/origin/{project.Branch}"]);
-        ffMerge.EnsureSuccess("设备 B 快进上下文");
-
-        ProjectManifest manifestB = (await ContextSpaceLayout.LoadManifestAsync(wtB))!; // SAFE: 快进后 manifest 必存在。
-        manifestB.SyncAlerts.Add(new SyncAlert
-        {
-            Id = "alert-missing-01",
-            Kind = SyncAlertKind.MissingAnchorCommit,
-            TargetDeviceId = configA.DeviceId,
-            TargetDeviceName = configA.DeviceName,
-            CreatedByDeviceId = configB.DeviceId,
-            CreatedByDeviceName = configB.DeviceName,
-            AnchorCommitSha = unpushedRepoA.HeadSha,
-            Message = "origin 缺失锚点提交，请回到 Desktop-A 补推代码",
-            CreatedAtUtc = DateTimeOffset.UtcNow,
-            Resolved = false,
-        });
-        await ContextSpaceLayout.SaveManifestAsync(wtB, manifestB);
-        await vaultB.CommitProjectContextAsync(project.Id, "设备 B 记录跨机 Sync Alert", pushIfSynced: true);
-
-        // 回到设备 A 执行探测（即使尚未拉取合并工作树），应第一时间命中 AlertIntercepted！
-        FourWayStatus interceptedA = await vaultA.InspectFourWayStatusAsync(project, fetchRemotes: true);
-        Assert.Equal(SyncHealth.AlertIntercepted, interceptedA.Health);
-        Assert.Single(interceptedA.ActiveAlertsForThisDevice);
-        Assert.Equal("alert-missing-01", interceptedA.ActiveAlertsForThisDevice[0].Id);
+        // 设备 A 执行 FetchVaultAsync 应自动按工程 ID 并集自愈合并两个注册表而非在 --ff-only 处永久崩溃。
+        await vaultA.FetchVaultAsync();
+        VaultRegistry merged = await vaultA.LoadRegistryAsync();
+        Assert.Equal(2, merged.Projects.Count);
+        Assert.NotNull(merged.FindByRelativePath("Projects/FromA"));
+        Assert.NotNull(merged.FindByRelativePath("Projects/FromB"));
     }
 
     [Fact]
@@ -293,7 +250,7 @@ public sealed class VaultRepositoryIntegrationTests : IDisposable
         Directory.CreateDirectory(config.DevRoot);
 
         VaultRepository vault = new(config, _git);
-        await vault.InitializeVaultAsync();
+        await vault.InitializeVaultAsync(fetchRemote: true);
 
         // 本地裸仓 HEAD 应直接指向 meta，且不创建 main 或 master 分支。
         GitCommandResult localHead = await _git.RunAsync(["--git-dir", vault.Paths.BareRepoPath, "symbolic-ref", "HEAD"]);
@@ -342,7 +299,7 @@ public sealed class VaultRepositoryIntegrationTests : IDisposable
         };
 
         VaultRepository freshVault = new(freshConfig, _git);
-        await freshVault.InitializeVaultAsync();
+        await freshVault.InitializeVaultAsync(fetchRemote: true);
 
         GitCommandResult fmt = await _git.RunAsync(["--git-dir", freshVault.Paths.BareRepoPath, "rev-parse", "--show-object-format"]);
         Assert.Equal("sha256", fmt.StandardOutput.Trim());
@@ -374,7 +331,7 @@ public sealed class VaultRepositoryIntegrationTests : IDisposable
             .EnsureSuccess("构造旧 sha1 残留空裸仓");
 
         VaultRepository healVault = new(brokenConfig, _git);
-        await healVault.InitializeVaultAsync();
+        await healVault.InitializeVaultAsync(fetchRemote: true);
 
         GitCommandResult healedFmt = await _git.RunAsync(["--git-dir", healVault.Paths.BareRepoPath, "rev-parse", "--show-object-format"]);
         Assert.Equal("sha256", healedFmt.StandardOutput.Trim());

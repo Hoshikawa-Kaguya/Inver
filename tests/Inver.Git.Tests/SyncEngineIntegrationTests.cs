@@ -182,12 +182,25 @@ public sealed class SyncEngineIntegrationTests : IDisposable
             "请回到 Desktop-A 补推 unpushed.cs");
         Assert.Equal(SyncOutcome.AlertRecorded, alertRecorded.Outcome);
 
-        // 3. 回到设备 A：在未补推代码前直接 Push 必须被 AlertIntercepted 拦截。
+        // 3. 回到设备 A：探测（尚未拉取工作树）即命中 AlertIntercepted；未补推前 Push 被拦。
+        FourWayStatus prePullAlertA = await vaultA.InspectFourWayStatusAsync(project, fetchRemotes: true);
+        Assert.Equal(SyncHealth.AlertIntercepted, prePullAlertA.Health);
+        Assert.Single(prePullAlertA.ActiveAlertsForThisDevice);
+
         SyncOperationResult interceptedA = await engineA.PushProjectAsync(project.Id);
         Assert.Equal(SyncOutcome.Blocked, interceptedA.Outcome);
 
-        // 4. 设备 A 补推代码后再次 Push：应自动快进告警提交并自动消警成功！
+        // 4. 设备 A 补推代码后，若同时存在明文泄漏被内容护栏阻断，绝不能提前落盘把告警标为已解决。
         (await _git.RunAsync(["-C", repoA, "push"])).EnsureSuccess("设备 A 补推代码");
+        string leakNote = Path.Combine(wtA, ContextSpaceLayout.NOTES_DIR_NAME, "temp-leak.md");
+        await File.WriteAllTextAsync(leakNote, "token=ghp_" + new string('X', 36) + "\n", Utf8NoBom);
+        SyncOperationResult blockedByLeak = await engineA.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Blocked, blockedByLeak.Outcome);
+        FourWayStatus stillAlerted = await vaultA.InspectFourWayStatusAsync(project, fetchRemotes: false);
+        Assert.Single(stillAlerted.ActiveAlertsForThisDevice);
+        File.Delete(leakNote);
+
+        // 清理泄漏后再次 Push：自动快进告警提交并消警成功！
         SyncOperationResult resolvedPushA = await engineA.PushProjectAsync(project.Id);
         Assert.Equal(SyncOutcome.Pushed, resolvedPushA.Outcome);
         Assert.Single(resolvedPushA.ResolvedAlertIds);
@@ -231,7 +244,16 @@ public sealed class SyncEngineIntegrationTests : IDisposable
         Assert.Contains("设备 B 方案", conflictFile.OursContent, StringComparison.Ordinal);
         Assert.Contains("设备 A 方案", conflictFile.TheirsContent, StringComparison.Ordinal);
 
-        // 模拟人工或 Agent 生成语义合并稿后提交解决。
+        // 合并稿若包含疑似明文密钥，必须在写盘和提交历史之前硬拦截。
+        SyncOperationResult leakBlocked = await engineB.ResolveConflictFileAsync(
+            project.Id,
+            ContextSpaceLayout.STATE_FILE_NAME,
+            ConflictResolutionStrategy.UseMergedContent,
+            "# Demo\nkey=ghp_" + new string('Q', 36) + "\n");
+        Assert.Equal(SyncOutcome.Blocked, leakBlocked.Outcome);
+        Assert.NotEmpty(leakBlocked.LeakFindings);
+
+        // 模拟人工或 Agent 生成干净语义合并稿后提交解决。
         SyncOperationResult resolved = await engineB.ResolveConflictFileAsync(
             project.Id,
             ContextSpaceLayout.STATE_FILE_NAME,

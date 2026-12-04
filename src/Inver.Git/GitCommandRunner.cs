@@ -1,5 +1,5 @@
 using System.Diagnostics;
-using System.Text;
+using Inver.Core.Configuration;
 
 namespace Inver.Git;
 
@@ -19,7 +19,6 @@ public sealed class GitCommandRunner
     public const int DEFAULT_NETWORK_TIMEOUT_SECONDS = 120;
 
     private const string GIT_EXECUTABLE_NAME = "git";
-    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly string _gitExecutable;
 
@@ -60,9 +59,14 @@ public sealed class GitCommandRunner
             RedirectStandardError = true,
             RedirectStandardInput = standardInput is not null,
             CreateNoWindow = true,
-            StandardOutputEncoding = Utf8NoBom,
-            StandardErrorEncoding = Utf8NoBom,
+            StandardOutputEncoding = InverFileStore.Utf8NoBom,
+            StandardErrorEncoding = InverFileStore.Utf8NoBom,
         };
+
+        if (standardInput is not null)
+        {
+            startInfo.StandardInputEncoding = InverFileStore.Utf8NoBom;
+        }
 
         if (!string.IsNullOrWhiteSpace(workingDirectory))
         {
@@ -117,14 +121,14 @@ public sealed class GitCommandRunner
         Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
         Task<string> stderrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
 
-        if (standardInput is not null)
-        {
-            await process.StandardInput.WriteAsync(standardInput.AsMemory(), timeoutCts.Token);
-            process.StandardInput.Close();
-        }
-
         try
         {
+            if (standardInput is not null)
+            {
+                await process.StandardInput.WriteAsync(standardInput.AsMemory(), timeoutCts.Token);
+                process.StandardInput.Close();
+            }
+
             await process.WaitForExitAsync(timeoutCts.Token);
             string stdout = await stdoutTask;
             string stderr = await stderrTask;

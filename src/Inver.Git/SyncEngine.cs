@@ -1,4 +1,3 @@
-using System.Text;
 using Inver.Core.Concurrency;
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
@@ -16,7 +15,6 @@ public sealed class SyncEngine
 {
     private const string REMOTE_ORIGIN_NAME = "origin";
     private const string DEFAULT_COMMITTER_EMAIL = "inver@local";
-    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly LocalConfig _config;
     private readonly GitCommandRunner _git;
@@ -65,10 +63,17 @@ public sealed class SyncEngine
     /// <param name="options">可选的推送开关。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <returns>结构化推送结果。</returns>
-    public async Task<SyncOperationResult> PushProjectAsync(
+    public Task<SyncOperationResult> PushProjectAsync(
         string projectIdentifier,
         PushOptions? options = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        PushProjectCoreAsync(projectIdentifier, options, fetchRemotes: !_vault.IsLocalOnlyMode, cancellationToken);
+
+    private async Task<SyncOperationResult> PushProjectCoreAsync(
+        string projectIdentifier,
+        PushOptions? options,
+        bool fetchRemotes,
+        CancellationToken cancellationToken)
     {
         PushOptions effectiveOptions = options ?? new PushOptions();
         ManagedProjectEntry project = await _vault.ResolveRegisteredProjectAsync(projectIdentifier, cancellationToken);
@@ -80,7 +85,7 @@ public sealed class SyncEngine
 
         FourWayStatus status = await _vault.InspectFourWayStatusAsync(
             project,
-            fetchRemotes: !_vault.IsLocalOnlyMode,
+            fetchRemotes: fetchRemotes,
             cancellationToken: cancellationToken);
 
         if (IsPushHardBlockedHealth(status.Health))
@@ -109,13 +114,10 @@ public sealed class SyncEngine
 
         status = refreshedStatus;
 
-        (SyncOperationResult? alertBlocker, List<string> resolvedAlertIds) = await TryResolveAlertsAndVerifyContextBaseAsync(
-            project,
-            status,
-            cancellationToken);
-        if (alertBlocker is not null)
+        SyncOperationResult? preAlertBlocker = ValidateAlertAndContextBase(project, status);
+        if (preAlertBlocker is not null)
         {
-            return alertBlocker;
+            return preAlertBlocker;
         }
 
         if (!status.Context.WorktreeExists)
@@ -128,7 +130,7 @@ public sealed class SyncEngine
         }
 
         string worktreePath = status.WorktreePath;
-        ProjectManifest manifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken)
+        ProjectManifest localManifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken)
             ?? new ProjectManifest
             {
                 SchemaVersion = ProjectManifest.CURRENT_SCHEMA_VERSION,
@@ -136,16 +138,24 @@ public sealed class SyncEngine
                 RelPath = project.RelPath,
             };
 
+        // 先执行过期证据与防泄漏校验，确保被拦时绝不提前修改或污染磁盘上的 manifest.json。
         SyncOperationResult? contentGuardBlocker = await ValidatePushContentGuardsAsync(
             project,
             status.Health,
             worktreePath,
-            manifest,
+            localManifest,
             effectiveOptions,
             cancellationToken);
         if (contentGuardBlocker is not null)
         {
             return contentGuardBlocker;
+        }
+
+        (SyncOperationResult? ffBlocker, ProjectManifest manifest, List<string> resolvedAlertIds) =
+            await FastForwardAndMarkAlertsResolvedInMemoryAsync(project, status, localManifest, cancellationToken);
+        if (ffBlocker is not null)
+        {
+            return ffBlocker;
         }
 
         bool anchorChanged = HasAnchorChanged(manifest.Anchor, status.LocalRepo, effectiveOptions.AllowDirty);
@@ -172,7 +182,7 @@ public sealed class SyncEngine
             ? BuildDefaultPushCommitMessage(project.RelPath, status.LocalRepo.ShortSha, resolvedAlertIds.Count)
             : effectiveOptions.CommitMessage.Trim();
 
-        _ = await CommitWorktreeDirectAsync(worktreePath, commitMessage, cancellationToken);
+        _ = await _vault.CommitWorktreeUnlockedAsync(worktreePath, commitMessage, cancellationToken);
 
         if (!_vault.IsLocalOnlyMode)
         {
@@ -204,10 +214,17 @@ public sealed class SyncEngine
     /// <param name="options">拉取选项。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <returns>结构化拉取结果（如遇文档三方冲突，将携带全部冲突文件的三方内容）。</returns>
-    public async Task<SyncOperationResult> PullProjectAsync(
+    public Task<SyncOperationResult> PullProjectAsync(
         string projectIdentifier,
         PullOptions? options = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        PullProjectCoreAsync(projectIdentifier, options, fetchRemotes: !_vault.IsLocalOnlyMode, cancellationToken);
+
+    private async Task<SyncOperationResult> PullProjectCoreAsync(
+        string projectIdentifier,
+        PullOptions? options,
+        bool fetchRemotes,
+        CancellationToken cancellationToken)
     {
         PullOptions effectiveOptions = options ?? new PullOptions();
         ManagedProjectEntry project = await _vault.ResolveRegisteredProjectAsync(projectIdentifier, cancellationToken);
@@ -219,7 +236,7 @@ public sealed class SyncEngine
 
         FourWayStatus status = await _vault.InspectFourWayStatusAsync(
             project,
-            fetchRemotes: !_vault.IsLocalOnlyMode,
+            fetchRemotes: fetchRemotes,
             cancellationToken: cancellationToken);
 
         if (IsPullBlockedHealth(status.Health))
@@ -304,10 +321,10 @@ public sealed class SyncEngine
                 Project = project,
                 Outcome = SyncOutcome.UpToDate,
                 Health = SyncHealth.Aligned,
-                Message = "代码与工程上下文已完全对齐。",
+                Message = _loc.GetString("sync.aligned_ok"),
             },
-            SyncHealth.NeedPull => await PullProjectAsync(project.Id, effectiveOptions.Pull, cancellationToken),
-            SyncHealth.NeedPush or SyncHealth.AlertIntercepted => await PushProjectAsync(project.Id, effectiveOptions.Push, cancellationToken),
+            SyncHealth.NeedPull => await PullProjectCoreAsync(project.Id, effectiveOptions.Pull, fetchRemotes: false, cancellationToken),
+            SyncHealth.NeedPush or SyncHealth.AlertIntercepted => await PushProjectCoreAsync(project.Id, effectiveOptions.Push, fetchRemotes: false, cancellationToken),
             SyncHealth.BothChanged => await SyncBothChangedAsync(project, effectiveOptions, cancellationToken),
             _ => Blocked(project, status.Health, status.Summary, status.RecommendedAction),
         };
@@ -339,7 +356,7 @@ public sealed class SyncEngine
             await _vault.FetchVaultAsync(cancellationToken);
         }
 
-        string worktreePath = await EnsureWorktreeDirectAsync(project, cancellationToken);
+        string worktreePath = await _vault.EnsureExistingWorktreeUnlockedAsync(project, cancellationToken);
         if (!_vault.IsLocalOnlyMode)
         {
             _ = await _git.RunAsync(
@@ -379,7 +396,7 @@ public sealed class SyncEngine
 
         manifest.SyncAlerts.Add(alert);
         await ContextSpaceLayout.SaveManifestAsync(worktreePath, manifest, cancellationToken);
-        _ = await CommitWorktreeDirectAsync(worktreePath, $"inver: 记录跨机同步告警 ({targetDeviceName})", cancellationToken);
+        _ = await _vault.CommitWorktreeUnlockedAsync(worktreePath, $"inver: 记录跨机同步告警 ({targetDeviceName})", cancellationToken);
 
         if (!_vault.IsLocalOnlyMode)
         {
@@ -391,7 +408,7 @@ public sealed class SyncEngine
             Project = project,
             Outcome = SyncOutcome.AlertRecorded,
             Health = SyncHealth.MissingAnchor,
-            Message = $"已记录指向 {targetDeviceName} 的跨机同步告警（{alert.Id}），回到该设备时将第一时间拦截提醒。",
+            Message = _loc.Format("sync.alert_recorded", targetDeviceName, alert.Id),
         };
     }
 
@@ -437,6 +454,29 @@ public sealed class SyncEngine
             project.Id,
             cancellationToken: cancellationToken);
 
+        // 人工或 Agent 提交的合并稿在落盘与进入 Git 历史前同样执行防泄漏拦截。
+        if (strategy == ConflictResolutionStrategy.UseMergedContent
+            && mergedContent is not null
+            && _leakScanner is not null)
+        {
+            IReadOnlyList<string> knownPlaintexts = _secretSyncHook is not null
+                ? await _secretSyncHook.LoadKnownPlaintextValuesAsync(worktreePath, cancellationToken)
+                : [];
+            IReadOnlyList<SecretLeakFinding> leaks = _leakScanner.ScanContent(normalizedPath, mergedContent, knownPlaintexts);
+            if (leaks.Count > 0)
+            {
+                return new SyncOperationResult
+                {
+                    Project = project,
+                    Outcome = SyncOutcome.Blocked,
+                    Health = SyncHealth.ContextConflict,
+                    Message = _loc.Format("sync.leak_blocked", leaks.Count),
+                    NextStepHint = _loc.GetString("sync.leak_hint"),
+                    LeakFindings = leaks,
+                };
+            }
+        }
+
         await ApplyConflictResolutionAsync(worktreePath, normalizedPath, strategy, mergedContent, cancellationToken);
 
         (await _git.RunAsync(["-C", worktreePath, "add", "--", normalizedPath], cancellationToken: cancellationToken))
@@ -477,20 +517,20 @@ public sealed class SyncEngine
         SyncOptions options,
         CancellationToken cancellationToken)
     {
-        SyncOperationResult pullResult = await PullProjectAsync(project.Id, options.Pull, cancellationToken);
+        SyncOperationResult pullResult = await PullProjectCoreAsync(project.Id, options.Pull, fetchRemotes: false, cancellationToken);
         if (pullResult.Outcome != SyncOutcome.Merged)
         {
             return pullResult;
         }
 
-        SyncOperationResult pushResult = await PushProjectAsync(project.Id, options.Push, cancellationToken);
+        SyncOperationResult pushResult = await PushProjectCoreAsync(project.Id, options.Push, fetchRemotes: false, cancellationToken);
         return pushResult.IsSuccess
             ? new SyncOperationResult
             {
                 Project = project,
                 Outcome = SyncOutcome.Merged,
                 Health = SyncHealth.Aligned,
-                Message = "已完成上下文双向无冲突合并并推送至基准远端。",
+                Message = _loc.GetString("sync.merged_and_pushed"),
                 SecretHookResult = pullResult.SecretHookResult,
             }
             : pushResult;
@@ -542,12 +582,10 @@ public sealed class SyncEngine
         return (null, refreshed);
     }
 
-    private async Task<(SyncOperationResult? Blocker, List<string> ResolvedAlertIds)> TryResolveAlertsAndVerifyContextBaseAsync(
+    private SyncOperationResult? ValidateAlertAndContextBase(
         ManagedProjectEntry project,
-        FourWayStatus status,
-        CancellationToken cancellationToken)
+        FourWayStatus status)
     {
-        List<string> resolvedIds = [];
         if (status.ActiveAlertsForThisDevice.Count == 0)
         {
             if (!_vault.IsLocalOnlyMode && status.Context.BehindCount > 0)
@@ -555,16 +593,14 @@ public sealed class SyncEngine
                 SyncHealth behindHealth = status.Context.HasLocalChanges || status.Context.AheadCount > 0
                     ? SyncHealth.BothChanged
                     : SyncHealth.NeedPull;
-                return (
-                    Blocked(
-                        project,
-                        behindHealth,
-                        $"基准远端上下文领先本机 {status.Context.BehindCount} 个提交，不能直接推送。",
-                        "请先执行 inver pull 拉取并合并最新上下文后再推送。"),
-                    resolvedIds);
+                return Blocked(
+                    project,
+                    behindHealth,
+                    $"基准远端上下文领先本机 {status.Context.BehindCount} 个提交，不能直接推送。",
+                    "请先执行 inver pull 拉取并合并最新上下文后再推送。");
             }
 
-            return (null, resolvedIds);
+            return null;
         }
 
         bool canAutoResolve = !_vault.IsLocalOnlyMode
@@ -576,13 +612,27 @@ public sealed class SyncEngine
 
         if (!canAutoResolve)
         {
-            return (
-                Blocked(
-                    project,
-                    SyncHealth.AlertIntercepted,
-                    status.Summary,
-                    "请先确保本机代码已提交并推送至代码远端（且无分叉与未合并上下文冲突），再执行推送以自动消警。"),
-                resolvedIds);
+            return Blocked(
+                project,
+                SyncHealth.AlertIntercepted,
+                status.Summary,
+                "请先确保本机代码已提交并推送至代码远端（且无分叉与未合并上下文冲突），再执行推送以自动消警。");
+        }
+
+        return null;
+    }
+
+    private async Task<(SyncOperationResult? Blocker, ProjectManifest Manifest, List<string> ResolvedAlertIds)>
+        FastForwardAndMarkAlertsResolvedInMemoryAsync(
+            ManagedProjectEntry project,
+            FourWayStatus status,
+            ProjectManifest localManifest,
+            CancellationToken cancellationToken)
+    {
+        List<string> resolvedIds = [];
+        if (status.ActiveAlertsForThisDevice.Count == 0)
+        {
+            return (null, localManifest, resolvedIds);
         }
 
         if (status.Context.BehindCount > 0)
@@ -598,15 +648,13 @@ public sealed class SyncEngine
                         SyncHealth.AlertIntercepted,
                         "无法自动快进包含同步告警的上下文分支。",
                         "请先执行 inver pull 处理上下文差异后再消警。"),
+                    localManifest,
                     resolvedIds);
             }
         }
 
-        ProjectManifest? alertManifest = await ContextSpaceLayout.LoadManifestAsync(status.WorktreePath, cancellationToken);
-        if (alertManifest is null)
-        {
-            return (null, resolvedIds);
-        }
+        ProjectManifest alertManifest = await ContextSpaceLayout.LoadManifestAsync(status.WorktreePath, cancellationToken)
+            ?? localManifest;
 
         foreach (SyncAlert alert in alertManifest.SyncAlerts)
         {
@@ -619,8 +667,7 @@ public sealed class SyncEngine
             }
         }
 
-        await ContextSpaceLayout.SaveManifestAsync(status.WorktreePath, alertManifest, cancellationToken);
-        return (null, resolvedIds);
+        return (null, alertManifest, resolvedIds);
     }
 
     private async Task<SyncOperationResult?> ValidatePushContentGuardsAsync(
@@ -710,7 +757,7 @@ public sealed class SyncEngine
         {
             case (true, _, _):
             {
-                string mountedPath = await EnsureWorktreeDirectAsync(project, cancellationToken);
+                string mountedPath = await _vault.EnsureExistingWorktreeUnlockedAsync(project, cancellationToken);
                 if (needPullRemote)
                 {
                     string remoteRef = $"refs/remotes/{REMOTE_ORIGIN_NAME}/{project.Branch}";
@@ -773,7 +820,7 @@ public sealed class SyncEngine
     {
         if (status.Context.HasLocalChanges)
         {
-            _ = await CommitWorktreeDirectAsync(
+            _ = await _vault.CommitWorktreeUnlockedAsync(
                 status.WorktreePath,
                 "inver: 合并远端前自动保存本机上下文改动",
                 cancellationToken);
@@ -846,73 +893,12 @@ public sealed class SyncEngine
                     Directory.CreateDirectory(parent);
                 }
 
-                await File.WriteAllTextAsync(fullTarget, mergedContent, Utf8NoBom, cancellationToken);
+                await File.WriteAllTextAsync(fullTarget, mergedContent, InverFileStore.Utf8NoBom, cancellationToken);
                 return;
 
             default:
                 throw new ArgumentOutOfRangeException(nameof(strategy), strategy, "未知冲突解决策略。");
         }
-    }
-
-    private async Task<string> EnsureWorktreeDirectAsync(ManagedProjectEntry project, CancellationToken cancellationToken)
-    {
-        string worktreePath = _vault.Paths.GetProjectWorktreePath(project.Id);
-        if (Directory.Exists(worktreePath) && File.Exists(Path.Combine(worktreePath, ".git")))
-        {
-            return worktreePath;
-        }
-
-        _ = await _git.RunAsync(["--git-dir", _vault.Paths.BareRepoPath, "worktree", "prune"], cancellationToken: cancellationToken);
-
-        string localRef = $"refs/heads/{project.Branch}";
-        string remoteRef = $"refs/remotes/{REMOTE_ORIGIN_NAME}/{project.Branch}";
-
-        GitCommandResult localCheck = await _git.RunAsync(
-            ["--git-dir", _vault.Paths.BareRepoPath, "show-ref", "--verify", "--quiet", localRef],
-            cancellationToken: cancellationToken);
-        if (!localCheck.IsSuccess)
-        {
-            (await _git.RunAsync(
-                ["--git-dir", _vault.Paths.BareRepoPath, "branch", "--track", project.Branch, remoteRef],
-                cancellationToken: cancellationToken))
-                .EnsureSuccess($"创建本地跟踪分支 {project.Branch}");
-        }
-
-        Directory.CreateDirectory(Path.GetDirectoryName(worktreePath)!); // SAFE: GetProjectWorktreePath 位于 worktrees/projects/ 子目录必有父目录。
-        (await _git.RunAsync(
-            ["--git-dir", _vault.Paths.BareRepoPath, "worktree", "add", worktreePath, project.Branch],
-            cancellationToken: cancellationToken))
-            .EnsureSuccess($"挂载工作树 {project.Branch}");
-
-        return worktreePath;
-    }
-
-    private async Task<bool> CommitWorktreeDirectAsync(
-        string worktreePath,
-        string commitMessage,
-        CancellationToken cancellationToken)
-    {
-        (await _git.RunAsync(["-C", worktreePath, "add", "-A"], cancellationToken: cancellationToken))
-            .EnsureSuccess("暂存工程上下文改动");
-
-        GitCommandResult diffCached = await _git.RunAsync(
-            ["-C", worktreePath, "diff", "--cached", "--quiet"],
-            cancellationToken: cancellationToken);
-        if (diffCached.ExitCode == 0)
-        {
-            return false;
-        }
-
-        (await _git.RunAsync(
-            [
-                "-C", worktreePath,
-                "-c", $"user.name={GetCommitterName()}",
-                "-c", $"user.email={DEFAULT_COMMITTER_EMAIL}",
-                "commit", "-m", commitMessage,
-            ],
-            cancellationToken: cancellationToken))
-            .EnsureSuccess("提交工程上下文改动");
-        return true;
     }
 
     private async Task<IReadOnlyList<ContextConflictFile>> ReadConflictFilesDirectAsync(
@@ -945,7 +931,7 @@ public sealed class SyncEngine
                 OursContent = await TryShowStageContentAsync(worktreePath, stage: 2, relPath, cancellationToken),
                 TheirsContent = await TryShowStageContentAsync(worktreePath, stage: 3, relPath, cancellationToken),
                 CurrentWorkingContent = File.Exists(fullPath)
-                    ? await File.ReadAllTextAsync(fullPath, Utf8NoBom, cancellationToken)
+                    ? await File.ReadAllTextAsync(fullPath, InverFileStore.Utf8NoBom, cancellationToken)
                     : string.Empty,
             });
         }

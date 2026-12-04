@@ -1,9 +1,9 @@
 using System.Globalization;
-using System.Text;
 using System.Text.Json;
 using Inver.Core.Concurrency;
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
+using Inver.Core.Localization;
 using Inver.Core.Paths;
 using Inver.Core.Sync;
 
@@ -18,6 +18,8 @@ public sealed class VaultRepository
     private const string REMOTE_ORIGIN_NAME = "origin";
     private const string ORIGIN_FETCH_REFSPEC = "+refs/heads/*:refs/remotes/origin/*";
     private const string DEFAULT_COMMITTER_EMAIL = "inver@local";
+    private const int STATUS_INSPECT_MAX_PARALLELISM = 4;
+    private static readonly int[] DeleteRetryDelaysMs = [100, 200, 300, 500, 800, 1000];
     private const string META_README_FILE_NAME = "README.md";
     private const string DEFAULT_VAULT_README_CONTENT =
         "# Inver Vault\n\n" +
@@ -29,12 +31,10 @@ public sealed class VaultRepository
         "- Do not commit plaintext credentials into this repository; secrets under `secrets/*.invsec` are client-side E2EE encrypted (Argon2id + AES-256-GCM).\n" +
         "- Manage branches and sync state through `inver pull` / `inver push` / `inver sync` rather than editing branches directly.\n";
 
-    private static readonly int[] DeleteRetryDelaysMs = [100, 200, 300, 500, 800, 1000];
-    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
-
     private readonly LocalConfig _config;
     private readonly GitCommandRunner _git;
     private readonly RepoInspector _repoInspector;
+    private readonly ILocalizationService _loc;
 
     /// <summary>
     /// 使用本机配置与 Git 依赖初始化基准库引擎。
@@ -42,10 +42,12 @@ public sealed class VaultRepository
     /// <param name="config">当前设备的本地配置。</param>
     /// <param name="git">Git 命令执行器。</param>
     /// <param name="repoInspector">可选的受管工程探测器；未提供时自动创建。</param>
+    /// <param name="localization">可选多语言服务；未提供时使用 <see cref="LocalizationService.Default"/>。</param>
     public VaultRepository(
         LocalConfig config,
         GitCommandRunner git,
-        RepoInspector? repoInspector = null)
+        RepoInspector? repoInspector = null,
+        ILocalizationService? localization = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(git);
@@ -53,6 +55,7 @@ public sealed class VaultRepository
         _config = config;
         _git = git;
         _repoInspector = repoInspector ?? new RepoInspector(git);
+        _loc = localization ?? LocalizationService.Default;
         Paths = new VaultPaths(config.VaultPath);
     }
 
@@ -68,10 +71,18 @@ public sealed class VaultRepository
         _config.Mode == VaultMode.Local || string.IsNullOrWhiteSpace(_config.VaultRemote);
 
     /// <summary>
-    /// 幂等初始化或打开基准库裸仓，配置可选远端并挂载 <c>meta</c> 工作树（确保注册表与库元信息就绪）。
+    /// 幂等初始化或打开基准库裸仓，配置可选远端并挂载 <c>meta</c> 工作树；已初始化时默认不访问网络以保证离线可用。
     /// </summary>
     /// <param name="cancellationToken">取消令牌。</param>
-    public async Task InitializeVaultAsync(CancellationToken cancellationToken = default)
+    public Task InitializeVaultAsync(CancellationToken cancellationToken = default) =>
+        InitializeVaultAsync(fetchRemote: false, cancellationToken);
+
+    /// <summary>
+    /// 幂等初始化或打开基准库裸仓，配置可选远端并挂载 <c>meta</c> 工作树。
+    /// </summary>
+    /// <param name="fetchRemote">是否强制从基准远端执行一次 fetch（例如首次 setup 校验远端连通性）。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    public async Task InitializeVaultAsync(bool fetchRemote, CancellationToken cancellationToken = default)
     {
         Directory.CreateDirectory(Paths.VaultRoot);
         Directory.CreateDirectory(Paths.WorktreesRoot);
@@ -83,16 +94,20 @@ public sealed class VaultRepository
             cancellationToken: cancellationToken);
 
         bool isNewBare = !Directory.Exists(Paths.BareRepoPath);
+        bool metaMissing = !File.Exists(Path.Combine(Paths.MetaWorktreePath, ".git"));
         if (isNewBare)
         {
             await CreateBareRepositoryAsync(cancellationToken);
         }
 
-        await ConfigureRemoteAsync(cancellationToken);
+        if (isNewBare || metaMissing || fetchRemote)
+        {
+            await ConfigureRemoteAsync(cancellationToken);
+        }
 
         try
         {
-            if (!IsLocalOnlyMode)
+            if (!IsLocalOnlyMode && (fetchRemote || isNewBare || metaMissing))
             {
                 // 远端可能尚未包含任何分支（全新空裸仓），fetch 允许空返回。
                 GitCommandResult fetchResult = await FetchBareOriginAsync(cancellationToken);
@@ -160,7 +175,7 @@ public sealed class VaultRepository
             return new VaultRegistry();
         }
 
-        string json = await File.ReadAllTextAsync(Paths.RegistryFilePath, Utf8NoBom, cancellationToken);
+        string json = await File.ReadAllTextAsync(Paths.RegistryFilePath, InverFileStore.Utf8NoBom, cancellationToken);
         return JsonSerializer.Deserialize<VaultRegistry>(json, InverJsonOptions.Default)
             ?? new VaultRegistry();
     }
@@ -177,7 +192,7 @@ public sealed class VaultRepository
             return new VaultMeta();
         }
 
-        string json = await File.ReadAllTextAsync(Paths.VaultMetaFilePath, Utf8NoBom, cancellationToken);
+        string json = await File.ReadAllTextAsync(Paths.VaultMetaFilePath, InverFileStore.Utf8NoBom, cancellationToken);
         return JsonSerializer.Deserialize<VaultMeta>(json, InverJsonOptions.Default)
             ?? new VaultMeta();
     }
@@ -203,7 +218,12 @@ public sealed class VaultRepository
             cancellationToken: cancellationToken);
 
         await EnsureMetaWorktreeReadyAsync(cancellationToken);
-        await WriteJsonAtomicAsync(Paths.VaultMetaFilePath, meta, cancellationToken);
+        if (pushMetaIfSynced && !IsLocalOnlyMode)
+        {
+            await TryFetchAndSyncMetaUnlockedAsync(cancellationToken);
+        }
+
+        await InverFileStore.WriteJsonAtomicAsync(Paths.VaultMetaFilePath, meta, cancellationToken);
         await CommitWorktreeIfChangedAsync(
             Paths.MetaWorktreePath,
             commitMessage,
@@ -252,6 +272,11 @@ public sealed class VaultRepository
             cancellationToken: cancellationToken);
 
         await EnsureMetaWorktreeReadyAsync(cancellationToken);
+        if (pushMetaIfSynced && !IsLocalOnlyMode)
+        {
+            await TryFetchAndSyncMetaUnlockedAsync(cancellationToken);
+        }
+
         VaultRegistry registry = await LoadRegistryAsync(cancellationToken);
         ManagedProjectEntry? existing = registry.FindByRelativePath(normalizedRelPath);
         if (existing is not null)
@@ -422,12 +447,30 @@ public sealed class VaultRepository
         if (Directory.Exists(Paths.MetaWorktreePath)
             && await RefExistsAsync($"refs/remotes/{REMOTE_ORIGIN_NAME}/{ProjectIdGenerator.META_BRANCH_NAME}", cancellationToken))
         {
-            GitCommandResult mergeResult = await _git.RunAsync(
-                ["-C", Paths.MetaWorktreePath, "merge", "--ff-only", $"refs/remotes/{REMOTE_ORIGIN_NAME}/{ProjectIdGenerator.META_BRANCH_NAME}"],
-                cancellationToken: cancellationToken);
-            mergeResult.EnsureSuccess("快进同步 meta 注册表分支");
+            await SyncMetaBranchUnlockedAsync(cancellationToken);
         }
     }
+
+    /// <summary>
+    /// 已持有工程锁时由同程序集同步引擎复用的工作树挂载方法（不重复加锁）。
+    /// </summary>
+    internal async Task<string> EnsureExistingWorktreeUnlockedAsync(
+        ManagedProjectEntry project,
+        CancellationToken cancellationToken = default)
+    {
+        string worktreePath = Paths.GetProjectWorktreePath(project.Id);
+        await EnsureExistingBranchWorktreeAsync(project.Branch, worktreePath, cancellationToken);
+        return worktreePath;
+    }
+
+    /// <summary>
+    /// 已持有工程锁时由同程序集同步引擎复用的工作树提交方法（不重复加锁）。
+    /// </summary>
+    internal Task<bool> CommitWorktreeUnlockedAsync(
+        string worktreePath,
+        string commitMessage,
+        CancellationToken cancellationToken = default) =>
+        CommitWorktreeIfChangedAsync(worktreePath, commitMessage, amendIfSingleRootCommit: false, cancellationToken);
 
     /// <summary>
     /// 将指定工程上下文分支推送至基准远端；纯本地模式下静默跳过。
@@ -528,7 +571,8 @@ public sealed class VaultRepository
             repoState,
             contextState,
             _config.DeviceId,
-            IsLocalOnlyMode);
+            IsLocalOnlyMode,
+            _loc);
     }
 
     /// <summary>
@@ -559,23 +603,40 @@ public sealed class VaultRepository
                 .OrderBy(entry => entry.RelPath, StringComparer.OrdinalIgnoreCase),
         ];
 
-        List<FourWayStatus> results = new(activeProjects.Count);
-        foreach (ManagedProjectEntry project in activeProjects)
+        FourWayStatus[] results = new FourWayStatus[activeProjects.Count];
+        ParallelOptions parallelOptions = new()
         {
-            FourWayStatus status = await InspectFourWayStatusAsync(
-                project,
-                fetchRemotes: false,
-                cancellationToken: cancellationToken);
+            MaxDegreeOfParallelism = STATUS_INSPECT_MAX_PARALLELISM,
+            CancellationToken = cancellationToken,
+        };
 
-            // 若要求拉取远端，单工程仅额外 fetch 代码仓（基准库已在开头批量 fetch 一次）。
-            if (fetchRemotes && status.LocalRepo.DirectoryExists && status.LocalRepo.IsValidGitRepo)
+        await Parallel.ForEachAsync(
+            Enumerable.Range(0, activeProjects.Count),
+            parallelOptions,
+            async (index, ct) =>
             {
-                _ = await _repoInspector.FetchAsync(status.LocalRepoPath, cancellationToken);
-                status = await InspectFourWayStatusAsync(project, fetchRemotes: false, cancellationToken: cancellationToken);
-            }
+                ManagedProjectEntry project = activeProjects[index];
+                string localRepoPath = RelativePathNormalizer.ResolveLocalPath(_config.DevRoot, project.RelPath);
+                string worktreePath = Paths.GetProjectWorktreePath(project.Id);
 
-            results.Add(status);
-        }
+                ContextGitState contextState = await InspectContextStateAsync(project, worktreePath, ct);
+                string? anchorCommitSha = contextState.Manifest?.Anchor?.CommitSha;
+                RepoGitState repoState = await _repoInspector.InspectAsync(
+                    localRepoPath,
+                    anchorCommitSha: anchorCommitSha,
+                    fetchRemote: fetchRemotes,
+                    cancellationToken: ct);
+
+                results[index] = FourWayStatusEvaluator.Evaluate(
+                    project,
+                    localRepoPath,
+                    worktreePath,
+                    repoState,
+                    contextState,
+                    _config.DeviceId,
+                    IsLocalOnlyMode,
+                    _loc);
+            });
 
         return results;
     }
@@ -666,7 +727,7 @@ public sealed class VaultRepository
         if (!File.Exists(Paths.RegistryFilePath))
         {
             VaultRegistry emptyRegistry = new();
-            await WriteJsonAtomicAsync(Paths.RegistryFilePath, emptyRegistry, cancellationToken);
+            await InverFileStore.WriteJsonAtomicAsync(Paths.RegistryFilePath, emptyRegistry, cancellationToken);
             createdInitialFiles = true;
         }
 
@@ -679,14 +740,14 @@ public sealed class VaultRepository
                 EncryptionEnabled = false,
                 CreatedAtUtc = DateTimeOffset.UtcNow,
             };
-            await WriteJsonAtomicAsync(Paths.VaultMetaFilePath, meta, cancellationToken);
+            await InverFileStore.WriteJsonAtomicAsync(Paths.VaultMetaFilePath, meta, cancellationToken);
             createdInitialFiles = true;
         }
 
         string metaReadmePath = Path.Combine(Paths.MetaWorktreePath, META_README_FILE_NAME);
         if (!File.Exists(metaReadmePath))
         {
-            await WriteTextAtomicAsync(metaReadmePath, DEFAULT_VAULT_README_CONTENT, cancellationToken);
+            await InverFileStore.WriteTextAtomicAsync(metaReadmePath, DEFAULT_VAULT_README_CONTENT, cancellationToken);
             createdInitialFiles = true;
         }
 
@@ -1071,7 +1132,7 @@ public sealed class VaultRepository
         bool pushMetaIfSynced,
         CancellationToken cancellationToken)
     {
-        await WriteJsonAtomicAsync(Paths.RegistryFilePath, registry, cancellationToken);
+        await InverFileStore.WriteJsonAtomicAsync(Paths.RegistryFilePath, registry, cancellationToken);
         await CommitWorktreeIfChangedAsync(
             Paths.MetaWorktreePath,
             commitMessage,
@@ -1092,12 +1153,11 @@ public sealed class VaultRepository
         string localRef = $"refs/heads/{project.Branch}";
         string remoteRef = $"refs/remotes/{REMOTE_ORIGIN_NAME}/{project.Branch}";
 
-        bool localBranchExists = await RefExistsAsync(localRef, cancellationToken);
-        bool remoteBranchExists = await RefExistsAsync(remoteRef, cancellationToken);
+        // 单条 for-each-ref 一次查出本地与远端分支的存在性及 SHA，替代 4 次串行 git 调用。
+        (string? localCommitSha, string? remoteCommitSha) = await ResolveTwoRefsAsync(localRef, remoteRef, cancellationToken);
+        bool localBranchExists = localCommitSha is not null;
+        bool remoteBranchExists = remoteCommitSha is not null;
         bool worktreeExists = Directory.Exists(worktreePath) && File.Exists(Path.Combine(worktreePath, ".git"));
-
-        string? localCommitSha = localBranchExists ? await ResolveRefShaAsync(localRef, cancellationToken) : null;
-        string? remoteCommitSha = remoteBranchExists ? await ResolveRefShaAsync(remoteRef, cancellationToken) : null;
 
         (int ahead, int behind) = await ComputeBranchDivergenceAsync(
             localBranchExists,
@@ -1115,12 +1175,11 @@ public sealed class VaultRepository
             GitCommandResult statusRes = await _git.RunAsync(
                 ["-C", worktreePath, "status", "--porcelain=v1"],
                 cancellationToken: cancellationToken);
-            hasLocalChanges = statusRes.IsSuccess && !string.IsNullOrWhiteSpace(statusRes.StandardOutput);
-
-            GitCommandResult unmergedRes = await _git.RunAsync(
-                ["-C", worktreePath, "ls-files", "-u"],
-                cancellationToken: cancellationToken);
-            hasMergeConflict = unmergedRes.IsSuccess && !string.IsNullOrWhiteSpace(unmergedRes.StandardOutput);
+            if (statusRes.IsSuccess && !string.IsNullOrWhiteSpace(statusRes.StandardOutput))
+            {
+                hasLocalChanges = true;
+                hasMergeConflict = ContainsPorcelainConflictLine(statusRes.StandardOutput);
+            }
 
             manifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken);
 
@@ -1248,6 +1307,209 @@ public sealed class VaultRepository
         };
     }
 
+    private async Task TryFetchAndSyncMetaUnlockedAsync(CancellationToken cancellationToken)
+    {
+        GitCommandResult fetchRes = await FetchBareOriginAsync(cancellationToken);
+        if (!fetchRes.IsSuccess)
+        {
+            return;
+        }
+
+        string remoteMetaRef = $"refs/remotes/{REMOTE_ORIGIN_NAME}/{ProjectIdGenerator.META_BRANCH_NAME}";
+        if (Directory.Exists(Paths.MetaWorktreePath) && await RefExistsAsync(remoteMetaRef, cancellationToken))
+        {
+            await SyncMetaBranchUnlockedAsync(cancellationToken);
+        }
+    }
+
+    private async Task SyncMetaBranchUnlockedAsync(CancellationToken cancellationToken)
+    {
+        string remoteMetaRef = $"refs/remotes/{REMOTE_ORIGIN_NAME}/{ProjectIdGenerator.META_BRANCH_NAME}";
+        GitCommandResult ffResult = await _git.RunAsync(
+            ["-C", Paths.MetaWorktreePath, "merge", "--ff-only", remoteMetaRef],
+            cancellationToken: cancellationToken);
+        if (ffResult.IsSuccess)
+        {
+            return;
+        }
+
+        // 多设备各自注册工程导致 meta 分叉时，先尝试普通三方合并，若 registry/vault.meta 冲突则按结构化语义自动自愈合并。
+        VaultRegistry localRegistry = await LoadRegistryAsync(cancellationToken);
+        VaultMeta localMeta = await LoadVaultMetaAsync(cancellationToken);
+
+        GitCommandResult mergeResult = await _git.RunAsync(
+            [
+                "-C", Paths.MetaWorktreePath,
+                "-c", $"user.name={GetCommitterName()}",
+                "-c", $"user.email={DEFAULT_COMMITTER_EMAIL}",
+                "merge", "--no-edit", remoteMetaRef,
+            ],
+            cancellationToken: cancellationToken);
+        if (mergeResult.IsSuccess)
+        {
+            return;
+        }
+
+        VaultRegistry? remoteRegistry = await TryReadJsonFromRefAsync<VaultRegistry>(remoteMetaRef, "registry.json", cancellationToken);
+        VaultMeta? remoteMeta = await TryReadJsonFromRefAsync<VaultMeta>(remoteMetaRef, "vault.meta.json", cancellationToken);
+
+        if (remoteRegistry is not null)
+        {
+            VaultRegistry mergedRegistry = MergeRegistries(localRegistry, remoteRegistry);
+            await InverFileStore.WriteJsonAtomicAsync(Paths.RegistryFilePath, mergedRegistry, cancellationToken);
+        }
+
+        if (remoteMeta is not null)
+        {
+            VaultMeta mergedMeta = MergeVaultMeta(localMeta, remoteMeta);
+            await InverFileStore.WriteJsonAtomicAsync(Paths.VaultMetaFilePath, mergedMeta, cancellationToken);
+        }
+
+        (await _git.RunAsync(["-C", Paths.MetaWorktreePath, "add", "-A"], cancellationToken: cancellationToken))
+            .EnsureSuccess("暂存 meta 分支自动合并结果");
+        (await _git.RunAsync(
+            [
+                "-C", Paths.MetaWorktreePath,
+                "-c", $"user.name={GetCommitterName()}",
+                "-c", $"user.email={DEFAULT_COMMITTER_EMAIL}",
+                "commit", "--no-edit",
+            ],
+            cancellationToken: cancellationToken))
+            .EnsureSuccess("提交 meta 注册表自动合并结果");
+    }
+
+    private async Task<T?> TryReadJsonFromRefAsync<T>(string gitRef, string fileName, CancellationToken cancellationToken)
+    {
+        GitCommandResult showRes = await _git.RunAsync(
+            ["--git-dir", Paths.BareRepoPath, "show", $"{gitRef}:{fileName}"],
+            cancellationToken: cancellationToken);
+        if (!showRes.IsSuccess || string.IsNullOrWhiteSpace(showRes.StandardOutput))
+        {
+            return default;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<T>(showRes.StandardOutput, InverJsonOptions.Default);
+        }
+        catch (JsonException)
+        {
+            return default;
+        }
+    }
+
+    private static VaultRegistry MergeRegistries(VaultRegistry local, VaultRegistry remote)
+    {
+        Dictionary<string, ManagedProjectEntry> byId = new(StringComparer.OrdinalIgnoreCase);
+        foreach (ManagedProjectEntry entry in remote.Projects)
+        {
+            byId[entry.Id] = entry;
+        }
+
+        foreach (ManagedProjectEntry entry in local.Projects)
+        {
+            if (byId.TryGetValue(entry.Id, out ManagedProjectEntry? remoteEntry))
+            {
+                byId[entry.Id] = new ManagedProjectEntry
+                {
+                    Id = remoteEntry.Id,
+                    RelPath = remoteEntry.RelPath,
+                    DisplayName = string.IsNullOrWhiteSpace(remoteEntry.DisplayName) ? entry.DisplayName : remoteEntry.DisplayName,
+                    RepoUrl = remoteEntry.RepoUrl ?? entry.RepoUrl,
+                    Branch = remoteEntry.Branch,
+                    Initialized = remoteEntry.Initialized || entry.Initialized,
+                    CreatedAtUtc = remoteEntry.CreatedAtUtc <= entry.CreatedAtUtc ? remoteEntry.CreatedAtUtc : entry.CreatedAtUtc,
+                    Archived = remoteEntry.Archived && entry.Archived,
+                };
+            }
+            else
+            {
+                byId[entry.Id] = entry;
+            }
+        }
+
+        return new VaultRegistry
+        {
+            SchemaVersion = Math.Max(local.SchemaVersion, remote.SchemaVersion),
+            Projects = [.. byId.Values.OrderBy(p => p.RelPath, StringComparer.OrdinalIgnoreCase)],
+        };
+    }
+
+    private static VaultMeta MergeVaultMeta(VaultMeta local, VaultMeta remote)
+    {
+        if (remote.EncryptionEnabled && !local.EncryptionEnabled)
+        {
+            return remote;
+        }
+
+        if (local.EncryptionEnabled && !remote.EncryptionEnabled)
+        {
+            return local;
+        }
+
+        return remote;
+    }
+
+    private async Task<(string? FirstSha, string? SecondSha)> ResolveTwoRefsAsync(
+        string firstRef,
+        string secondRef,
+        CancellationToken cancellationToken)
+    {
+        GitCommandResult result = await _git.RunAsync(
+            ["--git-dir", Paths.BareRepoPath, "for-each-ref", "--format=%(refname)%09%(objectname)", firstRef, secondRef],
+            cancellationToken: cancellationToken);
+
+        if (!result.IsSuccess || string.IsNullOrWhiteSpace(result.StandardOutput))
+        {
+            return (null, null);
+        }
+
+        string? firstSha = null;
+        string? secondSha = null;
+        foreach (string rawLine in result.StandardOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string line = rawLine.TrimEnd('\r');
+            int tab = line.IndexOf('\t');
+            if (tab <= 0 || tab + 1 >= line.Length)
+            {
+                continue;
+            }
+
+            string refName = line[..tab];
+            string sha = line[(tab + 1)..].Trim();
+            if (string.Equals(refName, firstRef, StringComparison.Ordinal))
+            {
+                firstSha = sha;
+            }
+            else if (string.Equals(refName, secondRef, StringComparison.Ordinal))
+            {
+                secondSha = sha;
+            }
+        }
+
+        return (firstSha, secondSha);
+    }
+
+    private static bool ContainsPorcelainConflictLine(string porcelainOutput)
+    {
+        foreach (string rawLine in porcelainOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (rawLine.Length < 2)
+            {
+                continue;
+            }
+
+            char x = rawLine[0];
+            char y = rawLine[1];
+            if (x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D'))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private async Task<bool> RefExistsAsync(string fullRefName, CancellationToken cancellationToken)
     {
         GitCommandResult result = await _git.RunAsync(
@@ -1256,71 +1518,8 @@ public sealed class VaultRepository
         return result.IsSuccess;
     }
 
-    private async Task<string?> ResolveRefShaAsync(string fullRefName, CancellationToken cancellationToken)
-    {
-        GitCommandResult result = await _git.RunAsync(
-            ["--git-dir", Paths.BareRepoPath, "rev-parse", "--verify", fullRefName],
-            cancellationToken: cancellationToken);
-        return result.IsSuccess ? result.StandardOutput.Trim() : null;
-    }
-
     private string GetCommitterName()
     {
         return string.IsNullOrWhiteSpace(_config.DeviceName) ? "Inver" : _config.DeviceName.Trim();
-    }
-
-    private static async Task WriteTextAtomicAsync(
-        string filePath,
-        string content,
-        CancellationToken cancellationToken)
-    {
-        string? directory = Path.GetDirectoryName(filePath);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        string tempPath = $"{filePath}.{Guid.NewGuid():N}.tmp";
-
-        try
-        {
-            await File.WriteAllTextAsync(tempPath, content, Utf8NoBom, cancellationToken);
-            File.Move(tempPath, filePath, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(tempPath))
-            {
-                File.Delete(tempPath);
-            }
-        }
-    }
-
-    private static async Task WriteJsonAtomicAsync<T>(
-        string filePath,
-        T value,
-        CancellationToken cancellationToken)
-    {
-        string? directory = Path.GetDirectoryName(filePath);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        string json = JsonSerializer.Serialize(value, InverJsonOptions.Default) + "\n";
-        string tempPath = $"{filePath}.{Guid.NewGuid():N}.tmp";
-
-        try
-        {
-            await File.WriteAllTextAsync(tempPath, json, Utf8NoBom, cancellationToken);
-            File.Move(tempPath, filePath, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(tempPath))
-            {
-                File.Delete(tempPath);
-            }
-        }
     }
 }

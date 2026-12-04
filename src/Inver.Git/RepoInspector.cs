@@ -131,13 +131,6 @@ public sealed class RepoInspector
             };
         }
 
-        GitCommandResult branchResult = await _git.RunAsync(
-            ["-C", repoPath, "symbolic-ref", "--short", "-q", "HEAD"],
-            cancellationToken: cancellationToken);
-
-        bool isDetached = !branchResult.IsSuccess || string.IsNullOrWhiteSpace(branchResult.StandardOutput);
-        string branchName = isDetached ? DETACHED_BRANCH_LABEL : branchResult.StandardOutput.Trim();
-
         GitCommandResult originResult = await _git.RunAsync(
             ["-C", repoPath, "remote", "get-url", "origin"],
             cancellationToken: cancellationToken);
@@ -145,21 +138,25 @@ public sealed class RepoInspector
             ? originResult.StandardOutput.Trim()
             : null;
 
-        (int staged, int unstaged, int untracked) = await InspectWorkingTreeAsync(repoPath, cancellationToken);
-        (bool hasUpstream, string? upstreamRef, int ahead, int behind) = await InspectUpstreamAsync(repoPath, cancellationToken);
+        // 单条 status --porcelain=v2 --branch 合并返回分支、上游、ahead/behind 与工作区脏计数，省去 3 次 git 子进程开销。
+        PorcelainV2Snapshot statusSnap = await InspectPorcelainV2StatusAsync(repoPath, cancellationToken);
 
+        string headSha = logParts[0];
         bool? anchorExistsLocally = null;
         bool? anchorExistsInRemote = null;
 
         if (!string.IsNullOrWhiteSpace(anchorCommitSha))
         {
-            anchorExistsLocally = await CommitExistsLocallyAsync(repoPath, anchorCommitSha, cancellationToken);
-            if (hasUpstream || originUrl is not null)
+            bool anchorIsHead = string.Equals(anchorCommitSha, headSha, StringComparison.OrdinalIgnoreCase);
+            anchorExistsLocally = anchorIsHead
+                ? true
+                : await CommitExistsLocallyAsync(repoPath, anchorCommitSha, cancellationToken);
+
+            if (statusSnap.HasUpstream || originUrl is not null)
             {
-                anchorExistsInRemote = await CommitExistsInAnyRemoteTrackingBranchAsync(
-                    repoPath,
-                    anchorCommitSha,
-                    cancellationToken);
+                anchorExistsInRemote = anchorIsHead && statusSnap.HasUpstream && statusSnap.AheadCount == 0
+                    ? true
+                    : await CommitExistsInAnyRemoteTrackingBranchAsync(repoPath, anchorCommitSha, cancellationToken);
             }
         }
 
@@ -167,20 +164,20 @@ public sealed class RepoInspector
         {
             DirectoryExists = true,
             IsValidGitRepo = true,
-            Branch = branchName,
-            IsDetached = isDetached,
-            HeadSha = logParts[0],
+            Branch = statusSnap.Branch,
+            IsDetached = statusSnap.IsDetached,
+            HeadSha = headSha,
             ShortSha = logParts[1],
             HeadCommitTimeUtc = DateTimeOffset.FromUnixTimeSeconds(unixSeconds),
             HeadSubject = logParts[3],
             OriginUrl = originUrl,
-            HasUpstream = hasUpstream,
-            UpstreamRef = upstreamRef,
-            AheadCount = ahead,
-            BehindCount = behind,
-            StagedCount = staged,
-            UnstagedCount = unstaged,
-            UntrackedCount = untracked,
+            HasUpstream = statusSnap.HasUpstream,
+            UpstreamRef = statusSnap.UpstreamRef,
+            AheadCount = statusSnap.AheadCount,
+            BehindCount = statusSnap.BehindCount,
+            StagedCount = statusSnap.StagedCount,
+            UnstagedCount = statusSnap.UnstagedCount,
+            UntrackedCount = statusSnap.UntrackedCount,
             AnchorExistsLocally = anchorExistsLocally,
             AnchorExistsInRemote = anchorExistsInRemote,
         };
@@ -312,22 +309,19 @@ public sealed class RepoInspector
         };
     }
 
-    private async Task<(int Staged, int Unstaged, int Untracked)> InspectWorkingTreeAsync(
+    private async Task<PorcelainV2Snapshot> InspectPorcelainV2StatusAsync(
         string repoPath,
         CancellationToken cancellationToken)
     {
         GitCommandResult statusResult = await _git.RunAsync(
-            ["-C", repoPath, "status", "--porcelain=v1"],
+            ["-C", repoPath, "status", "--porcelain=v2", "--branch"],
             cancellationToken: cancellationToken);
 
+        PorcelainV2Snapshot snap = new();
         if (!statusResult.IsSuccess || string.IsNullOrEmpty(statusResult.StandardOutput))
         {
-            return (0, 0, 0);
+            return snap;
         }
-
-        int staged = 0;
-        int unstaged = 0;
-        int untracked = 0;
 
         string[] lines = statusResult.StandardOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries);
         foreach (string rawLine in lines)
@@ -338,61 +332,78 @@ public sealed class RepoInspector
                 continue;
             }
 
-            if (line[0] == '?' && line[1] == '?')
+            if (line.StartsWith("# branch.head ", StringComparison.Ordinal))
             {
-                untracked++;
-                continue;
+                string headVal = line["# branch.head ".Length..].Trim();
+                snap.IsDetached = string.Equals(headVal, DETACHED_BRANCH_LABEL, StringComparison.Ordinal);
+                snap.Branch = headVal;
             }
-
-            if (line[0] != ' ')
+            else if (line.StartsWith("# branch.upstream ", StringComparison.Ordinal))
             {
-                staged++;
+                snap.UpstreamRef = line["# branch.upstream ".Length..].Trim();
+                snap.HasUpstream = !string.IsNullOrWhiteSpace(snap.UpstreamRef);
             }
-
-            if (line[1] != ' ')
+            else if (line.StartsWith("# branch.ab ", StringComparison.Ordinal))
             {
-                unstaged++;
+                string[] abParts = line["# branch.ab ".Length..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (abParts.Length >= 2)
+                {
+                    if (int.TryParse(abParts[0].TrimStart('+'), NumberStyles.Integer, CultureInfo.InvariantCulture, out int ahead))
+                    {
+                        snap.AheadCount = ahead;
+                    }
+
+                    if (int.TryParse(abParts[1].TrimStart('-'), NumberStyles.Integer, CultureInfo.InvariantCulture, out int behind))
+                    {
+                        snap.BehindCount = behind;
+                    }
+                }
+            }
+            else if (line[0] == '?')
+            {
+                snap.UntrackedCount++;
+            }
+            else if ((line[0] == '1' || line[0] == '2') && line.Length >= 4)
+            {
+                if (line[2] != '.')
+                {
+                    snap.StagedCount++;
+                }
+
+                if (line[3] != '.')
+                {
+                    snap.UnstagedCount++;
+                }
+            }
+            else if (line[0] == 'u')
+            {
+                snap.StagedCount++;
+                snap.UnstagedCount++;
             }
         }
 
-        return (staged, unstaged, untracked);
+        return snap;
     }
 
-    private async Task<(bool HasUpstream, string? UpstreamRef, int Ahead, int Behind)> InspectUpstreamAsync(
-        string repoPath,
-        CancellationToken cancellationToken)
+    private sealed class PorcelainV2Snapshot
     {
-        GitCommandResult upstreamResult = await _git.RunAsync(
-            ["-C", repoPath, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-            cancellationToken: cancellationToken);
+        public string Branch { get; set; } = DETACHED_BRANCH_LABEL;
 
-        if (!upstreamResult.IsSuccess || string.IsNullOrWhiteSpace(upstreamResult.StandardOutput))
-        {
-            return (false, null, 0, 0);
-        }
+        public bool IsDetached { get; set; } = true;
 
-        string upstreamRef = upstreamResult.StandardOutput.Trim();
-        GitCommandResult countResult = await _git.RunAsync(
-            ["-C", repoPath, "rev-list", "--left-right", "--count", $"HEAD...{upstreamRef}"],
-            cancellationToken: cancellationToken);
+        public bool HasUpstream { get; set; }
 
-        if (!countResult.IsSuccess || string.IsNullOrWhiteSpace(countResult.StandardOutput))
-        {
-            return (true, upstreamRef, 0, 0);
-        }
+        public string? UpstreamRef { get; set; }
 
-        string[] tokens = countResult.StandardOutput.Trim().Split(
-            ['\t', ' '],
-            StringSplitOptions.RemoveEmptyEntries);
+        public int AheadCount { get; set; }
 
-        if (tokens.Length >= 2
-            && int.TryParse(tokens[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int ahead)
-            && int.TryParse(tokens[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int behind))
-        {
-            return (true, upstreamRef, ahead, behind);
-        }
+        public int BehindCount { get; set; }
 
-        return (true, upstreamRef, 0, 0);
+        public int StagedCount { get; set; }
+
+        public int UnstagedCount { get; set; }
+
+        public int UntrackedCount { get; set; }
     }
 
     private async Task<bool> CommitExistsLocallyAsync(
