@@ -29,6 +29,8 @@ public sealed class CliDispatcher
     private readonly SyncCommands _syncCommands;
     private readonly SecretCommands _secretCommands;
     private readonly McpCommand _mcpCommand;
+    private readonly InitCommand _initCommand;
+    private readonly ImportCommand _importCommand;
     private readonly ILocalizationService _loc;
 
     /// <summary>
@@ -40,9 +42,11 @@ public sealed class CliDispatcher
         _loc = localization ?? LocalizationService.Default;
         _git = new GitCommandRunner();
         _repoInspector = new RepoInspector(_git);
-        _syncCommands = new SyncCommands(_git, _repoInspector);
+        _syncCommands = new SyncCommands(_git, _repoInspector, _loc);
         _secretCommands = new SecretCommands(_git, _repoInspector);
         _mcpCommand = new McpCommand(_git, _repoInspector, _loc);
+        _initCommand = new InitCommand(_git, _repoInspector, _loc);
+        _importCommand = new ImportCommand(_git, _repoInspector, _loc);
     }
 
     /// <summary>
@@ -77,6 +81,8 @@ public sealed class CliDispatcher
                 "setup" => await RunSetupAsync(rest, cancellationToken),
                 "scan" => await RunScanAsync(rest, cancellationToken),
                 "project" => await RunProjectAsync(rest, cancellationToken),
+                "init" => await _initCommand.RunAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
+                "import" => await _importCommand.RunAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
                 "status" => await RunStatusAsync(rest, cancellationToken),
                 "pull" => await _syncCommands.RunPullAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
                 "push" => await _syncCommands.RunPushAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
@@ -163,6 +169,8 @@ public sealed class CliDispatcher
         Console.WriteLine(_loc.GetString("cli.usage.project.add"));
         Console.WriteLine(_loc.GetString("cli.usage.project.blank"));
         Console.WriteLine(_loc.GetString("cli.usage.project.clone"));
+        Console.WriteLine(_loc.GetString("cli.usage.init"));
+        Console.WriteLine(_loc.GetString("cli.usage.import"));
         Console.WriteLine(_loc.GetString("cli.usage.status"));
         Console.WriteLine(_loc.GetString("cli.usage.pull"));
         Console.WriteLine(_loc.GetString("cli.usage.push"));

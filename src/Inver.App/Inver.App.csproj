@@ -9,6 +9,7 @@
     <ProjectReference Include="..\Inver.Security\Inver.Security.csproj" />
     <ProjectReference Include="..\Inver.Git\Inver.Git.csproj" />
     <ProjectReference Include="..\Inver.Rules\Inver.Rules.csproj" />
+    <ProjectReference Include="..\Inver.Agents\Inver.Agents.csproj" />
     <ProjectReference Include="..\Inver.Mcp\Inver.Mcp.csproj" />
   </ItemGroup>
 </Project>

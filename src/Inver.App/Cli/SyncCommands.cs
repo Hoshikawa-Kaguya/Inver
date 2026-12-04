@@ -1,5 +1,8 @@
+using Inver.Agents;
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
+using Inver.Core.Localization;
+using Inver.Core.Paths;
 using Inver.Core.Security;
 using Inver.Core.Sync;
 using Inver.Git;
@@ -18,19 +21,25 @@ public sealed class SyncCommands
 
     private readonly GitCommandRunner _git;
     private readonly RepoInspector _repoInspector;
+    private readonly ILocalizationService _loc;
 
     /// <summary>
     /// 初始化同步命令处理器。
     /// </summary>
     /// <param name="git">Git 命令执行器。</param>
     /// <param name="repoInspector">代码仓探测器。</param>
-    public SyncCommands(GitCommandRunner git, RepoInspector repoInspector)
+    /// <param name="localization">可选语言服务。</param>
+    public SyncCommands(
+        GitCommandRunner git,
+        RepoInspector repoInspector,
+        ILocalizationService? localization = null)
     {
         ArgumentNullException.ThrowIfNull(git);
         ArgumentNullException.ThrowIfNull(repoInspector);
 
         _git = git;
         _repoInspector = repoInspector;
+        _loc = localization ?? LocalizationService.Default;
     }
 
     /// <summary>
@@ -307,13 +316,13 @@ public sealed class SyncCommands
     {
         if (args.Length < 2)
         {
-            Console.Error.WriteLine("用法: inver conflict list <project> | inver conflict resolve <project> <file> --ours|--theirs");
+            Console.Error.WriteLine("用法: inver conflict list <project> | inver conflict resolve <project> <file> --ours|--theirs | inver conflict assist <project> [--agent agy|claude|codex]");
             return EXIT_USAGE;
         }
 
         string sub = args[0].Trim().ToLowerInvariant();
         string projectTarget = args[1];
-        (_, SyncEngine engine) = await CreateEngineAsync(config, cancellationToken);
+        (VaultRepository vault, SyncEngine engine) = await CreateEngineAsync(config, cancellationToken);
 
         switch (sub)
         {
@@ -358,10 +367,91 @@ public sealed class SyncCommands
                 PrintSyncResult(result);
                 return result.IsSuccess ? EXIT_OK : EXIT_ERROR;
             }
+            case "assist":
+            {
+                return await RunConflictAssistAsync(config, vault, engine, projectTarget, args[2..], cancellationToken);
+            }
             default:
                 Console.Error.WriteLine($"未知 conflict 子命令: {sub}");
                 return EXIT_USAGE;
         }
+    }
+
+    private async Task<int> RunConflictAssistAsync(
+        LocalConfig config,
+        VaultRepository vault,
+        SyncEngine engine,
+        string projectTarget,
+        string[] extraArgs,
+        CancellationToken cancellationToken)
+    {
+        AgentKind? explicitAgent = null;
+        for (int index = 0; index < extraArgs.Length; index++)
+        {
+            if (extraArgs[index] == "--agent" && index + 1 < extraArgs.Length)
+            {
+                index++;
+                explicitAgent = AgentRunnerRegistry.ParseAlias(extraArgs[index]);
+            }
+            else
+            {
+                throw new ArgumentException($"conflict assist 不支持参数: {extraArgs[index]}");
+            }
+        }
+
+        VaultRegistry registry = await vault.LoadRegistryAsync(cancellationToken);
+        ManagedProjectEntry? project = registry.FindById(projectTarget)
+            ?? registry.FindByRelativePath(RelativePathNormalizer.ToRelativePath(config.DevRoot, projectTarget));
+        if (project is null)
+        {
+            throw new KeyNotFoundException($"注册表中未找到受管工程: {projectTarget}");
+        }
+
+        FourWayStatus status = await vault.InspectFourWayStatusAsync(project, fetchRemotes: false, cancellationToken);
+        string localRepoPath = RelativePathNormalizer.ResolveLocalPath(config.DevRoot, project.RelPath);
+        HeadlessSessionConsole consoleHost = new(localization: _loc);
+        AgentWorkflowPromptBuilder promptBuilder = new(_loc);
+
+        if (status.Health == SyncHealth.ContextConflict)
+        {
+            IReadOnlyList<ContextConflictFile> conflicts = await engine.GetConflictFilesAsync(project.Id, cancellationToken);
+            Console.WriteLine(_loc.Format("agent.conflict.context_start", project.RelPath, conflicts.Count));
+
+            string prompt = promptBuilder.BuildContextConflictMergePrompt(project.RelPath, localRepoPath, conflicts);
+            AgentSessionRequest request = new()
+            {
+                WorkingDirectory = localRepoPath,
+                ProjectId = project.Id,
+                Workflow = AgentWorkflowKind.ContextConflictMerge,
+            };
+
+            bool ok = await consoleHost.RunInteractiveAsync(config, explicitAgent, request, prompt, cancellationToken);
+            return ok ? EXIT_OK : EXIT_ERROR;
+        }
+
+        if (status.Health is SyncHealth.RepoDiverged or SyncHealth.DirtyConflict or SyncHealth.BranchMismatch)
+        {
+            Console.WriteLine(_loc.Format("agent.conflict.code_start", project.RelPath, status.Health));
+            string gitSnapshot = await _repoInspector.CaptureDivergenceSnapshotAsync(localRepoPath, cancellationToken);
+            string prompt = promptBuilder.BuildCodeConflictDiagnosePrompt(
+                project.RelPath,
+                localRepoPath,
+                status.Summary,
+                gitSnapshot);
+
+            AgentSessionRequest request = new()
+            {
+                WorkingDirectory = localRepoPath,
+                ProjectId = project.Id,
+                Workflow = AgentWorkflowKind.CodeConflictDiagnose,
+            };
+
+            bool ok = await consoleHost.RunInteractiveAsync(config, explicitAgent, request, prompt, cancellationToken);
+            return ok ? EXIT_OK : EXIT_ERROR;
+        }
+
+        Console.WriteLine(_loc.Format("agent.conflict.no_issue", project.RelPath, status.Health));
+        return EXIT_OK;
     }
 
     private async Task<(VaultRepository Vault, SyncEngine Engine)> CreateEngineAsync(
