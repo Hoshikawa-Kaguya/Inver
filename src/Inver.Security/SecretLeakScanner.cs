@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using System.Text.RegularExpressions;
 using Inver.Core.Domain;
@@ -7,11 +8,12 @@ using Inver.Core.Security;
 namespace Inver.Security;
 
 /// <summary>
-/// 双保险明文凭据防泄漏扫描器：结合已知凭据字面精确匹配与高危密钥正则检测，拦截密钥写入普通上下文文档。
+/// 双保险明文凭据防泄漏扫描器：采用流式逐行扫描避免大文件整块读入内存，结合已知凭据精确匹配与高危密钥正则检测。
 /// </summary>
 public sealed partial class SecretLeakScanner : ISecretLeakScanner
 {
     private const long MAX_SCANNED_FILE_BYTES = 2L * 1024L * 1024L;
+    private const int BINARY_PROBE_BYTES = 4096;
     private const int MIN_KNOWN_SECRET_LENGTH = 8;
     private const int MASK_PREFIX_LENGTH = 4;
     private const int MASK_SUFFIX_LENGTH = 2;
@@ -49,55 +51,13 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
         }
 
         List<SecretLeakFinding> findings = [];
-        string[] lines = content.Split('\n');
+        int lineNumber = 0;
 
-        for (int index = 0; index < lines.Length; index++)
+        using StringReader reader = new(content);
+        while (reader.ReadLine() is string line)
         {
-            int lineNumber = index + 1;
-            string line = lines[index].TrimEnd('\r');
-            if (string.IsNullOrWhiteSpace(line))
-            {
-                continue;
-            }
-
-            if (knownSecretValues is not null)
-            {
-                foreach (string knownValue in knownSecretValues)
-                {
-                    if (knownValue.Length >= MIN_KNOWN_SECRET_LENGTH
-                        && line.Contains(knownValue, StringComparison.Ordinal))
-                    {
-                        findings.Add(new SecretLeakFinding
-                        {
-                            RelativePath = relativePath,
-                            LineNumber = lineNumber,
-                            RuleName = "KnownProjectSecretMatch",
-                            MaskedPreview = MaskSecret(knownValue),
-                        });
-                    }
-                }
-            }
-
-            foreach ((string ruleName, Regex regex) in BuiltInRules)
-            {
-                Match match = regex.Match(line);
-                if (!match.Success)
-                {
-                    continue;
-                }
-
-                string matchedToken = match.Groups.Count > 1 && match.Groups[1].Success
-                    ? match.Groups[1].Value
-                    : match.Value;
-
-                findings.Add(new SecretLeakFinding
-                {
-                    RelativePath = relativePath,
-                    LineNumber = lineNumber,
-                    RuleName = ruleName,
-                    MaskedPreview = MaskSecret(matchedToken),
-                });
-            }
+            lineNumber++;
+            ScanLine(relativePath, lineNumber, line, knownSecretValues, findings);
         }
 
         return findings;
@@ -151,7 +111,7 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
         return findings;
     }
 
-    private async Task ScanSingleFileAsync(
+    private static async Task ScanSingleFileAsync(
         string fullPath,
         string relPath,
         IReadOnlyList<string>? knownSecretValues,
@@ -164,29 +124,94 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
             return;
         }
 
-        byte[] bytes = await File.ReadAllBytesAsync(fullPath, cancellationToken);
-        if (IsLikelyBinary(bytes))
+        await using FileStream stream = new(
+            fullPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 4096,
+            useAsync: true);
+
+        if (await IsLikelyBinaryStreamAsync(stream, cancellationToken))
         {
             return;
         }
 
-        string text = Encoding.UTF8.GetString(bytes);
-        IReadOnlyList<SecretLeakFinding> fileHits = ScanContent(relPath, text, knownSecretValues);
-        findings.AddRange(fileHits);
+        stream.Position = 0;
+        using StreamReader reader = new(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+
+        int lineNumber = 0;
+        while (await reader.ReadLineAsync(cancellationToken) is string line)
+        {
+            lineNumber++;
+            ScanLine(relPath, lineNumber, line, knownSecretValues, findings);
+        }
     }
 
-    private static bool IsLikelyBinary(byte[] bytes)
+    private static void ScanLine(
+        string relativePath,
+        int lineNumber,
+        string line,
+        IReadOnlyList<string>? knownSecretValues,
+        List<SecretLeakFinding> findings)
     {
-        int checkLen = Math.Min(bytes.Length, 4096);
-        for (int index = 0; index < checkLen; index++)
+        if (string.IsNullOrWhiteSpace(line))
         {
-            if (bytes[index] == 0)
+            return;
+        }
+
+        if (knownSecretValues is not null)
+        {
+            foreach (string knownValue in knownSecretValues)
             {
-                return true;
+                if (knownValue.Length >= MIN_KNOWN_SECRET_LENGTH
+                    && line.Contains(knownValue, StringComparison.Ordinal))
+                {
+                    findings.Add(new SecretLeakFinding
+                    {
+                        RelativePath = relativePath,
+                        LineNumber = lineNumber,
+                        RuleName = "KnownProjectSecretMatch",
+                        MaskedPreview = MaskSecret(knownValue),
+                    });
+                }
             }
         }
 
-        return false;
+        foreach ((string ruleName, Regex regex) in BuiltInRules)
+        {
+            Match match = regex.Match(line);
+            if (!match.Success)
+            {
+                continue;
+            }
+
+            string matchedToken = match.Groups.Count > 1 && match.Groups[1].Success
+                ? match.Groups[1].Value
+                : match.Value;
+
+            findings.Add(new SecretLeakFinding
+            {
+                RelativePath = relativePath,
+                LineNumber = lineNumber,
+                RuleName = ruleName,
+                MaskedPreview = MaskSecret(matchedToken),
+            });
+        }
+    }
+
+    private static async Task<bool> IsLikelyBinaryStreamAsync(FileStream stream, CancellationToken cancellationToken)
+    {
+        byte[] probe = ArrayPool<byte>.Shared.Rent(BINARY_PROBE_BYTES);
+        try
+        {
+            int read = await stream.ReadAsync(probe.AsMemory(0, BINARY_PROBE_BYTES), cancellationToken);
+            return probe.AsSpan(0, read).IndexOf((byte)0) >= 0;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(probe, clearArray: false);
+        }
     }
 
     private static string MaskSecret(string raw)

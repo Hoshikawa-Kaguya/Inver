@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Security.Cryptography;
 using System.Text;
 using Inver.Core.Domain;
@@ -12,13 +13,14 @@ public static class VaultKeyService
 {
     private const int SALT_BYTE_LENGTH = 16;
     private const int RECOVERY_KEY_GROUP_SIZE = 4;
+    private const int RECOVERY_KEY_HEX_LENGTH = SecretEnvelope.VDK_BYTE_LENGTH * 2;
 
     /// <summary>
     /// 为基准库生成全新库数据密钥（VDK）与应急恢复密钥，并使用主口令封装写入 <see cref="VaultMeta"/>。
     /// </summary>
     /// <param name="existingMeta">现有的基准库元信息（沿用其 VaultId 与创建时间）。</param>
     /// <param name="masterPassphrase">用户设定的主口令。</param>
-    /// <param name="kdfOverride">可选的 Argon2id 参数覆盖（主要用于测试加速或高强度定制）。</param>
+    /// <param name="kdfOverride">可选的 Argon2id 参数覆盖。</param>
     /// <returns>包含更新后元信息、原始 VDK 与一次性应急恢复密钥的结果。</returns>
     public static VaultKeyCreationResult InitializeEncryption(
         VaultMeta existingMeta,
@@ -32,9 +34,13 @@ public static class VaultKeyService
             ? $"vault-{Guid.NewGuid():N}"[..14]
             : existingMeta.VaultId;
 
-        byte[] vdk = RandomNumberGenerator.GetBytes(SecretEnvelope.VDK_BYTE_LENGTH);
-        byte[] recoveryKeyBytes = RandomNumberGenerator.GetBytes(SecretEnvelope.VDK_BYTE_LENGTH);
-        byte[] salt = RandomNumberGenerator.GetBytes(SALT_BYTE_LENGTH);
+        byte[] vdk = new byte[SecretEnvelope.VDK_BYTE_LENGTH];
+        RandomNumberGenerator.Fill(vdk);
+
+        Span<byte> recoveryKeyBytes = stackalloc byte[SecretEnvelope.VDK_BYTE_LENGTH];
+        Span<byte> salt = stackalloc byte[SALT_BYTE_LENGTH];
+        RandomNumberGenerator.Fill(recoveryKeyBytes);
+        RandomNumberGenerator.Fill(salt);
 
         KdfParameters kdf = new()
         {
@@ -76,6 +82,7 @@ public static class VaultKeyService
         {
             CryptographicOperations.ZeroMemory(kek);
             CryptographicOperations.ZeroMemory(recoveryKeyBytes);
+            CryptographicOperations.ZeroMemory(salt);
         }
     }
 
@@ -97,12 +104,15 @@ public static class VaultKeyService
         }
 
         byte[] kek = DeriveKek(masterPassphrase, meta.Kdf);
+        byte[] vdk = new byte[SecretEnvelope.VDK_BYTE_LENGTH];
         try
         {
-            return SecretEnvelope.UnwrapKeyFromBase64(kek, BuildPassphraseAad(meta.VaultId), meta.WrappedVdk);
+            SecretEnvelope.UnwrapKeyFromBase64(kek, BuildPassphraseAad(meta.VaultId), meta.WrappedVdk, vdk);
+            return vdk;
         }
         catch (CryptographicException ex)
         {
+            CryptographicOperations.ZeroMemory(vdk);
             throw new CryptographicException("主口令不正确或密钥头校验失败。", ex);
         }
         finally
@@ -127,16 +137,22 @@ public static class VaultKeyService
             throw new InvalidOperationException("当前基准库未配置应急恢复密钥头。");
         }
 
-        byte[] recoveryKeyBytes = ParseRecoveryKey(recoveryKey);
+        Span<byte> recoveryKeyBytes = stackalloc byte[SecretEnvelope.VDK_BYTE_LENGTH];
+        ParseRecoveryKeyInto(recoveryKey, recoveryKeyBytes);
+
+        byte[] vdk = new byte[SecretEnvelope.VDK_BYTE_LENGTH];
         try
         {
-            return SecretEnvelope.UnwrapKeyFromBase64(
+            SecretEnvelope.UnwrapKeyFromBase64(
                 recoveryKeyBytes,
                 BuildRecoveryAad(meta.VaultId),
-                meta.RecoveryWrappedVdk);
+                meta.RecoveryWrappedVdk,
+                vdk);
+            return vdk;
         }
         catch (CryptographicException ex)
         {
+            CryptographicOperations.ZeroMemory(vdk);
             throw new CryptographicException("应急恢复密钥不正确或密钥头校验失败。", ex);
         }
         finally
@@ -158,7 +174,9 @@ public static class VaultKeyService
         EnsureEncryptionEnabled(meta);
         ValidatePassphrase(newPassphrase);
 
-        byte[] newSalt = RandomNumberGenerator.GetBytes(SALT_BYTE_LENGTH);
+        Span<byte> newSalt = stackalloc byte[SALT_BYTE_LENGTH];
+        RandomNumberGenerator.Fill(newSalt);
+
         KdfParameters newKdf = new()
         {
             Algorithm = meta.Kdf?.Algorithm ?? KdfParameters.DEFAULT_ALGORITHM,
@@ -167,6 +185,7 @@ public static class VaultKeyService
             Parallelism = meta.Kdf?.Parallelism ?? KdfParameters.DEFAULT_PARALLELISM,
             SaltBase64 = Convert.ToBase64String(newSalt),
         };
+        CryptographicOperations.ZeroMemory(newSalt);
 
         byte[] newKek = DeriveKek(newPassphrase, newKdf);
         try
@@ -191,6 +210,7 @@ public static class VaultKeyService
 
     private static byte[] DeriveKek(string passphrase, KdfParameters kdf)
     {
+        // Konscious.Security.Cryptography.Argon2 构造参数与 Salt 仅接受 byte[]，使用后立即在 finally 清零。
         byte[] passwordBytes = Encoding.UTF8.GetBytes(passphrase);
         byte[] saltBytes = Convert.FromBase64String(kdf.SaltBase64);
 
@@ -208,51 +228,75 @@ public static class VaultKeyService
         finally
         {
             CryptographicOperations.ZeroMemory(passwordBytes);
+            CryptographicOperations.ZeroMemory(saltBytes);
         }
     }
 
     private static string FormatRecoveryKey(ReadOnlySpan<byte> keyBytes)
     {
-        string hex = Convert.ToHexString(keyBytes);
-        List<string> groups = new(hex.Length / RECOVERY_KEY_GROUP_SIZE);
-        for (int index = 0; index < hex.Length; index += RECOVERY_KEY_GROUP_SIZE)
+        Span<char> hexChars = stackalloc char[RECOVERY_KEY_HEX_LENGTH];
+        _ = Convert.TryToHexString(keyBytes, hexChars, out _);
+
+        int separatorCount = (RECOVERY_KEY_HEX_LENGTH / RECOVERY_KEY_GROUP_SIZE) - 1;
+        Span<char> formatted = stackalloc char[RECOVERY_KEY_HEX_LENGTH + separatorCount];
+        int dst = 0;
+
+        for (int index = 0; index < RECOVERY_KEY_HEX_LENGTH; index++)
         {
-            int length = Math.Min(RECOVERY_KEY_GROUP_SIZE, hex.Length - index);
-            groups.Add(hex.Substring(index, length));
+            if (index > 0 && index % RECOVERY_KEY_GROUP_SIZE == 0)
+            {
+                formatted[dst++] = '-';
+            }
+
+            formatted[dst++] = hexChars[index];
         }
 
-        return string.Join('-', groups);
+        string result = new(formatted);
+        hexChars.Clear();
+        formatted.Clear();
+        return result;
     }
 
-    private static byte[] ParseRecoveryKey(string formattedKey)
+    private static void ParseRecoveryKeyInto(string formattedKey, Span<byte> destination)
     {
         if (string.IsNullOrWhiteSpace(formattedKey))
         {
             throw new ArgumentException("应急恢复密钥不能为空。", nameof(formattedKey));
         }
 
-        StringBuilder cleaned = new(formattedKey.Length);
-        foreach (char ch in formattedKey)
-        {
-            if (ch != '-' && !char.IsWhiteSpace(ch))
-            {
-                cleaned.Append(ch);
-            }
-        }
-
+        Span<char> hexBuffer = stackalloc char[RECOVERY_KEY_HEX_LENGTH];
+        int hexLength = 0;
         try
         {
-            byte[] decoded = Convert.FromHexString(cleaned.ToString());
-            if (decoded.Length != SecretEnvelope.VDK_BYTE_LENGTH)
+            foreach (char ch in formattedKey)
+            {
+                if (ch == '-' || char.IsWhiteSpace(ch))
+                {
+                    continue;
+                }
+
+                if (hexLength >= RECOVERY_KEY_HEX_LENGTH)
+                {
+                    throw new CryptographicException("应急恢复密钥长度无效。");
+                }
+
+                hexBuffer[hexLength++] = ch;
+            }
+
+            if (hexLength != RECOVERY_KEY_HEX_LENGTH)
             {
                 throw new CryptographicException("应急恢复密钥长度无效。");
             }
 
-            return decoded;
+            OperationStatus status = Convert.FromHexString(hexBuffer, destination, out _, out int bytesWritten);
+            if (status != OperationStatus.Done || bytesWritten != SecretEnvelope.VDK_BYTE_LENGTH)
+            {
+                throw new CryptographicException("应急恢复密钥格式无效。");
+            }
         }
-        catch (FormatException ex)
+        finally
         {
-            throw new CryptographicException("应急恢复密钥格式无效。", ex);
+            hexBuffer.Clear();
         }
     }
 

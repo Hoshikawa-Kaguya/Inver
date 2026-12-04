@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
@@ -5,7 +6,7 @@ using System.Text;
 namespace Inver.Security;
 
 /// <summary>
-/// 逐文件端到端加密信封编解码器，采用 AES-256-GCM 并绑定工程与路径关联数据（AAD）。
+/// 逐文件端到端加密信封编解码器，采用 AES-256-GCM 并绑定工程与路径关联数据（AAD），核心路径基于 Span 零多余堆分配。
 /// </summary>
 public static class SecretEnvelope
 {
@@ -37,14 +38,73 @@ public static class SecretEnvelope
     private const int MAGIC_BYTE_LENGTH = 6;
     private const int VERSION_BYTE_LENGTH = 2;
     private const int HEADER_BYTE_LENGTH = MAGIC_BYTE_LENGTH + VERSION_BYTE_LENGTH + NONCE_BYTE_LENGTH + TAG_BYTE_LENGTH;
-    private static readonly byte[] MagicBytes = Encoding.ASCII.GetBytes("INVSEC");
+    private const int STACK_AAD_BUFFER_LIMIT = 512;
+
+    private static ReadOnlySpan<byte> MagicBytes => "INVSEC"u8;
 
     /// <summary>
-    /// 使用库数据密钥与工程路径关联数据加密单份凭据明文，输出自描述 <c>.invsec</c> 信封字节。
+    /// 计算给定明文长度加密为完整 <c>.invsec</c> 信封后的精确字节长度。
+    /// </summary>
+    /// <param name="plaintextLength">明文字节数。</param>
+    /// <returns>完整密文信封字节数。</returns>
+    public static int GetEncryptedLength(int plaintextLength)
+    {
+        if (plaintextLength < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(plaintextLength), plaintextLength, "明文长度不能为负数。");
+        }
+
+        return checked(HEADER_BYTE_LENGTH + plaintextLength);
+    }
+
+    /// <summary>
+    /// 计算给定完整 <c>.invsec</c> 信封字节数对应的明文字节长度。
+    /// </summary>
+    /// <param name="envelopeLength">信封总字节数。</param>
+    /// <returns>解密后的明文字节数。</returns>
+    public static int GetDecryptedLength(int envelopeLength)
+    {
+        if (envelopeLength < HEADER_BYTE_LENGTH)
+        {
+            throw new CryptographicException("密文信封长度不足，数据已损坏或格式无效。");
+        }
+
+        return envelopeLength - HEADER_BYTE_LENGTH;
+    }
+
+    /// <summary>
+    /// 零堆分配重载：将明文直接加密并写入调用方提供的目标缓冲区（长度至少为 <see cref="GetEncryptedLength"/>）。
     /// </summary>
     /// <param name="vdk">32 字节库数据密钥。</param>
     /// <param name="projectId">受管工程 ID（参与 AAD 防跨工程密文替换）。</param>
     /// <param name="secretRelPath">凭据规范化相对路径（参与 AAD 防路径篡改）。</param>
+    /// <param name="plaintext">原始明文只读切片。</param>
+    /// <param name="destination">目标信封写入缓冲区。</param>
+    /// <returns>实际写入的信封总字节数。</returns>
+    public static int Encrypt(
+        ReadOnlySpan<byte> vdk,
+        string projectId,
+        string secretRelPath,
+        ReadOnlySpan<byte> plaintext,
+        Span<byte> destination)
+    {
+        ValidateKeyLength(vdk);
+        int requiredLength = GetEncryptedLength(plaintext.Length);
+        if (destination.Length < requiredLength)
+        {
+            throw new ArgumentException($"目标缓冲区长度不足，至少需要 {requiredLength} 字节。", nameof(destination));
+        }
+
+        string aadText = BuildSecretAadString(projectId, secretRelPath);
+        return SealWithAadString(vdk, aadText, plaintext, destination[..requiredLength]);
+    }
+
+    /// <summary>
+    /// 便捷重载：使用库数据密钥与工程路径关联数据加密单份凭据明文，返回完整 <c>.invsec</c> 信封字节数组。
+    /// </summary>
+    /// <param name="vdk">32 字节库数据密钥。</param>
+    /// <param name="projectId">受管工程 ID。</param>
+    /// <param name="secretRelPath">凭据规范化相对路径。</param>
     /// <param name="plaintext">原始明文字节。</param>
     /// <returns>完整信封密文字节数组。</returns>
     public static byte[] Encrypt(
@@ -53,36 +113,63 @@ public static class SecretEnvelope
         string secretRelPath,
         ReadOnlySpan<byte> plaintext)
     {
-        ValidateKeyLength(vdk);
-        byte[] aad = BuildSecretAad(projectId, secretRelPath);
-        return SealWithAad(vdk, aad, plaintext);
+        byte[] output = new byte[GetEncryptedLength(plaintext.Length)];
+        _ = Encrypt(vdk, projectId, secretRelPath, plaintext, output);
+        return output;
     }
 
     /// <summary>
-    /// 解密并认证校验 <c>.invsec</c> 信封字节；若密文、版本或关联数据被篡改将抛出 <see cref="CryptographicException"/>。
+    /// 零堆分配重载：解密并认证校验 <c>.invsec</c> 信封字节，直接写入调用方提供的明文缓冲区。
+    /// </summary>
+    /// <param name="vdk">32 字节库数据密钥。</param>
+    /// <param name="projectId">受管工程 ID。</param>
+    /// <param name="secretRelPath">凭据规范化相对路径。</param>
+    /// <param name="envelopeBytes">完整信封密文切片。</param>
+    /// <param name="destination">目标明文写入缓冲区（长度至少为 <see cref="GetDecryptedLength"/>）。</param>
+    /// <returns>实际写入的明文字节数。</returns>
+    public static int Decrypt(
+        ReadOnlySpan<byte> vdk,
+        string projectId,
+        string secretRelPath,
+        ReadOnlySpan<byte> envelopeBytes,
+        Span<byte> destination)
+    {
+        ValidateKeyLength(vdk);
+        int requiredLength = GetDecryptedLength(envelopeBytes.Length);
+        if (destination.Length < requiredLength)
+        {
+            throw new ArgumentException($"目标明文缓冲区长度不足，至少需要 {requiredLength} 字节。", nameof(destination));
+        }
+
+        string aadText = BuildSecretAadString(projectId, secretRelPath);
+        return OpenWithAadString(vdk, aadText, envelopeBytes, destination[..requiredLength]);
+    }
+
+    /// <summary>
+    /// 便捷重载：解密并认证校验 <c>.invsec</c> 信封字节，返回明文字节数组。
     /// </summary>
     /// <param name="vdk">32 字节库数据密钥。</param>
     /// <param name="projectId">受管工程 ID。</param>
     /// <param name="secretRelPath">凭据规范化相对路径。</param>
     /// <param name="envelopeBytes">完整信封密文字节。</param>
-    /// <returns>认证解密后的原始明文字节。</returns>
+    /// <returns>认证解密后的原始明文字节数组。</returns>
     public static byte[] Decrypt(
         ReadOnlySpan<byte> vdk,
         string projectId,
         string secretRelPath,
         ReadOnlySpan<byte> envelopeBytes)
     {
-        ValidateKeyLength(vdk);
-        byte[] aad = BuildSecretAad(projectId, secretRelPath);
-        return OpenWithAad(vdk, aad, envelopeBytes);
+        byte[] plaintext = new byte[GetDecryptedLength(envelopeBytes.Length)];
+        _ = Decrypt(vdk, projectId, secretRelPath, envelopeBytes, plaintext);
+        return plaintext;
     }
 
     /// <summary>
-    /// 使用包装密钥（KEK 或恢复密钥）将目标密钥材料密封为标准信封并转为 Base64。
+    /// 在栈缓冲区中将 32 字节目标密钥密封为标准信封并转为 Base64，零临时密文数组分配。
     /// </summary>
     /// <param name="wrappingKey">32 字节包装密钥。</param>
     /// <param name="aadContext">明确标识密钥用途的关联上下文。</param>
-    /// <param name="targetKey">待包装密钥字节。</param>
+    /// <param name="targetKey">待包装密钥字节（32 字节）。</param>
     /// <returns>Base64 编码的加密信封。</returns>
     internal static string WrapKeyToBase64(
         ReadOnlySpan<byte> wrappingKey,
@@ -90,53 +177,134 @@ public static class SecretEnvelope
         ReadOnlySpan<byte> targetKey)
     {
         ValidateKeyLength(wrappingKey);
-        byte[] aad = Encoding.UTF8.GetBytes(aadContext);
-        byte[] sealedBytes = SealWithAad(wrappingKey, aad, targetKey);
-        return Convert.ToBase64String(sealedBytes);
+        ValidateKeyLength(targetKey);
+
+        Span<byte> sealedBuffer = stackalloc byte[HEADER_BYTE_LENGTH + VDK_BYTE_LENGTH];
+        try
+        {
+            int written = SealWithAadString(wrappingKey, aadContext, targetKey, sealedBuffer);
+            return Convert.ToBase64String(sealedBuffer[..written]);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(sealedBuffer);
+        }
     }
 
     /// <summary>
-    /// 使用包装密钥解封 Base64 编码的密钥信封。
+    /// 使用栈缓冲区解码 Base64 密钥信封并直接解封至目标切片。
     /// </summary>
     /// <param name="wrappingKey">32 字节包装密钥。</param>
     /// <param name="aadContext">加密时使用的相同关联上下文。</param>
     /// <param name="wrappedBase64">Base64 密文信封。</param>
-    /// <returns>解封得到的原始密钥字节。</returns>
-    internal static byte[] UnwrapKeyFromBase64(
+    /// <param name="destination">32 字节目标密钥切片。</param>
+    internal static void UnwrapKeyFromBase64(
         ReadOnlySpan<byte> wrappingKey,
         string aadContext,
-        string wrappedBase64)
+        string wrappedBase64,
+        Span<byte> destination)
     {
         ValidateKeyLength(wrappingKey);
-        byte[] envelopeBytes = Convert.FromBase64String(wrappedBase64);
-        byte[] aad = Encoding.UTF8.GetBytes(aadContext);
-        return OpenWithAad(wrappingKey, aad, envelopeBytes);
+        if (destination.Length != VDK_BYTE_LENGTH)
+        {
+            throw new ArgumentException($"解封目标缓冲区必须为 {VDK_BYTE_LENGTH} 字节。", nameof(destination));
+        }
+
+        Span<byte> envelopeBuffer = stackalloc byte[HEADER_BYTE_LENGTH + VDK_BYTE_LENGTH];
+        try
+        {
+            if (!Convert.TryFromBase64String(wrappedBase64, envelopeBuffer, out int decodedBytes)
+                || decodedBytes != HEADER_BYTE_LENGTH + VDK_BYTE_LENGTH)
+            {
+                throw new CryptographicException("密钥信封 Base64 格式或长度无效。");
+            }
+
+            _ = OpenWithAadString(wrappingKey, aadContext, envelopeBuffer[..decodedBytes], destination);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(envelopeBuffer);
+        }
     }
 
-    private static byte[] SealWithAad(
+    private static int SealWithAadString(
+        ReadOnlySpan<byte> key,
+        string aadText,
+        ReadOnlySpan<byte> plaintext,
+        Span<byte> destination)
+    {
+        int maxAadBytes = Encoding.UTF8.GetMaxByteCount(aadText.Length);
+        byte[]? rentedAad = null;
+        Span<byte> aadBuffer = maxAadBytes <= STACK_AAD_BUFFER_LIMIT
+            ? stackalloc byte[STACK_AAD_BUFFER_LIMIT]
+            : (rentedAad = ArrayPool<byte>.Shared.Rent(maxAadBytes));
+
+        try
+        {
+            int aadLen = Encoding.UTF8.GetBytes(aadText, aadBuffer);
+            SealCore(key, aadBuffer[..aadLen], plaintext, destination);
+            return HEADER_BYTE_LENGTH + plaintext.Length;
+        }
+        finally
+        {
+            if (rentedAad is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rentedAad, clearArray: false);
+            }
+        }
+    }
+
+    private static int OpenWithAadString(
+        ReadOnlySpan<byte> key,
+        string aadText,
+        ReadOnlySpan<byte> envelopeBytes,
+        Span<byte> destination)
+    {
+        int maxAadBytes = Encoding.UTF8.GetMaxByteCount(aadText.Length);
+        byte[]? rentedAad = null;
+        Span<byte> aadBuffer = maxAadBytes <= STACK_AAD_BUFFER_LIMIT
+            ? stackalloc byte[STACK_AAD_BUFFER_LIMIT]
+            : (rentedAad = ArrayPool<byte>.Shared.Rent(maxAadBytes));
+
+        try
+        {
+            int aadLen = Encoding.UTF8.GetBytes(aadText, aadBuffer);
+            OpenCore(key, aadBuffer[..aadLen], envelopeBytes, destination);
+            return envelopeBytes.Length - HEADER_BYTE_LENGTH;
+        }
+        finally
+        {
+            if (rentedAad is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rentedAad, clearArray: false);
+            }
+        }
+    }
+
+    private static void SealCore(
         ReadOnlySpan<byte> key,
         ReadOnlySpan<byte> aad,
-        ReadOnlySpan<byte> plaintext)
+        ReadOnlySpan<byte> plaintext,
+        Span<byte> destination)
     {
-        byte[] output = new byte[HEADER_BYTE_LENGTH + plaintext.Length];
-        MagicBytes.CopyTo(output, 0);
-        BinaryPrimitives.WriteUInt16LittleEndian(output.AsSpan(MAGIC_BYTE_LENGTH, VERSION_BYTE_LENGTH), CURRENT_VERSION);
+        MagicBytes.CopyTo(destination);
+        BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(MAGIC_BYTE_LENGTH, VERSION_BYTE_LENGTH), CURRENT_VERSION);
 
-        Span<byte> nonce = output.AsSpan(MAGIC_BYTE_LENGTH + VERSION_BYTE_LENGTH, NONCE_BYTE_LENGTH);
+        Span<byte> nonce = destination.Slice(MAGIC_BYTE_LENGTH + VERSION_BYTE_LENGTH, NONCE_BYTE_LENGTH);
         RandomNumberGenerator.Fill(nonce);
 
-        Span<byte> tag = output.AsSpan(MAGIC_BYTE_LENGTH + VERSION_BYTE_LENGTH + NONCE_BYTE_LENGTH, TAG_BYTE_LENGTH);
-        Span<byte> ciphertext = output.AsSpan(HEADER_BYTE_LENGTH, plaintext.Length);
+        Span<byte> tag = destination.Slice(MAGIC_BYTE_LENGTH + VERSION_BYTE_LENGTH + NONCE_BYTE_LENGTH, TAG_BYTE_LENGTH);
+        Span<byte> ciphertext = destination.Slice(HEADER_BYTE_LENGTH, plaintext.Length);
 
         using AesGcm aes = new(key, TAG_BYTE_LENGTH);
         aes.Encrypt(nonce, plaintext, ciphertext, tag, aad);
-        return output;
     }
 
-    private static byte[] OpenWithAad(
+    private static void OpenCore(
         ReadOnlySpan<byte> key,
         ReadOnlySpan<byte> aad,
-        ReadOnlySpan<byte> envelopeBytes)
+        ReadOnlySpan<byte> envelopeBytes,
+        Span<byte> destination)
     {
         if (envelopeBytes.Length < HEADER_BYTE_LENGTH)
         {
@@ -161,13 +329,11 @@ public static class SecretEnvelope
             TAG_BYTE_LENGTH);
         ReadOnlySpan<byte> ciphertext = envelopeBytes[HEADER_BYTE_LENGTH..];
 
-        byte[] plaintext = new byte[ciphertext.Length];
         using AesGcm aes = new(key, TAG_BYTE_LENGTH);
-        aes.Decrypt(nonce, ciphertext, tag, plaintext, aad);
-        return plaintext;
+        aes.Decrypt(nonce, ciphertext, tag, destination[..ciphertext.Length], aad);
     }
 
-    private static byte[] BuildSecretAad(string projectId, string secretRelPath)
+    private static string BuildSecretAadString(string projectId, string secretRelPath)
     {
         if (string.IsNullOrWhiteSpace(projectId))
         {
@@ -180,7 +346,7 @@ public static class SecretEnvelope
         }
 
         string normalizedRel = secretRelPath.Trim().Replace('\\', '/').ToLowerInvariant();
-        return Encoding.UTF8.GetBytes($"inver:v{CURRENT_VERSION}:{projectId.Trim().ToLowerInvariant()}:{normalizedRel}");
+        return $"inver:v{CURRENT_VERSION}:{projectId.Trim().ToLowerInvariant()}:{normalizedRel}";
     }
 
     private static void ValidateKeyLength(ReadOnlySpan<byte> key)

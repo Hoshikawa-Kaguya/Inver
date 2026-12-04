@@ -49,6 +49,22 @@ public sealed class SecretEnvelopeAndKeyServiceTests : IDisposable
     }
 
     [Fact]
+    public void SecretEnvelope_SpanOverloads_SupportEmptyPayloadAndLongPooledAad()
+    {
+        Span<byte> vdk = stackalloc byte[SecretEnvelope.VDK_BYTE_LENGTH];
+        RandomNumberGenerator.Fill(vdk);
+
+        // 空明文与超长 AAD（超过 512B 栈上限，覆盖 ArrayPool 租借路径）
+        string longRelPath = new string('a', 600) + "/secret.key";
+        Span<byte> emptyCipher = stackalloc byte[SecretEnvelope.GetEncryptedLength(0)];
+        int encryptedLen = SecretEnvelope.Encrypt(vdk, "proj-long", longRelPath, ReadOnlySpan<byte>.Empty, emptyCipher);
+        Assert.Equal(emptyCipher.Length, encryptedLen);
+
+        int decryptedLen = SecretEnvelope.Decrypt(vdk, "proj-long", longRelPath, emptyCipher, Span<byte>.Empty);
+        Assert.Equal(0, decryptedLen);
+    }
+
+    [Fact]
     public void VaultKeyService_SupportsUnlockByPassphrase_RecoveryKey_And_PassphraseRotationWithoutReencryptingSecrets()
     {
         VaultMeta initial = new()

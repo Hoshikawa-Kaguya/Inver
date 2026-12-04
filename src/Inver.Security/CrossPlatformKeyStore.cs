@@ -499,8 +499,11 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
             }
             finally
             {
-                byte[] zeros = new byte[vdk.Length];
-                Marshal.Copy(zeros, 0, blobPtr, zeros.Length);
+                for (int offset = 0; offset < vdk.Length; offset++)
+                {
+                    Marshal.WriteByte(blobPtr, offset, 0);
+                }
+
                 Marshal.FreeHGlobal(blobPtr);
             }
         }

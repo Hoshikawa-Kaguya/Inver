@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Security.Cryptography;
 using System.Text;
 using Inver.Core.Domain;
@@ -7,11 +8,12 @@ using Inver.Core.Security;
 namespace Inver.Security;
 
 /// <summary>
-/// 管理单个受管工程的加密凭据密文（<c>secrets/*.invsec</c>）与本机隔离明文区（<c>secrets-plain/</c>）。
+/// 管理单个受管工程的加密凭据密文（<c>secrets/*.invsec</c>）与本机隔离明文区（<c>secrets-plain/</c>），全程复用池化缓冲避免大块临时数组分配。
 /// </summary>
 public sealed class ProjectSecretManager : IProjectSecretSyncHook
 {
     private const int MIN_KNOWN_SECRET_MATCH_LENGTH = 8;
+    private const long MAX_KNOWN_SECRET_TEXT_BYTES = 256L * 1024L;
 
     private readonly Func<CancellationToken, Task<VaultMeta>> _metaLoader;
     private readonly IVaultKeyStore _keyStore;
@@ -31,12 +33,12 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
     }
 
     /// <summary>
-    /// 添加或更新单份工程凭据：加密落盘至 <c>secrets/</c>，同时在受限权限的本机 <c>secrets-plain/</c> 写出明文。
+    /// 添加或更新单份工程凭据：通过池化缓冲区加密落盘至 <c>secrets/</c>，同时直接写出本机隔离明文区并收紧权限。
     /// </summary>
     /// <param name="worktreePath">工程上下文工作树根目录。</param>
     /// <param name="projectId">受管工程 ID。</param>
     /// <param name="secretRelPath">凭据相对名（如 <c>gemini_api_key.txt</c> 或 <c>deploy/token.json</c>）。</param>
-    /// <param name="plaintext">明文字节。</param>
+    /// <param name="plaintext">明文只读内存切片。</param>
     /// <param name="vdk">已解锁的 32 字节库数据密钥。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <returns>生成的凭据描述对象。</returns>
@@ -49,16 +51,31 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
         CancellationToken cancellationToken = default)
     {
         string normalizedName = NormalizeSecretRelativePath(secretRelPath);
-        byte[] sealedBytes = SecretEnvelope.Encrypt(vdk.Span, projectId, normalizedName, plaintext.Span);
-
         string cipherPath = ResolveCipherPath(worktreePath, normalizedName);
         string plainPath = ResolvePlainPath(worktreePath, normalizedName);
 
-        EnsureParentDirectory(cipherPath, restrictPermissions: false);
-        await File.WriteAllBytesAsync(cipherPath, sealedBytes, cancellationToken);
+        int cipherLength = SecretEnvelope.GetEncryptedLength(plaintext.Length);
+        byte[] cipherBuffer = ArrayPool<byte>.Shared.Rent(cipherLength);
+        try
+        {
+            int written = SecretEnvelope.Encrypt(
+                vdk.Span,
+                projectId,
+                normalizedName,
+                plaintext.Span,
+                cipherBuffer.AsSpan(0, cipherLength));
+
+            EnsureParentDirectory(cipherPath, restrictPermissions: false);
+            await WriteMemoryToFileAsync(cipherPath, cipherBuffer.AsMemory(0, written), cancellationToken);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(cipherBuffer.AsSpan(0, cipherLength));
+            ArrayPool<byte>.Shared.Return(cipherBuffer, clearArray: false);
+        }
 
         EnsureParentDirectory(plainPath, restrictPermissions: true);
-        await File.WriteAllBytesAsync(plainPath, plaintext.ToArray(), cancellationToken);
+        await WriteMemoryToFileAsync(plainPath, plaintext, cancellationToken);
         RestrictPlainFilePermissions(plainPath);
 
         FileInfo cipherInfo = new(cipherPath);
@@ -141,7 +158,7 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
     }
 
     /// <summary>
-    /// 使用指定 VDK 将工程 <c>secrets/</c> 下全部密文解密到 <c>secrets-plain/</c>，并清理远端已移除的过期本机明文。
+    /// 使用指定 VDK 复用池化缓冲将工程 <c>secrets/</c> 下全部密文解密到 <c>secrets-plain/</c>，并清理远端已移除的过期本机明文。
     /// </summary>
     /// <param name="worktreePath">工程上下文工作树根目录。</param>
     /// <param name="projectId">受管工程 ID。</param>
@@ -164,16 +181,37 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
         foreach (SecretDescriptor descriptor in descriptors)
         {
             string cipherPath = ContextSpaceLayout.ResolveSafePath(worktreePath, descriptor.CipherRelativePath);
-            byte[] cipherBytes = await File.ReadAllBytesAsync(cipherPath, cancellationToken);
-            byte[] plaintext = SecretEnvelope.Decrypt(vdk.Span, projectId, descriptor.Name, cipherBytes);
+            int cipherLength = checked((int)new FileInfo(cipherPath).Length);
+            int plainLength = SecretEnvelope.GetDecryptedLength(cipherLength);
 
-            EnsureParentDirectory(descriptor.LocalPlaintextPath, restrictPermissions: true);
-            await File.WriteAllBytesAsync(descriptor.LocalPlaintextPath, plaintext, cancellationToken);
-            RestrictPlainFilePermissions(descriptor.LocalPlaintextPath);
+            byte[] cipherBuffer = ArrayPool<byte>.Shared.Rent(cipherLength);
+            byte[] plainBuffer = ArrayPool<byte>.Shared.Rent(Math.Max(1, plainLength));
+            try
+            {
+                await ReadExactFromFileAsync(cipherPath, cipherBuffer.AsMemory(0, cipherLength), cancellationToken);
+                int written = SecretEnvelope.Decrypt(
+                    vdk.Span,
+                    projectId,
+                    descriptor.Name,
+                    cipherBuffer.AsSpan(0, cipherLength),
+                    plainBuffer.AsSpan(0, plainLength));
 
-            CryptographicOperations.ZeroMemory(plaintext);
-            validPlainPaths.Add(Path.GetFullPath(descriptor.LocalPlaintextPath));
-            count++;
+                EnsureParentDirectory(descriptor.LocalPlaintextPath, restrictPermissions: true);
+                await WriteMemoryToFileAsync(
+                    descriptor.LocalPlaintextPath,
+                    plainBuffer.AsMemory(0, written),
+                    cancellationToken);
+                RestrictPlainFilePermissions(descriptor.LocalPlaintextPath);
+
+                validPlainPaths.Add(Path.GetFullPath(descriptor.LocalPlaintextPath));
+                count++;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(plainBuffer.AsSpan(0, plainLength));
+                ArrayPool<byte>.Shared.Return(plainBuffer, clearArray: false);
+                ArrayPool<byte>.Shared.Return(cipherBuffer, clearArray: false);
+            }
         }
 
         // 清理已从密文库中删除的残留本机明文文件，保持双侧一致。
@@ -292,19 +330,15 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
         foreach (string filePath in Directory.EnumerateFiles(plainRoot, "*", SearchOption.AllDirectories))
         {
             FileInfo info = new(filePath);
-            if (info.Length == 0 || info.Length > 256 * 1024)
+            if (info.Length == 0 || info.Length > MAX_KNOWN_SECRET_TEXT_BYTES)
             {
                 continue;
             }
 
-            string text = await File.ReadAllTextAsync(filePath, Encoding.UTF8, cancellationToken);
-            string trimmedFull = text.Trim();
-            if (trimmedFull.Length >= MIN_KNOWN_SECRET_MATCH_LENGTH)
-            {
-                values.Add(trimmedFull);
-            }
+            await using FileStream stream = new(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using StreamReader reader = new(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
 
-            foreach (string rawLine in text.Split('\n'))
+            while (await reader.ReadLineAsync(cancellationToken) is string rawLine)
             {
                 string line = rawLine.Trim();
                 if (line.Length < MIN_KNOWN_SECRET_MATCH_LENGTH || line.StartsWith('#'))
@@ -327,6 +361,36 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
         }
 
         return [.. values];
+    }
+
+    private static async Task WriteMemoryToFileAsync(
+        string filePath,
+        ReadOnlyMemory<byte> data,
+        CancellationToken cancellationToken)
+    {
+        await using FileStream stream = new(
+            filePath,
+            FileMode.Create,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: 4096,
+            useAsync: true);
+        await stream.WriteAsync(data, cancellationToken);
+    }
+
+    private static async Task ReadExactFromFileAsync(
+        string filePath,
+        Memory<byte> destination,
+        CancellationToken cancellationToken)
+    {
+        await using FileStream stream = new(
+            filePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 4096,
+            useAsync: true);
+        await stream.ReadExactlyAsync(destination, cancellationToken);
     }
 
     private static string NormalizeSecretRelativePath(string secretRelPath)
@@ -383,7 +447,6 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
         }
         else if (OperatingSystem.IsWindows())
         {
-            // 排除 Windows 搜索索引，防止本机明文隔离区被系统检索缓存。
             FileAttributes current = File.GetAttributes(directoryPath);
             File.SetAttributes(directoryPath, current | FileAttributes.NotContentIndexed);
         }
