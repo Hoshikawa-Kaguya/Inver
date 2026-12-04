@@ -47,17 +47,19 @@ public sealed class SyncCommands
 
         foreach (string arg in args)
         {
-            if (arg == "--skip-code")
+            switch (arg)
             {
-                skipCodePull = true;
-            }
-            else if (arg.StartsWith('-'))
-            {
-                throw new ArgumentException($"pull 不支持参数: {arg}");
-            }
-            else
-            {
-                target = arg;
+                case "--skip-code":
+                    skipCodePull = true;
+                    break;
+                default:
+                    if (arg.StartsWith('-'))
+                    {
+                        throw new ArgumentException($"pull 不支持参数: {arg}");
+                    }
+
+                    target = arg;
+                    break;
             }
         }
 

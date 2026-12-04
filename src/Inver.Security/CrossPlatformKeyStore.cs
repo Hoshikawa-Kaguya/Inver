@@ -5,7 +5,7 @@ using System.Text;
 namespace Inver.Security;
 
 /// <summary>
-/// 跨平台基准库密钥存储实现：优先使用操作系统原生密钥链，并在无头环境提供受限权限文件退路。
+/// 跨平台基准库密钥存储实现：在构造期解析平台原生密钥链后端，并在无头环境提供受限权限文件退路。
 /// </summary>
 public sealed class CrossPlatformKeyStore : IVaultKeyStore
 {
@@ -18,9 +18,8 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
     private const string SERVICE_NAME = "InverVaultKey";
     private const string FALLBACK_KEY_FILE_NAME = ".vdk.key";
 
-    private readonly string _vaultRoot;
-    private readonly bool _allowHeadlessFileFallback;
-    private readonly bool _forceFileFallback;
+    private readonly IKeyStoreBackend _primaryBackend;
+    private readonly FallbackFileBackend? _fallbackBackend;
 
     /// <summary>
     /// 初始化跨平台密钥存储。
@@ -38,113 +37,35 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
             throw new ArgumentException("基准库根目录不能为空。", nameof(vaultRoot));
         }
 
-        _vaultRoot = Path.GetFullPath(vaultRoot);
-        _allowHeadlessFileFallback = allowHeadlessFileFallback;
-        _forceFileFallback = forceFileFallback;
+        string normalizedVaultRoot = Path.GetFullPath(vaultRoot);
+        FallbackFileBackend? fileBackend = allowHeadlessFileFallback || forceFileFallback
+            ? new FallbackFileBackend(normalizedVaultRoot)
+            : null;
+
+        IKeyStoreBackend? osBackend = forceFileFallback ? null : TryCreateOsKeyringBackend();
+        _primaryBackend = osBackend ?? (IKeyStoreBackend?)fileBackend ?? new UnavailableKeyringBackend();
+        _fallbackBackend = osBackend is not null ? fileBackend : null;
     }
 
     /// <inheritdoc />
-    public KeyStoreStatus GetStatus()
-    {
-        if (!_forceFileFallback)
-        {
-            if (OperatingSystem.IsWindows())
-            {
-                return new KeyStoreStatus
-                {
-                    BackendName = "Windows Credential Manager",
-                    IsOsKeyring = true,
-                    IsAvailable = true,
-                    SecurityNote = "原生系统凭据管理器托管（当前用户加密保护）",
-                };
-            }
-
-            if (OperatingSystem.IsMacOS())
-            {
-                return new KeyStoreStatus
-                {
-                    BackendName = "macOS Keychain",
-                    IsOsKeyring = true,
-                    IsAvailable = true,
-                    SecurityNote = "原生系统钥匙串托管",
-                };
-            }
-
-            if (OperatingSystem.IsLinux() && IsLinuxSecretToolAvailable())
-            {
-                return new KeyStoreStatus
-                {
-                    BackendName = "Linux Secret Service (libsecret)",
-                    IsOsKeyring = true,
-                    IsAvailable = true,
-                    SecurityNote = "桌面密钥环托管",
-                };
-            }
-        }
-
-        if (_allowHeadlessFileFallback || _forceFileFallback)
-        {
-            return new KeyStoreStatus
-            {
-                BackendName = "本地受限密钥文件降级",
-                IsOsKeyring = false,
-                IsAvailable = true,
-                SecurityNote = "无桌面密钥链降级模式：仅当前用户可读权限文件（也可通过 INVER_PASSPHRASE 环境变量解锁）",
-            };
-        }
-
-        return new KeyStoreStatus
-        {
-            BackendName = "未启用持久化密钥托管",
-            IsOsKeyring = false,
-            IsAvailable = false,
-            SecurityNote = "请通过 INVER_PASSPHRASE 环境变量或交互输入主口令解锁",
-        };
-    }
+    public KeyStoreStatus GetStatus() => _primaryBackend.Status;
 
     /// <inheritdoc />
     public async Task<byte[]?> TryLoadVdkAsync(string vaultId, CancellationToken cancellationToken = default)
     {
         ValidateVaultId(vaultId);
 
-        if (!_forceFileFallback)
+        byte[]? primary = await _primaryBackend.TryLoadAsync(vaultId, cancellationToken);
+        if (primary is not null || _fallbackBackend is null)
         {
-            if (OperatingSystem.IsWindows())
-            {
-                byte[]? winVdk = WindowsCredentialInterop.Read(BuildTargetName(vaultId));
-                if (winVdk is not null)
-                {
-                    return winVdk;
-                }
-            }
-            else if (OperatingSystem.IsMacOS())
-            {
-                byte[]? macVdk = await ReadFromMacKeychainAsync(vaultId, cancellationToken);
-                if (macVdk is not null)
-                {
-                    return macVdk;
-                }
-            }
-            else if (OperatingSystem.IsLinux() && IsLinuxSecretToolAvailable())
-            {
-                byte[]? linuxVdk = await ReadFromLinuxSecretToolAsync(vaultId, cancellationToken);
-                if (linuxVdk is not null)
-                {
-                    return linuxVdk;
-                }
-            }
+            return primary;
         }
 
-        if (_allowHeadlessFileFallback || _forceFileFallback)
-        {
-            return await ReadFallbackFileAsync(vaultId, cancellationToken);
-        }
-
-        return null;
+        return await _fallbackBackend.TryLoadAsync(vaultId, cancellationToken);
     }
 
     /// <inheritdoc />
-    public async Task SaveVdkAsync(string vaultId, byte[] vdk, CancellationToken cancellationToken = default)
+    public Task SaveVdkAsync(string vaultId, byte[] vdk, CancellationToken cancellationToken = default)
     {
         ValidateVaultId(vaultId);
         ArgumentNullException.ThrowIfNull(vdk);
@@ -153,106 +74,40 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
             throw new ArgumentException($"VDK 长度必须为 {SecretEnvelope.VDK_BYTE_LENGTH} 字节。", nameof(vdk));
         }
 
-        if (!_forceFileFallback)
-        {
-            if (OperatingSystem.IsWindows())
-            {
-                WindowsCredentialInterop.Write(BuildTargetName(vaultId), vdk);
-                return;
-            }
-
-            if (OperatingSystem.IsMacOS())
-            {
-                await WriteToMacKeychainAsync(vaultId, vdk, cancellationToken);
-                return;
-            }
-
-            if (OperatingSystem.IsLinux() && IsLinuxSecretToolAvailable())
-            {
-                await WriteToLinuxSecretToolAsync(vaultId, vdk, cancellationToken);
-                return;
-            }
-        }
-
-        if (_allowHeadlessFileFallback || _forceFileFallback)
-        {
-            await WriteFallbackFileAsync(vaultId, vdk, cancellationToken);
-            return;
-        }
-
-        throw new InvalidOperationException("当前环境无可用操作系统密钥链，且未启用本地受限文件降级。");
+        return _primaryBackend.SaveAsync(vaultId, vdk, cancellationToken);
     }
 
     /// <inheritdoc />
     public async Task DeleteVdkAsync(string vaultId, CancellationToken cancellationToken = default)
     {
         ValidateVaultId(vaultId);
+        await _primaryBackend.DeleteAsync(vaultId, cancellationToken);
 
-        if (!_forceFileFallback)
+        if (_fallbackBackend is not null)
         {
-            if (OperatingSystem.IsWindows())
-            {
-                WindowsCredentialInterop.Delete(BuildTargetName(vaultId));
-            }
-            else if (OperatingSystem.IsMacOS())
-            {
-                await RunToolAsync(
-                    "security",
-                    ["delete-generic-password", "-s", SERVICE_NAME, "-a", vaultId],
-                    standardInput: null,
-                    cancellationToken);
-            }
-            else if (OperatingSystem.IsLinux() && IsLinuxSecretToolAvailable())
-            {
-                await RunToolAsync(
-                    "secret-tool",
-                    ["clear", "service", SERVICE_NAME, "vault", vaultId],
-                    standardInput: null,
-                    cancellationToken);
-            }
-        }
-
-        string fallbackPath = GetFallbackFilePath(vaultId);
-        if (File.Exists(fallbackPath))
-        {
-            File.Delete(fallbackPath);
+            await _fallbackBackend.DeleteAsync(vaultId, cancellationToken);
         }
     }
 
-    private async Task<byte[]?> ReadFallbackFileAsync(string vaultId, CancellationToken cancellationToken)
+    private static IKeyStoreBackend? TryCreateOsKeyringBackend()
     {
-        string path = GetFallbackFilePath(vaultId);
-        if (!File.Exists(path))
+        if (OperatingSystem.IsWindows())
         {
-            return null;
+            return new WindowsKeyringBackend();
         }
 
-        string base64 = (await File.ReadAllTextAsync(path, Encoding.UTF8, cancellationToken)).Trim();
-        if (string.IsNullOrEmpty(base64))
+        if (OperatingSystem.IsMacOS())
         {
-            return null;
+            return new MacKeychainBackend();
         }
 
-        byte[] decoded = Convert.FromBase64String(base64);
-        return decoded.Length == SecretEnvelope.VDK_BYTE_LENGTH ? decoded : null;
+        if (OperatingSystem.IsLinux() && IsLinuxSecretToolAvailable())
+        {
+            return new LinuxSecretToolBackend();
+        }
+
+        return null;
     }
-
-    private async Task WriteFallbackFileAsync(string vaultId, byte[] vdk, CancellationToken cancellationToken)
-    {
-        Directory.CreateDirectory(_vaultRoot);
-        string path = GetFallbackFilePath(vaultId);
-        string base64 = Convert.ToBase64String(vdk) + "\n";
-
-        await File.WriteAllTextAsync(path, base64, new UTF8Encoding(false), cancellationToken);
-        RestrictFilePermissions(path);
-    }
-
-    private string GetFallbackFilePath(string vaultId)
-    {
-        return Path.Combine(_vaultRoot, $"{vaultId}{FALLBACK_KEY_FILE_NAME}");
-    }
-
-    private static string BuildTargetName(string vaultId) => TARGET_PREFIX + vaultId;
 
     private static void ValidateVaultId(string vaultId)
     {
@@ -262,23 +117,9 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
         }
     }
 
-    private static void RestrictFilePermissions(string filePath)
-    {
-        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
-        {
-            File.SetUnixFileMode(filePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-        }
-        else if (OperatingSystem.IsWindows())
-        {
-            FileAttributes current = File.GetAttributes(filePath);
-            File.SetAttributes(filePath, current | FileAttributes.Hidden | FileAttributes.NotContentIndexed);
-        }
-    }
-
     private static bool IsLinuxSecretToolAvailable()
     {
-        bool hasDesktopSession = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS"));
-        if (!hasDesktopSession)
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS")))
         {
             return false;
         }
@@ -289,77 +130,9 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
             return false;
         }
 
-        foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-        {
-            if (File.Exists(Path.Combine(dir.Trim(), "secret-tool")))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static async Task<byte[]?> ReadFromMacKeychainAsync(string vaultId, CancellationToken cancellationToken)
-    {
-        (int exitCode, string stdout) = await RunToolAsync(
-            "security",
-            ["find-generic-password", "-s", SERVICE_NAME, "-a", vaultId, "-w"],
-            standardInput: null,
-            cancellationToken);
-
-        if (exitCode != 0 || string.IsNullOrWhiteSpace(stdout))
-        {
-            return null;
-        }
-
-        byte[] bytes = Convert.FromBase64String(stdout.Trim());
-        return bytes.Length == SecretEnvelope.VDK_BYTE_LENGTH ? bytes : null;
-    }
-
-    private static async Task WriteToMacKeychainAsync(string vaultId, byte[] vdk, CancellationToken cancellationToken)
-    {
-        string base64 = Convert.ToBase64String(vdk);
-        (int exitCode, _) = await RunToolAsync(
-            "security",
-            ["add-generic-password", "-U", "-s", SERVICE_NAME, "-a", vaultId, "-w", base64],
-            standardInput: null,
-            cancellationToken);
-        if (exitCode != 0)
-        {
-            throw new InvalidOperationException($"写入 macOS Keychain 失败（exit={exitCode}）。");
-        }
-    }
-
-    private static async Task<byte[]?> ReadFromLinuxSecretToolAsync(string vaultId, CancellationToken cancellationToken)
-    {
-        (int exitCode, string stdout) = await RunToolAsync(
-            "secret-tool",
-            ["lookup", "service", SERVICE_NAME, "vault", vaultId],
-            standardInput: null,
-            cancellationToken);
-
-        if (exitCode != 0 || string.IsNullOrWhiteSpace(stdout))
-        {
-            return null;
-        }
-
-        byte[] bytes = Convert.FromBase64String(stdout.Trim());
-        return bytes.Length == SecretEnvelope.VDK_BYTE_LENGTH ? bytes : null;
-    }
-
-    private static async Task WriteToLinuxSecretToolAsync(string vaultId, byte[] vdk, CancellationToken cancellationToken)
-    {
-        string base64 = Convert.ToBase64String(vdk);
-        (int exitCode, _) = await RunToolAsync(
-            "secret-tool",
-            ["store", $"--label=Inver Vault {vaultId}", "service", SERVICE_NAME, "vault", vaultId],
-            standardInput: base64,
-            cancellationToken);
-        if (exitCode != 0)
-        {
-            throw new InvalidOperationException($"写入 Linux Secret Service 失败（exit={exitCode}）。");
-        }
+        return pathEnv
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Any(dir => File.Exists(Path.Combine(dir.Trim(), "secret-tool")));
     }
 
     private static async Task<(int ExitCode, string StandardOutput)> RunToolAsync(
@@ -406,6 +179,230 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
         string stdout = await stdoutTask;
         _ = await stderrTask;
         return (process.ExitCode, stdout);
+    }
+
+    private static byte[]? DecodeVdkBase64(string rawBase64)
+    {
+        string trimmed = rawBase64.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            return null;
+        }
+
+        byte[] decoded = Convert.FromBase64String(trimmed);
+        return decoded.Length == SecretEnvelope.VDK_BYTE_LENGTH ? decoded : null;
+    }
+
+    private interface IKeyStoreBackend
+    {
+        KeyStoreStatus Status { get; }
+
+        Task<byte[]?> TryLoadAsync(string vaultId, CancellationToken cancellationToken);
+
+        Task SaveAsync(string vaultId, byte[] vdk, CancellationToken cancellationToken);
+
+        Task DeleteAsync(string vaultId, CancellationToken cancellationToken);
+    }
+
+    private sealed class WindowsKeyringBackend : IKeyStoreBackend
+    {
+        public KeyStoreStatus Status { get; } = new()
+        {
+            BackendName = "Windows Credential Manager",
+            IsOsKeyring = true,
+            IsAvailable = true,
+            SecurityNote = "原生系统凭据管理器托管（当前用户加密保护）",
+        };
+
+        public Task<byte[]?> TryLoadAsync(string vaultId, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(WindowsCredentialInterop.Read(TARGET_PREFIX + vaultId));
+        }
+
+        public Task SaveAsync(string vaultId, byte[] vdk, CancellationToken cancellationToken)
+        {
+            WindowsCredentialInterop.Write(TARGET_PREFIX + vaultId, vdk);
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteAsync(string vaultId, CancellationToken cancellationToken)
+        {
+            WindowsCredentialInterop.Delete(TARGET_PREFIX + vaultId);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class MacKeychainBackend : IKeyStoreBackend
+    {
+        public KeyStoreStatus Status { get; } = new()
+        {
+            BackendName = "macOS Keychain",
+            IsOsKeyring = true,
+            IsAvailable = true,
+            SecurityNote = "原生系统钥匙串托管",
+        };
+
+        public async Task<byte[]?> TryLoadAsync(string vaultId, CancellationToken cancellationToken)
+        {
+            (int exitCode, string stdout) = await RunToolAsync(
+                "security",
+                ["find-generic-password", "-s", SERVICE_NAME, "-a", vaultId, "-w"],
+                standardInput: null,
+                cancellationToken);
+            return exitCode == 0 ? DecodeVdkBase64(stdout) : null;
+        }
+
+        public async Task SaveAsync(string vaultId, byte[] vdk, CancellationToken cancellationToken)
+        {
+            (int exitCode, _) = await RunToolAsync(
+                "security",
+                ["add-generic-password", "-U", "-s", SERVICE_NAME, "-a", vaultId, "-w", Convert.ToBase64String(vdk)],
+                standardInput: null,
+                cancellationToken);
+            if (exitCode != 0)
+            {
+                throw new InvalidOperationException($"写入 macOS Keychain 失败（exit={exitCode}）。");
+            }
+        }
+
+        public async Task DeleteAsync(string vaultId, CancellationToken cancellationToken)
+        {
+            _ = await RunToolAsync(
+                "security",
+                ["delete-generic-password", "-s", SERVICE_NAME, "-a", vaultId],
+                standardInput: null,
+                cancellationToken);
+        }
+    }
+
+    private sealed class LinuxSecretToolBackend : IKeyStoreBackend
+    {
+        public KeyStoreStatus Status { get; } = new()
+        {
+            BackendName = "Linux Secret Service (libsecret)",
+            IsOsKeyring = true,
+            IsAvailable = true,
+            SecurityNote = "桌面密钥环托管",
+        };
+
+        public async Task<byte[]?> TryLoadAsync(string vaultId, CancellationToken cancellationToken)
+        {
+            (int exitCode, string stdout) = await RunToolAsync(
+                "secret-tool",
+                ["lookup", "service", SERVICE_NAME, "vault", vaultId],
+                standardInput: null,
+                cancellationToken);
+            return exitCode == 0 ? DecodeVdkBase64(stdout) : null;
+        }
+
+        public async Task SaveAsync(string vaultId, byte[] vdk, CancellationToken cancellationToken)
+        {
+            (int exitCode, _) = await RunToolAsync(
+                "secret-tool",
+                ["store", $"--label=Inver Vault {vaultId}", "service", SERVICE_NAME, "vault", vaultId],
+                standardInput: Convert.ToBase64String(vdk),
+                cancellationToken);
+            if (exitCode != 0)
+            {
+                throw new InvalidOperationException($"写入 Linux Secret Service 失败（exit={exitCode}）。");
+            }
+        }
+
+        public async Task DeleteAsync(string vaultId, CancellationToken cancellationToken)
+        {
+            _ = await RunToolAsync(
+                "secret-tool",
+                ["clear", "service", SERVICE_NAME, "vault", vaultId],
+                standardInput: null,
+                cancellationToken);
+        }
+    }
+
+    private sealed class FallbackFileBackend : IKeyStoreBackend
+    {
+        private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+        private readonly string _vaultRoot;
+
+        public FallbackFileBackend(string vaultRoot)
+        {
+            _vaultRoot = vaultRoot;
+        }
+
+        public KeyStoreStatus Status { get; } = new()
+        {
+            BackendName = "本地受限密钥文件降级",
+            IsOsKeyring = false,
+            IsAvailable = true,
+            SecurityNote = "无桌面密钥链降级模式：仅当前用户可读权限文件（也可通过 INVER_PASSPHRASE 环境变量解锁）",
+        };
+
+        public async Task<byte[]?> TryLoadAsync(string vaultId, CancellationToken cancellationToken)
+        {
+            string path = GetFilePath(vaultId);
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            string text = await File.ReadAllTextAsync(path, Utf8NoBom, cancellationToken);
+            return DecodeVdkBase64(text);
+        }
+
+        public async Task SaveAsync(string vaultId, byte[] vdk, CancellationToken cancellationToken)
+        {
+            Directory.CreateDirectory(_vaultRoot);
+            string path = GetFilePath(vaultId);
+            await File.WriteAllTextAsync(path, Convert.ToBase64String(vdk) + "\n", Utf8NoBom, cancellationToken);
+            RestrictFilePermissions(path);
+        }
+
+        public Task DeleteAsync(string vaultId, CancellationToken cancellationToken)
+        {
+            string path = GetFilePath(vaultId);
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+
+            return Task.CompletedTask;
+        }
+
+        private string GetFilePath(string vaultId) => Path.Combine(_vaultRoot, $"{vaultId}{FALLBACK_KEY_FILE_NAME}");
+
+        private static void RestrictFilePermissions(string filePath)
+        {
+            if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+            {
+                File.SetUnixFileMode(filePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                return;
+            }
+
+            if (OperatingSystem.IsWindows())
+            {
+                FileAttributes current = File.GetAttributes(filePath);
+                File.SetAttributes(filePath, current | FileAttributes.Hidden | FileAttributes.NotContentIndexed);
+            }
+        }
+    }
+
+    private sealed class UnavailableKeyringBackend : IKeyStoreBackend
+    {
+        public KeyStoreStatus Status { get; } = new()
+        {
+            BackendName = "未启用持久化密钥托管",
+            IsOsKeyring = false,
+            IsAvailable = false,
+            SecurityNote = "请通过 INVER_PASSPHRASE 环境变量或交互输入主口令解锁",
+        };
+
+        public Task<byte[]?> TryLoadAsync(string vaultId, CancellationToken cancellationToken) =>
+            Task.FromResult<byte[]?>(null);
+
+        public Task SaveAsync(string vaultId, byte[] vdk, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("当前环境无可用操作系统密钥链，且未启用本地受限文件降级。");
+
+        public Task DeleteAsync(string vaultId, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
     }
 
     private static class WindowsCredentialInterop
@@ -459,14 +456,14 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
             try
             {
                 NativeCredential credential = Marshal.PtrToStructure<NativeCredential>(credPtr);
-                if (credential.CredentialBlob == IntPtr.Zero || credential.CredentialBlobSize == 0)
+                if (credential.CredentialBlob == IntPtr.Zero || credential.CredentialBlobSize != SecretEnvelope.VDK_BYTE_LENGTH)
                 {
                     return null;
                 }
 
-                byte[] blob = new byte[credential.CredentialBlobSize];
-                Marshal.Copy(credential.CredentialBlob, blob, 0, (int)credential.CredentialBlobSize);
-                return blob.Length == SecretEnvelope.VDK_BYTE_LENGTH ? blob : null;
+                byte[] blob = new byte[SecretEnvelope.VDK_BYTE_LENGTH];
+                Marshal.Copy(credential.CredentialBlob, blob, 0, SecretEnvelope.VDK_BYTE_LENGTH);
+                return blob;
             }
             finally
             {

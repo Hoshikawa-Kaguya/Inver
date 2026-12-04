@@ -133,43 +133,9 @@ public sealed class CliDispatcher
     {
         Console.WriteLine("=== Inver 环境体检 ===");
         bool hasFatal = false;
-
         string? gitVersion = await _git.GetVersionAsync(cancellationToken);
-        if (gitVersion is null)
-        {
-            Console.WriteLine("[失败] Git          : 未找到 git 命令，请先安装 Git 并加入 PATH");
-            hasFatal = true;
-        }
-        else
-        {
-            Console.WriteLine($"[正常] Git          : {gitVersion}");
-        }
-
-        LocalConfigStore configStore = new();
-        if (!configStore.Exists)
-        {
-            Console.WriteLine($"[提示] 本机配置     : 尚未初始化（预期路径：{configStore.ConfigPath}），请运行 inver setup");
-        }
-        else
-        {
-            LocalConfig? config = await configStore.LoadAsync(cancellationToken);
-            if (config is null)
-            {
-                Console.WriteLine($"[失败] 本机配置     : 无法解析 {configStore.ConfigPath}");
-                hasFatal = true;
-            }
-            else
-            {
-                string modeLabel = config.Mode == VaultMode.Local
-                    ? "纯本地模式"
-                    : $"远端同步 ({config.VaultRemote ?? "未配置"})";
-                Console.WriteLine($"[正常] 本机配置     : 设备={config.DeviceName} | 模式={modeLabel}");
-                Console.WriteLine($"[正常] 开发根目录   : {config.DevRoot}（存在={Directory.Exists(config.DevRoot)}）");
-                Console.WriteLine($"[正常] 基准库目录   : {config.VaultPath}（裸仓存在={Directory.Exists(new VaultPaths(config.VaultPath).BareRepoPath)}）");
-                KeyStoreStatus keyStatus = new CrossPlatformKeyStore(config.VaultPath).GetStatus();
-                Console.WriteLine($"[{(keyStatus.IsAvailable ? "正常" : "提醒")}] 密钥托管后端 : {keyStatus.BackendName} — {keyStatus.SecurityNote}");
-            }
-        }
+        hasFatal |= PrintGitCheck(gitVersion);
+        hasFatal |= await PrintLocalConfigCheckAsync(cancellationToken);
 
         Console.WriteLine("--- 本机 AI Agent CLI 探测 ---");
         foreach (string binary in SupportedAgentBinaries)
@@ -180,6 +146,45 @@ public sealed class CliDispatcher
         }
 
         return hasFatal ? EXIT_ERROR : EXIT_OK;
+    }
+
+    private static bool PrintGitCheck(string? gitVersion)
+    {
+        if (gitVersion is null)
+        {
+            Console.WriteLine("[失败] Git          : 未找到 git 命令，请先安装 Git 并加入 PATH");
+            return true;
+        }
+
+        Console.WriteLine($"[正常] Git          : {gitVersion}");
+        return false;
+    }
+
+    private static async Task<bool> PrintLocalConfigCheckAsync(CancellationToken cancellationToken)
+    {
+        LocalConfigStore configStore = new();
+        if (!configStore.Exists)
+        {
+            Console.WriteLine($"[提示] 本机配置     : 尚未初始化（预期路径：{configStore.ConfigPath}），请运行 inver setup");
+            return false;
+        }
+
+        LocalConfig? config = await configStore.LoadAsync(cancellationToken);
+        if (config is null)
+        {
+            Console.WriteLine($"[失败] 本机配置     : 无法解析 {configStore.ConfigPath}");
+            return true;
+        }
+
+        string modeLabel = config.Mode == VaultMode.Local
+            ? "纯本地模式"
+            : $"远端同步 ({config.VaultRemote ?? "未配置"})";
+        Console.WriteLine($"[正常] 本机配置     : 设备={config.DeviceName} | 模式={modeLabel}");
+        Console.WriteLine($"[正常] 开发根目录   : {config.DevRoot}（存在={Directory.Exists(config.DevRoot)}）");
+        Console.WriteLine($"[正常] 基准库目录   : {config.VaultPath}（裸仓存在={Directory.Exists(new VaultPaths(config.VaultPath).BareRepoPath)}）");
+        KeyStoreStatus keyStatus = new CrossPlatformKeyStore(config.VaultPath).GetStatus();
+        Console.WriteLine($"[{(keyStatus.IsAvailable ? "正常" : "提醒")}] 密钥托管后端 : {keyStatus.BackendName} — {keyStatus.SecurityNote}");
+        return false;
     }
 
     private async Task<int> RunSetupAsync(string[] args, CancellationToken cancellationToken)
@@ -224,35 +229,7 @@ public sealed class CliDispatcher
             ? LocalConfigStore.GetDefaultVaultPath()
             : existing.VaultPath;
 
-        VaultMode mode;
-        if (forceLocal)
-        {
-            mode = VaultMode.Local;
-            vaultRemote = null;
-        }
-        else if (!string.IsNullOrWhiteSpace(vaultRemote))
-        {
-            mode = VaultMode.Synced;
-        }
-        else if (existing is not null)
-        {
-            mode = existing.Mode;
-            vaultRemote = existing.VaultRemote;
-        }
-        else
-        {
-            string? inputRemote = PromptOptional("基准远端 Git 地址（留空即启用纯本地保密模式）", existing?.VaultRemote);
-            if (string.IsNullOrWhiteSpace(inputRemote))
-            {
-                mode = VaultMode.Local;
-                vaultRemote = null;
-            }
-            else
-            {
-                mode = VaultMode.Synced;
-                vaultRemote = inputRemote.Trim();
-            }
-        }
+        (VaultMode mode, string? effectiveRemote) = ResolveSetupModeAndRemote(forceLocal, vaultRemote, existing);
 
         LocalConfig config = existing ?? new LocalConfig();
         config.DeviceId = string.IsNullOrWhiteSpace(config.DeviceId)
@@ -261,7 +238,7 @@ public sealed class CliDispatcher
         config.DeviceName = deviceName.Trim();
         config.DevRoot = RelativePathNormalizer.NormalizeRootPath(devRoot);
         config.VaultPath = RelativePathNormalizer.NormalizeRootPath(vaultPath);
-        config.VaultRemote = mode == VaultMode.Local ? null : vaultRemote?.Trim();
+        config.VaultRemote = effectiveRemote;
         config.Mode = mode;
 
         VaultRepository vault = new(config, _git, _repoInspector);
@@ -285,17 +262,15 @@ public sealed class CliDispatcher
 
         for (int index = 0; index < args.Length; index++)
         {
-            if (args[index] == "--depth")
-            {
-                string rawDepth = ReadNextValue(args, ref index, "--depth");
-                if (!int.TryParse(rawDepth, NumberStyles.Integer, CultureInfo.InvariantCulture, out maxDepth) || maxDepth < 1)
-                {
-                    throw new ArgumentException($"无效的扫描深度: {rawDepth}");
-                }
-            }
-            else
+            if (args[index] != "--depth")
             {
                 throw new ArgumentException($"scan 不支持参数: {args[index]}");
+            }
+
+            string rawDepth = ReadNextValue(args, ref index, "--depth");
+            if (!int.TryParse(rawDepth, NumberStyles.Integer, CultureInfo.InvariantCulture, out maxDepth) || maxDepth < 1)
+            {
+                throw new ArgumentException($"无效的扫描深度: {rawDepth}");
             }
         }
 
@@ -457,6 +432,32 @@ public sealed class CliDispatcher
         }
 
         return EXIT_OK;
+    }
+
+    private static (VaultMode Mode, string? Remote) ResolveSetupModeAndRemote(
+        bool forceLocal,
+        string? explicitRemote,
+        LocalConfig? existing)
+    {
+        if (forceLocal)
+        {
+            return (VaultMode.Local, null);
+        }
+
+        if (!string.IsNullOrWhiteSpace(explicitRemote))
+        {
+            return (VaultMode.Synced, explicitRemote.Trim());
+        }
+
+        if (existing is not null)
+        {
+            return (existing.Mode, existing.Mode == VaultMode.Local ? null : existing.VaultRemote?.Trim());
+        }
+
+        string? inputRemote = PromptOptional("基准远端 Git 地址（留空即启用纯本地保密模式）", null);
+        return string.IsNullOrWhiteSpace(inputRemote)
+            ? (VaultMode.Local, null)
+            : (VaultMode.Synced, inputRemote.Trim());
     }
 
     private static async Task<LocalConfig> LoadRequiredConfigAsync(CancellationToken cancellationToken)

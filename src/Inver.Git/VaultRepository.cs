@@ -570,19 +570,21 @@ public sealed class VaultRepository
 
         // SAFE: IsLocalOnlyMode 已排除了 VaultRemote 为空的情况。
         string remoteUrl = _config.VaultRemote!.Trim();
-        if (!getUrl.IsSuccess)
+        switch (getUrl.IsSuccess)
         {
-            GitCommandResult addRes = await _git.RunAsync(
-                ["--git-dir", Paths.BareRepoPath, "remote", "add", REMOTE_ORIGIN_NAME, remoteUrl],
-                cancellationToken: cancellationToken);
-            addRes.EnsureSuccess("添加基准远端");
-        }
-        else if (!string.Equals(getUrl.StandardOutput.Trim(), remoteUrl, StringComparison.Ordinal))
-        {
-            GitCommandResult setRes = await _git.RunAsync(
-                ["--git-dir", Paths.BareRepoPath, "remote", "set-url", REMOTE_ORIGIN_NAME, remoteUrl],
-                cancellationToken: cancellationToken);
-            setRes.EnsureSuccess("更新基准远端地址");
+            case false:
+                (await _git.RunAsync(
+                    ["--git-dir", Paths.BareRepoPath, "remote", "add", REMOTE_ORIGIN_NAME, remoteUrl],
+                    cancellationToken: cancellationToken))
+                    .EnsureSuccess("添加基准远端");
+                break;
+
+            case true when !string.Equals(getUrl.StandardOutput.Trim(), remoteUrl, StringComparison.Ordinal):
+                (await _git.RunAsync(
+                    ["--git-dir", Paths.BareRepoPath, "remote", "set-url", REMOTE_ORIGIN_NAME, remoteUrl],
+                    cancellationToken: cancellationToken))
+                    .EnsureSuccess("更新基准远端地址");
+                break;
         }
 
         // 裸仓默认可能不配置 refs/remotes/origin/* 映射，显式写入确保 fetch/ahead/behind 完整可用。
@@ -663,16 +665,18 @@ public sealed class VaultRepository
         string remoteRef = $"refs/remotes/{REMOTE_ORIGIN_NAME}/{branchName}";
         bool remoteExists = await RefExistsAsync(remoteRef, cancellationToken);
 
-        if (!localExists && remoteExists)
+        switch ((localExists, remoteExists))
         {
-            GitCommandResult trackRes = await _git.RunAsync(
-                ["--git-dir", Paths.BareRepoPath, "branch", "--track", branchName, remoteRef],
-                cancellationToken: cancellationToken);
-            trackRes.EnsureSuccess($"基于基准远端创建跟踪分支 {branchName}");
-        }
-        else if (!localExists)
-        {
-            await CreateOrphanBranchRefAsync(branchName, cancellationToken);
+            case (false, true):
+                (await _git.RunAsync(
+                    ["--git-dir", Paths.BareRepoPath, "branch", "--track", branchName, remoteRef],
+                    cancellationToken: cancellationToken))
+                    .EnsureSuccess($"基于基准远端创建跟踪分支 {branchName}");
+                break;
+
+            case (false, false):
+                await CreateOrphanBranchRefAsync(branchName, cancellationToken);
+                break;
         }
 
         string? parentDir = Path.GetDirectoryName(worktreePath);
@@ -841,32 +845,12 @@ public sealed class VaultRepository
         string? localCommitSha = localBranchExists ? await ResolveRefShaAsync(localRef, cancellationToken) : null;
         string? remoteCommitSha = remoteBranchExists ? await ResolveRefShaAsync(remoteRef, cancellationToken) : null;
 
-        int ahead = 0;
-        int behind = 0;
-        if (localBranchExists && remoteBranchExists)
-        {
-            GitCommandResult countRes = await _git.RunAsync(
-                ["--git-dir", Paths.BareRepoPath, "rev-list", "--left-right", "--count", $"{localRef}...{remoteRef}"],
-                cancellationToken: cancellationToken);
-
-            if (countRes.IsSuccess && !string.IsNullOrWhiteSpace(countRes.StandardOutput))
-            {
-                string[] parts = countRes.StandardOutput.Trim().Split(['\t', ' '], StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length >= 2)
-                {
-                    _ = int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out ahead);
-                    _ = int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out behind);
-                }
-            }
-        }
-        else if (localBranchExists && !remoteBranchExists && !IsLocalOnlyMode)
-        {
-            ahead = 1;
-        }
-        else if (!localBranchExists && remoteBranchExists)
-        {
-            behind = 1;
-        }
+        (int ahead, int behind) = await ComputeBranchDivergenceAsync(
+            localBranchExists,
+            remoteBranchExists,
+            localRef,
+            remoteRef,
+            cancellationToken);
 
         bool hasLocalChanges = false;
         bool hasMergeConflict = false;
@@ -915,6 +899,44 @@ public sealed class VaultRepository
             AheadCount = ahead,
             BehindCount = behind,
         };
+    }
+
+    private async Task<(int Ahead, int Behind)> ComputeBranchDivergenceAsync(
+        bool localBranchExists,
+        bool remoteBranchExists,
+        string localRef,
+        string remoteRef,
+        CancellationToken cancellationToken)
+    {
+        switch ((localBranchExists, remoteBranchExists))
+        {
+            case (true, true):
+            {
+                GitCommandResult countRes = await _git.RunAsync(
+                    ["--git-dir", Paths.BareRepoPath, "rev-list", "--left-right", "--count", $"{localRef}...{remoteRef}"],
+                    cancellationToken: cancellationToken);
+                if (!countRes.IsSuccess || string.IsNullOrWhiteSpace(countRes.StandardOutput))
+                {
+                    return (0, 0);
+                }
+
+                string[] parts = countRes.StandardOutput.Trim().Split(['\t', ' '], StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 2)
+                {
+                    return (0, 0);
+                }
+
+                _ = int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int ahead);
+                _ = int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int behind);
+                return (ahead, behind);
+            }
+            case (true, false):
+                return IsLocalOnlyMode ? (0, 0) : (1, 0);
+            case (false, true):
+                return (0, 1);
+            default:
+                return (0, 0);
+        }
     }
 
     private async Task<ProjectManifest?> TryReadManifestFromRefAsync(string gitRef, CancellationToken cancellationToken)
