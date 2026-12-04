@@ -291,5 +291,5 @@
   "tui.agent.title": "Headless Agent Session — {0} ({1})",
   "tui.agent.send": "Send",
   "tui.agent.close": "Close",
-  "tui.agent.input_hint": "Type your answer or follow-up and click Send..."
+  "tui.agent.input_hint": "Type your answer or follow-up, then press Enter or click Send (Esc to close)..."
 }

@@ -64,13 +64,13 @@ public sealed class StreamJsonAgentSession : IAgentSession
         Process proc = _process!; // SAFE: EnsureProcessStarted 刚保证 _process 非空且运行中。
 
         string userEnvelope = BuildUserTurnJson(Kind, prompt);
-        await proc.StandardInput.WriteLineAsync(userEnvelope.AsMemory(), cancellationToken);
-        await proc.StandardInput.FlushAsync(cancellationToken);
+        await proc.StandardInput.WriteLineAsync(userEnvelope.AsMemory(), cancellationToken).ConfigureAwait(false);
+        await proc.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
 
         bool receivedFinal = false;
         while (!cancellationToken.IsCancellationRequested)
         {
-            string? line = await proc.StandardOutput.ReadLineAsync(cancellationToken);
+            string? line = await proc.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
             if (line is null)
             {
                 break;
@@ -100,10 +100,10 @@ public sealed class StreamJsonAgentSession : IAgentSession
 
         if (!receivedFinal)
         {
-            await proc.WaitForExitAsync(cancellationToken);
+            await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
             if (_stderrDrainTask is not null)
             {
-                await _stderrDrainTask;
+                await _stderrDrainTask.ConfigureAwait(false);
             }
 
             string stderrText = TakeBufferedStderr();
@@ -140,34 +140,62 @@ public sealed class StreamJsonAgentSession : IAgentSession
         }
 
         _disposed = true;
-        if (_process is null)
+        Process? proc = Interlocked.Exchange(ref _process, null);
+        if (proc is null)
         {
             return;
         }
 
         try
         {
-            if (!_process.HasExited)
+            if (!proc.HasExited)
             {
-                _process.StandardInput.Close();
+                // 若此时后台轮次仍在写入 stdin，Close 可能抛出 InvalidOperationException；必须独立捕获，避免跳过后续 Kill 导致子进程残留。
+                TryCloseStandardInput(proc);
+
                 using CancellationTokenSource gracefulCts = new(TimeSpan.FromSeconds(2));
                 try
                 {
-                    await _process.WaitForExitAsync(gracefulCts.Token);
+                    await proc.WaitForExitAsync(gracefulCts.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
-                    _process.Kill(entireProcessTree: true);
+                    TryKillProcess(proc);
                 }
             }
         }
-        catch (InvalidOperationException)
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
         {
+            TryKillProcess(proc);
         }
         finally
         {
-            _process.Dispose();
-            _process = null;
+            proc.Dispose();
+        }
+    }
+
+    private static void TryCloseStandardInput(Process proc)
+    {
+        try
+        {
+            proc.StandardInput.Close();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or ObjectDisposedException)
+        {
+        }
+    }
+
+    private static void TryKillProcess(Process proc)
+    {
+        try
+        {
+            if (!proc.HasExited)
+            {
+                proc.Kill(entireProcessTree: true);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or ObjectDisposedException)
+        {
         }
     }
 
@@ -202,7 +230,7 @@ public sealed class StreamJsonAgentSession : IAgentSession
     {
         try
         {
-            while (await reader.ReadLineAsync() is string line)
+            while (await reader.ReadLineAsync().ConfigureAwait(false) is string line)
             {
                 lock (_stderrLock)
                 {

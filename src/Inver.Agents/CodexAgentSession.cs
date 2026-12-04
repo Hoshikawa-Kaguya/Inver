@@ -71,14 +71,14 @@ public sealed class CodexAgentSession : IAgentSession
             Task<string> stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
 
             // 通过 stdin 传入完整提示词，规避 Windows 命令行长度限制与复杂转义问题。
-            await proc.StandardInput.WriteAsync(prompt.AsMemory(), cancellationToken);
-            await proc.StandardInput.FlushAsync(cancellationToken);
+            await proc.StandardInput.WriteAsync(prompt.AsMemory(), cancellationToken).ConfigureAwait(false);
+            await proc.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
             proc.StandardInput.Close();
 
             bool receivedFinal = false;
             while (!cancellationToken.IsCancellationRequested)
             {
-                string? line = await proc.StandardOutput.ReadLineAsync(cancellationToken);
+                string? line = await proc.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false);
                 if (line is null)
                 {
                     break;
@@ -100,8 +100,8 @@ public sealed class CodexAgentSession : IAgentSession
                 }
             }
 
-            await proc.WaitForExitAsync(cancellationToken);
-            string stderr = (await stderrTask).Trim();
+            await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            string stderr = (await stderrTask.ConfigureAwait(false)).Trim();
 
             if (!receivedFinal)
             {

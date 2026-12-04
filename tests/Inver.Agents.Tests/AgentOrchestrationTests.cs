@@ -344,6 +344,62 @@ public sealed class AgentOrchestrationTests : IDisposable
         Assert.Contains(turn2, e => e.Kind == AgentEventKind.AssistantMessage && e.Text == "resumed;child=1");
     }
 
+    [Fact]
+    public async Task StreamJsonAgentSession_DisposeAsync_CompletesUnderDeadlockProneSyncContextAndKillsHungChild()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string scriptPath = Path.Combine(_sandboxDir, "mock-hung-agent.ps1");
+        const string HUNG_SCRIPT =
+            "$line = [Console]::In.ReadLine()\n" +
+            "Write-Output '{\"event\":\"init\",\"conversation_id\":\"conv-hung-01\"}'\n" +
+            "Write-Output '{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-hung-01\",\"status\":\"SUCCESS\",\"response\":\"ready\"}}'\n" +
+            "Start-Sleep -Seconds 30\n";
+        await File.WriteAllTextAsync(scriptPath, HUNG_SCRIPT, Utf8NoBom);
+
+        string pwshPath = AgentExecutableLocator.FindInPath("pwsh")
+            ?? AgentExecutableLocator.FindInPath("powershell")
+            ?? throw new InvalidOperationException("找不到 PowerShell 可执行文件以运行无头子进程回收测试。");
+
+        AntigravityAgentRunner runner = new();
+        IAgentSession session = await runner.StartSessionAsync(new AgentSessionRequest
+        {
+            WorkingDirectory = _sandboxDir,
+            ProjectId = "demo-hung",
+            Workflow = AgentWorkflowKind.InitLightweight,
+            ExecutableOverride = pwshPath,
+            CustomLeadingArguments = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath],
+        });
+
+        await foreach (AgentStreamEvent _ in session.SendTurnAsync("ping"))
+        {
+        }
+
+        // 在禁止回派的 SynchronizationContext 下直接触发 DisposeAsync，验证所有内部 await 均使用 ConfigureAwait(false) 不会死锁。
+        SynchronizationContext? previousContext = SynchronizationContext.Current;
+        Task disposeTask;
+        try
+        {
+            SynchronizationContext.SetSynchronizationContext(new ThrowingPostSynchronizationContext());
+            disposeTask = session.DisposeAsync().AsTask();
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previousContext);
+        }
+
+        await disposeTask.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    private sealed class ThrowingPostSynchronizationContext : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback d, object? state)
+            => throw new InvalidOperationException("库层 DisposeAsync 不应捕获调用方 SynchronizationContext 回派续体。");
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_sandboxDir))

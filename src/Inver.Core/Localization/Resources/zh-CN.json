@@ -291,5 +291,5 @@
   "tui.agent.title": "无头 Agent 托管会话 — {0} ({1})",
   "tui.agent.send": "发送",
   "tui.agent.close": "结束关闭",
-  "tui.agent.input_hint": "输入回答或追问后点击发送..."
+  "tui.agent.input_hint": "输入回答或追问后按 Enter 或点击发送（Esc 结束关闭）..."
 }
