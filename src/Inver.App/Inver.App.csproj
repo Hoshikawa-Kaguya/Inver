@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>inver</AssemblyName>
+    <RootNamespace>Inver.App</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Inver.Core\Inver.Core.csproj" />
+    <ProjectReference Include="..\Inver.Git\Inver.Git.csproj" />
+  </ItemGroup>
+</Project>

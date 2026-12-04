@@ -1,0 +1,17 @@
+# 构建与 IDE 产物
+bin/
+obj/
+.vs/
+.idea/
+*.user
+*.suo
+*.DotSettings.user
+TestResults/
+artifacts/
+
+# 本机 Agent 过程目录（不入库）
+agent_tmp/
+
+# 临时密钥与本机运行配置
+*.invsec.key
+*.inver.bak
