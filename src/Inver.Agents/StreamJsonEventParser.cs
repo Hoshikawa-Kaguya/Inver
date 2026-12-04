@@ -35,6 +35,12 @@ public static class StreamJsonEventParser
         }
 
         string? type = GetString(obj, "type");
+        string? agyEvent = GetString(obj, "event");
+        if (type is null && !string.IsNullOrWhiteSpace(agyEvent))
+        {
+            return ParseAntigravityEvent(obj, agyEvent, rawLine);
+        }
+
         string? sessionId = GetString(obj, "session_id") ?? GetString(obj, "conversation_id");
 
         return type switch
@@ -120,9 +126,119 @@ public static class StreamJsonEventParser
         };
     }
 
+    private static IReadOnlyList<AgentStreamEvent> ParseAntigravityEvent(
+        JsonObject obj,
+        string eventName,
+        string rawLine)
+    {
+        string? conversationId = GetString(obj, "conversation_id");
+        return eventName switch
+        {
+            "init" => !string.IsNullOrWhiteSpace(conversationId)
+                ?
+                [
+                    new AgentStreamEvent
+                    {
+                        Kind = AgentEventKind.SessionStarted,
+                        SessionId = conversationId,
+                        Text = "init",
+                    },
+                ]
+                : [],
+            "step_update" => ParseAntigravityStepUpdate(obj, conversationId),
+            "result" => ParseAntigravityResult(obj, conversationId),
+            "error" =>
+            [
+                new AgentStreamEvent
+                {
+                    Kind = AgentEventKind.Error,
+                    Text = GetString(obj, "message") ?? GetString(obj, "error") ?? rawLine.Trim(),
+                    SessionId = conversationId,
+                    IsFinalTurnEvent = true,
+                },
+            ],
+            _ => [],
+        };
+    }
+
+    private static IReadOnlyList<AgentStreamEvent> ParseAntigravityStepUpdate(JsonObject obj, string? outerConversationId)
+    {
+        if (obj["step_update"] is not JsonObject step)
+        {
+            return [];
+        }
+
+        string? sessionId = GetString(step, "conversation_id") ?? outerConversationId;
+        string? textDelta = GetString(step, "text_delta");
+        if (!string.IsNullOrEmpty(textDelta))
+        {
+            return
+            [
+                new AgentStreamEvent
+                {
+                    Kind = AgentEventKind.AssistantTextDelta,
+                    Text = textDelta,
+                    SessionId = sessionId,
+                },
+            ];
+        }
+
+        string? stepType = GetString(step, "step_type");
+        string? state = GetString(step, "state");
+        string? toolName = GetString(step, "tool_name") ?? GetString(step, "name");
+        bool isToolStep = !string.IsNullOrWhiteSpace(toolName)
+            || (!string.IsNullOrWhiteSpace(stepType)
+                && !string.Equals(stepType, "user_input", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(stepType, "agent_response", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(stepType, "thinking", StringComparison.OrdinalIgnoreCase));
+
+        if (isToolStep && string.Equals(state, "ACTIVE", StringComparison.OrdinalIgnoreCase))
+        {
+            string label = toolName ?? stepType ?? "tool";
+            return
+            [
+                new AgentStreamEvent
+                {
+                    Kind = AgentEventKind.ToolUse,
+                    ToolName = label,
+                    Text = label,
+                    SessionId = sessionId,
+                },
+            ];
+        }
+
+        return [];
+    }
+
+    private static IReadOnlyList<AgentStreamEvent> ParseAntigravityResult(JsonObject obj, string? outerConversationId)
+    {
+        JsonObject resultObj = obj["result"] as JsonObject ?? obj;
+        string? sessionId = GetString(resultObj, "conversation_id") ?? outerConversationId;
+        string? status = GetString(resultObj, "status");
+        string? errorText = GetString(resultObj, "error");
+        string responseText = GetString(resultObj, "response") ?? string.Empty;
+
+        bool isError = string.Equals(status, "ERROR", StringComparison.OrdinalIgnoreCase)
+            || !string.IsNullOrWhiteSpace(errorText);
+
+        return
+        [
+            new AgentStreamEvent
+            {
+                Kind = isError ? AgentEventKind.Error : AgentEventKind.TurnCompleted,
+                Text = isError ? (errorText ?? "Antigravity turn failed") : responseText,
+                SessionId = sessionId,
+                IsFinalTurnEvent = true,
+            },
+        ];
+    }
+
     private static IReadOnlyList<AgentStreamEvent> ParseSystemEvent(JsonObject obj, string? sessionId)
     {
-        if (!string.IsNullOrWhiteSpace(sessionId))
+        string? subtype = GetString(obj, "subtype");
+        bool isInitSubtype = string.IsNullOrWhiteSpace(subtype)
+            || string.Equals(subtype, "init", StringComparison.OrdinalIgnoreCase);
+        if (isInitSubtype && !string.IsNullOrWhiteSpace(sessionId))
         {
             return
             [
@@ -130,7 +246,7 @@ public static class StreamJsonEventParser
                 {
                     Kind = AgentEventKind.SessionStarted,
                     SessionId = sessionId,
-                    Text = GetString(obj, "subtype") ?? "init",
+                    Text = subtype ?? "init",
                 },
             ];
         }

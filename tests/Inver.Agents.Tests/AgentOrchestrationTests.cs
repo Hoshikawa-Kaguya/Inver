@@ -29,6 +29,45 @@ public sealed class AgentOrchestrationTests : IDisposable
         Assert.Equal(AgentEventKind.SessionStarted, initEvents[0].Kind);
         Assert.Equal("sess-abc-123", initEvents[0].SessionId);
 
+        // Claude Code 启动期 hook_started / hook_response 不应触发重复的 SessionStarted 事件。
+        Assert.Empty(StreamJsonEventParser.ParseStreamJsonLine(
+            """{"type":"system","subtype":"hook_started","session_id":"sess-abc-123"}"""));
+        Assert.Empty(StreamJsonEventParser.ParseStreamJsonLine(
+            """{"type":"system","subtype":"hook_response","session_id":"sess-abc-123"}"""));
+
+        // Antigravity (agy) 真实 stream-json 协议事件（event: init / step_update / result）。
+        IReadOnlyList<AgentStreamEvent> agyInit = StreamJsonEventParser.ParseStreamJsonLine(
+            """{"event":"init","conversation_id":"conv-agy-01","init":{"cwd":"D:\\DEV"}}""");
+        Assert.Single(agyInit);
+        Assert.Equal(AgentEventKind.SessionStarted, agyInit[0].Kind);
+        Assert.Equal("conv-agy-01", agyInit[0].SessionId);
+
+        IReadOnlyList<AgentStreamEvent> agyDelta = StreamJsonEventParser.ParseStreamJsonLine(
+            """{"event":"step_update","step_update":{"conversation_id":"conv-agy-01","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hi "}}""");
+        Assert.Single(agyDelta);
+        Assert.Equal(AgentEventKind.AssistantTextDelta, agyDelta[0].Kind);
+        Assert.Equal("Hi ", agyDelta[0].Text);
+
+        IReadOnlyList<AgentStreamEvent> agyTool = StreamJsonEventParser.ParseStreamJsonLine(
+            """{"event":"step_update","step_update":{"conversation_id":"conv-agy-01","step_index":2,"state":"ACTIVE","step_type":"tool_call","tool_name":"inver_bootstrap"}}""");
+        Assert.Single(agyTool);
+        Assert.Equal(AgentEventKind.ToolUse, agyTool[0].Kind);
+        Assert.Equal("inver_bootstrap", agyTool[0].ToolName);
+
+        IReadOnlyList<AgentStreamEvent> agyDone = StreamJsonEventParser.ParseStreamJsonLine(
+            """{"event":"result","result":{"conversation_id":"conv-agy-01","status":"SUCCESS","response":"Hi there"}}""");
+        Assert.Single(agyDone);
+        Assert.Equal(AgentEventKind.TurnCompleted, agyDone[0].Kind);
+        Assert.Equal("Hi there", agyDone[0].Text);
+        Assert.True(agyDone[0].IsFinalTurnEvent);
+
+        IReadOnlyList<AgentStreamEvent> agyErr = StreamJsonEventParser.ParseStreamJsonLine(
+            """{"event":"result","result":{"conversation_id":"conv-agy-01","status":"ERROR","error":"bad input"}}""");
+        Assert.Single(agyErr);
+        Assert.Equal(AgentEventKind.Error, agyErr[0].Kind);
+        Assert.Equal("bad input", agyErr[0].Text);
+        Assert.True(agyErr[0].IsFinalTurnEvent);
+
         IReadOnlyList<AgentStreamEvent> deltaEvents = StreamJsonEventParser.ParseStreamJsonLine(
             """{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}}""");
         Assert.Single(deltaEvents);
@@ -168,14 +207,17 @@ public sealed class AgentOrchestrationTests : IDisposable
         const string MOCK_SCRIPT =
             "$turn = 0\n" +
             "$envFlag = $env:INVER_HEADLESS_CHILD\n" +
+            "$joinedArgs = ($args -join ' ')\n" +
             "while ($null -ne ($line = [Console]::In.ReadLine())) {\n" +
             "    if ([string]::IsNullOrWhiteSpace($line)) { continue }\n" +
             "    $turn++\n" +
+            "    $isAgyInput = $line.Contains('\"event\":\"user\"')\n" +
+            "    $hasP = ($args -contains '-p')\n" +
             "    if ($turn -eq 1) {\n" +
-            "        Write-Output '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-live-01\"}'\n" +
+            "        Write-Output '{\"event\":\"init\",\"conversation_id\":\"conv-live-01\"}'\n" +
             "    }\n" +
-            "    Write-Output (\"{\" + '\"type\":\"assistant\",\"session_id\":\"sess-live-01\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"turn=' + $turn + ';child=' + $envFlag + '\"}]}}')\n" +
-            "    Write-Output '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"sess-live-01\",\"is_error\":false}'\n" +
+            "    Write-Output (\"{\" + '\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-live-01\",\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"turn=' + $turn + ';child=' + $envFlag + ';agy=' + $isAgyInput + ';hasP=' + $hasP + '\"}}')\n" +
+            "    Write-Output '{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-live-01\",\"status\":\"SUCCESS\",\"response\":\"ok\"}}'\n" +
             "}\n";
         await File.WriteAllTextAsync(scriptPath, MOCK_SCRIPT, Utf8NoBom);
 
@@ -199,8 +241,8 @@ public sealed class AgentOrchestrationTests : IDisposable
             turn1.Add(evt);
         }
 
-        Assert.Equal("sess-live-01", session.SessionId);
-        Assert.Contains(turn1, e => e.Kind == AgentEventKind.AssistantMessage && e.Text == "turn=1;child=1");
+        Assert.Equal("conv-live-01", session.SessionId);
+        Assert.Contains(turn1, e => e.Kind == AgentEventKind.AssistantTextDelta && e.Text == "turn=1;child=1;agy=True;hasP=False");
         Assert.Contains(turn1, e => e.Kind == AgentEventKind.TurnCompleted);
 
         List<AgentStreamEvent> turn2 = [];
@@ -209,7 +251,42 @@ public sealed class AgentOrchestrationTests : IDisposable
             turn2.Add(evt);
         }
 
-        Assert.Contains(turn2, e => e.Kind == AgentEventKind.AssistantMessage && e.Text == "turn=2;child=1");
+        Assert.Contains(turn2, e => e.Kind == AgentEventKind.AssistantTextDelta && e.Text == "turn=2;child=1;agy=True;hasP=False");
+
+        // 同时验证 ClaudeCodeAgentRunner 发送 type=user 信封且携带 -p 与 --permission-mode dontAsk。
+        string claudeMockPath = Path.Combine(_sandboxDir, "mock-claude-agent.ps1");
+        const string CLAUDE_MOCK =
+            "$joinedArgs = ($args -join ' ')\n" +
+            "while ($null -ne ($line = [Console]::In.ReadLine())) {\n" +
+            "    if ([string]::IsNullOrWhiteSpace($line)) { continue }\n" +
+            "    $isClaudeInput = $line.Contains('\"type\":\"user\"')\n" +
+            "    $hasP = ($args -contains '-p')\n" +
+            "    $hasDontAsk = $joinedArgs.Contains('--permission-mode dontAsk')\n" +
+            "    Write-Output '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-claude-01\"}'\n" +
+            "    Write-Output (\"{\" + '\"type\":\"assistant\",\"session_id\":\"sess-claude-01\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"claude=' + $isClaudeInput + ';hasP=' + $hasP + ';dontAsk=' + $hasDontAsk + '\"}]}}')\n" +
+            "    Write-Output '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"sess-claude-01\",\"is_error\":false}'\n" +
+            "}\n";
+        await File.WriteAllTextAsync(claudeMockPath, CLAUDE_MOCK, Utf8NoBom);
+
+        ClaudeCodeAgentRunner claudeRunner = new();
+        await using IAgentSession claudeSession = await claudeRunner.StartSessionAsync(new AgentSessionRequest
+        {
+            WorkingDirectory = _sandboxDir,
+            ProjectId = "demo-claude",
+            Workflow = AgentWorkflowKind.InitLightweight,
+            ExecutableOverride = pwshPath,
+            CustomLeadingArguments = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", claudeMockPath],
+        });
+
+        List<AgentStreamEvent> claudeTurn1 = [];
+        await foreach (AgentStreamEvent evt in claudeSession.SendTurnAsync("Hello Claude"))
+        {
+            claudeTurn1.Add(evt);
+        }
+
+        Assert.Equal("sess-claude-01", claudeSession.SessionId);
+        Assert.Contains(claudeTurn1, e => e.Kind == AgentEventKind.AssistantMessage && e.Text == "claude=True;hasP=True;dontAsk=True");
+        Assert.Contains(claudeTurn1, e => e.Kind == AgentEventKind.TurnCompleted);
     }
 
     [Fact]

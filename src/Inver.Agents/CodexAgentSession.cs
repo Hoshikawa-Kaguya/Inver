@@ -168,6 +168,9 @@ public sealed class CodexAgentSession : IAgentSession
             args.Add("exec");
             args.Add("--sandbox");
             args.Add("read-only");
+            args.Add("--skip-git-repo-check");
+            args.Add("-c");
+            args.Add("approval_policy=\"never\"");
             args.Add("--json");
             args.Add("-C");
             args.Add(_workingDirectory);
@@ -178,6 +181,9 @@ public sealed class CodexAgentSession : IAgentSession
         args.Add("exec");
         args.Add("resume");
         args.Add(SessionId);
+        args.Add("--skip-git-repo-check");
+        args.Add("-c");
+        args.Add("approval_policy=\"never\"");
         args.Add("--json");
         args.Add("-");
         return args;

@@ -52,7 +52,7 @@ public sealed class AntigravityAgentRunner : IAgentRunner
             args.AddRange(request.CustomLeadingArguments);
         }
 
-        args.Add("-p");
+        // agy 的 -p/--print 为带值单轮参数，与 --input-format stream-json 互斥；直接传流式输入/输出选项即可启动多轮双向会话。
         args.Add("--input-format");
         args.Add("stream-json");
         args.Add("--output-format");

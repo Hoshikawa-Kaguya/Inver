@@ -67,11 +67,9 @@ public sealed class ClaudeCodeAgentRunner : IAgentRunner
         args.Add("--allowedTools");
         args.Add(isReadOnlyDiagnose ? READONLY_DIAGNOSE_ALLOWED_TOOLS : CONTEXT_WORKFLOW_ALLOWED_TOOLS);
 
-        if (isReadOnlyDiagnose)
-        {
-            args.Add("--permission-mode");
-            args.Add("plan");
-        }
+        // 无头模式强制非交互权限策略：只读诊断用 plan，常规上下文工作流用 dontAsk 仅放行白名单工具而不阻塞等待人工确认。
+        args.Add("--permission-mode");
+        args.Add(isReadOnlyDiagnose ? "plan" : "dontAsk");
 
         if (!string.IsNullOrWhiteSpace(resumeSessionId))
         {

@@ -63,7 +63,7 @@ public sealed class StreamJsonAgentSession : IAgentSession
         EnsureProcessStarted();
         Process proc = _process!; // SAFE: EnsureProcessStarted 刚保证 _process 非空且运行中。
 
-        string userEnvelope = BuildUserTurnJson(prompt);
+        string userEnvelope = BuildUserTurnJson(Kind, prompt);
         await proc.StandardInput.WriteLineAsync(userEnvelope.AsMemory(), cancellationToken);
         await proc.StandardInput.FlushAsync(cancellationToken);
 
@@ -230,8 +230,22 @@ public sealed class StreamJsonAgentSession : IAgentSession
         }
     }
 
-    private static string BuildUserTurnJson(string prompt)
+    private static string BuildUserTurnJson(AgentKind kind, string prompt)
     {
+        if (kind == AgentKind.Antigravity)
+        {
+            return JsonSerializer.Serialize(
+                new
+                {
+                    @event = "user",
+                    message = new
+                    {
+                        content = prompt,
+                    },
+                },
+                InverJsonOptions.Compact);
+        }
+
         return JsonSerializer.Serialize(
             new
             {
