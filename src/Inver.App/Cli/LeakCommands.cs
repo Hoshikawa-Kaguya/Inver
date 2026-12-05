@@ -111,9 +111,12 @@ public sealed class LeakCommands
         {
             foreach (LeakExemptionEntry entry in exemptions)
             {
-                string detail = entry.Scope == LeakExemptionScope.WholeFile
-                    ? _loc.GetString("leak.scope.whole_file")
-                    : $"{entry.RuleName} ({entry.MaskedPreview})";
+                string detail = entry.Scope switch
+                {
+                    LeakExemptionScope.WholeFile => _loc.GetString("leak.scope.whole_file"),
+                    LeakExemptionScope.KnownSecretValue => $"{_loc.GetString("leak.scope.known_secret_value")} ({entry.MaskedPreview})",
+                    _ => $"{entry.RuleName} ({entry.MaskedPreview})",
+                };
                 Console.WriteLine($"  - [{entry.Id}] {entry.RelativePath} | {detail} | {entry.ApprovedByDeviceName}");
             }
         }
@@ -179,13 +182,44 @@ public sealed class LeakCommands
         string normalizedRel = RelativePathNormalizer.NormalizeRelativePath(relPathArg);
 
         List<LeakExemptionEntry> toAdd = [];
+        string fullPath = ContextSpaceLayout.ResolveSafePath(worktreePath, normalizedRel);
         if (wholeFile)
         {
             toAdd.Add(LeakExemptionMatcher.CreateWholeFileExemption(normalizedRel, config.DeviceName, reason));
+
+            // 常规 WholeFile 豁免不会放行已知加密凭据；若该文件存在已知凭据命中，要求显式 --allow-known-secret 并同步记录其精确指纹。
+            if (File.Exists(fullPath))
+            {
+                CrossPlatformKeyStore keyStore = new(config.VaultPath, localization: _loc);
+                ProjectSecretManager secretManager = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, _loc);
+                IReadOnlyList<KnownSecretEntry> knownEntries = await secretManager.LoadKnownSecretEntriesAsync(worktreePath, cancellationToken);
+
+                SecretLeakScanner scanner = new();
+                IReadOnlyList<SecretLeakFinding> rawFindings = await scanner.ScanFileAsync(fullPath, normalizedRel, knownEntries, cancellationToken);
+                ProjectManifest? manifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken);
+                List<SecretLeakFinding> knownHits =
+                [
+                    .. LeakExemptionMatcher.FilterFindings(rawFindings, manifest?.LeakExemptions)
+                        .Where(f => f.IsKnownProjectSecret),
+                ];
+
+                if (knownHits.Count > 0)
+                {
+                    if (!allowKnownSecret)
+                    {
+                        Console.Error.WriteLine(_loc.Format("leak.cli.whole_file_known_secret_blocked", normalizedRel, knownHits.Count));
+                        return EXIT_ERROR;
+                    }
+
+                    foreach (SecretLeakFinding knownHit in knownHits)
+                    {
+                        toAdd.Add(LeakExemptionMatcher.CreateFindingExemption(knownHit, config.DeviceName, reason));
+                    }
+                }
+            }
         }
         else
         {
-            string fullPath = ContextSpaceLayout.ResolveSafePath(worktreePath, normalizedRel);
             if (!File.Exists(fullPath))
             {
                 throw new FileNotFoundException(_loc.Format("leak.cli.file_not_found", normalizedRel), fullPath);
@@ -193,10 +227,10 @@ public sealed class LeakCommands
 
             CrossPlatformKeyStore keyStore = new(config.VaultPath, localization: _loc);
             ProjectSecretManager secretManager = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, _loc);
-            IReadOnlyList<string> knownPlaintexts = await secretManager.LoadKnownPlaintextValuesAsync(worktreePath, cancellationToken);
+            IReadOnlyList<KnownSecretEntry> knownEntries = await secretManager.LoadKnownSecretEntriesAsync(worktreePath, cancellationToken);
 
             SecretLeakScanner scanner = new();
-            IReadOnlyList<SecretLeakFinding> rawFindings = await scanner.ScanFileAsync(fullPath, normalizedRel, knownPlaintexts, cancellationToken);
+            IReadOnlyList<SecretLeakFinding> rawFindings = await scanner.ScanFileAsync(fullPath, normalizedRel, knownEntries, cancellationToken);
             ProjectManifest? manifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken);
             IReadOnlyList<SecretLeakFinding> activeFindings = LeakExemptionMatcher.FilterFindings(rawFindings, manifest?.LeakExemptions);
 

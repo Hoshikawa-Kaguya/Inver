@@ -71,7 +71,7 @@ public sealed class SecretCommands
             "unlock" => await RunUnlockAsync(vault, keyStore, rest, cancellationToken),
             "passwd" => await RunRotatePassphraseAsync(vault, keyStore, rest, cancellationToken),
             "list" or "ls" => await RunListAsync(vault, rest, cancellationToken),
-            "add" => await RunAddAsync(vault, keyStore, rest, cancellationToken),
+            "add" => await RunAddAsync(config, vault, keyStore, rest, cancellationToken),
             "rm" or "remove" => await RunRemoveAsync(vault, rest, cancellationToken),
             "materialize" or "decrypt" => await RunMaterializeAsync(vault, keyStore, rest, cancellationToken),
             "--help" or "-h" or "help" => PrintUsageAndReturnOk(),
@@ -288,6 +288,7 @@ public sealed class SecretCommands
     }
 
     private async Task<int> RunAddAsync(
+        LocalConfig config,
         VaultRepository vault,
         CrossPlatformKeyStore keyStore,
         string[] args,
@@ -330,23 +331,50 @@ public sealed class SecretCommands
             ? await File.ReadAllBytesAsync(filePath!, cancellationToken) // SAFE: isFromFile 已确保非空。
             : Encoding.UTF8.GetBytes(inlineValue!); // SAFE: 上方已排除 filePath 与 inlineValue 同时为空。
 
+        bool skipWatchPrompt = args.Contains("--yes", StringComparer.Ordinal)
+            || args.Contains("-y", StringComparer.Ordinal)
+            || args.Contains("--watch-all", StringComparer.Ordinal);
+
+        string? plaintextForCandidates = plaintext.AsSpan().IndexOf((byte)0) >= 0
+            ? null
+            : Encoding.UTF8.GetString(plaintext);
+        IReadOnlyList<SecretLeakCandidate> candidates = plaintextForCandidates is not null
+            ? ProjectSecretManager.InspectSecretCandidates(plaintextForCandidates)
+            : [];
+
         try
         {
-            await using ProjectLock projectLock = await ProjectLock.AcquireAsync(
+            SecretDescriptor descriptor;
+            await using (ProjectLock projectLock = await ProjectLock.AcquireAsync(
                 vault.Paths.VaultRoot,
                 project.Id,
-                cancellationToken: cancellationToken);
+                cancellationToken: cancellationToken))
+            {
+                descriptor = await ProjectSecretManager.AddOrUpdateAsync(
+                    worktreePath,
+                    project.Id,
+                    secretName,
+                    plaintext,
+                    vdk,
+                    cancellationToken);
+            }
 
-            SecretDescriptor descriptor = await ProjectSecretManager.AddOrUpdateAsync(
-                worktreePath,
-                project.Id,
-                secretName,
-                plaintext,
-                vdk,
-                cancellationToken);
             Console.WriteLine(_loc.Format("secret.cli.add_done", descriptor.Name));
             Console.WriteLine(_loc.Format("secret.cli.add_cipher_path", descriptor.CipherRelativePath));
             Console.WriteLine(_loc.Format("secret.cli.add_plain_path", descriptor.LocalPlaintextPath));
+
+            // 交互模式下，无论是单行还是多行凭据，均询问开发者确认防泄漏监控项（默认全部监控，绝不静默丢弃）。
+            if (candidates.Count > 0 && !skipWatchPrompt && !Console.IsInputRedirected)
+            {
+                await PromptCliWatchSelectionAsync(
+                    config,
+                    vault,
+                    project,
+                    descriptor.Name,
+                    candidates,
+                    cancellationToken);
+            }
+
             Console.WriteLine(_loc.GetString("secret.cli.add_push_hint"));
             return EXIT_OK;
         }
@@ -355,6 +383,55 @@ public sealed class SecretCommands
             CryptographicOperations.ZeroMemory(plaintext);
             CryptographicOperations.ZeroMemory(vdk);
         }
+    }
+
+    private async Task PromptCliWatchSelectionAsync(
+        LocalConfig config,
+        VaultRepository vault,
+        ManagedProjectEntry project,
+        string secretName,
+        IReadOnlyList<SecretLeakCandidate> candidates,
+        CancellationToken cancellationToken)
+    {
+        Console.WriteLine();
+        Console.WriteLine(_loc.Format("secret.cli.watch_confirm_header", secretName, candidates.Count));
+        for (int index = 0; index < candidates.Count; index++)
+        {
+            SecretLeakCandidate c = candidates[index];
+            string keySuffix = string.IsNullOrWhiteSpace(c.KeyName) ? string.Empty : $" ({c.KeyName})";
+            Console.WriteLine($"  [{index + 1}] L{c.LineNumber}{keySuffix}  {c.MaskedPreview}");
+        }
+
+        Console.Write(_loc.GetString("secret.cli.watch_confirm_prompt"));
+        string? raw = Console.ReadLine();
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return;
+        }
+
+        List<SecretLeakCandidate> excluded = [];
+        string[] parts = raw.Split([',', ' ', '，', ';'], StringSplitOptions.RemoveEmptyEntries);
+        foreach (string part in parts)
+        {
+            if (int.TryParse(part.Trim(), out int oneBased) && oneBased >= 1 && oneBased <= candidates.Count)
+            {
+                excluded.Add(candidates[oneBased - 1]);
+            }
+        }
+
+        if (excluded.Count == 0)
+        {
+            return;
+        }
+
+        SyncEngine engine = new(config, _git, vault, _repoInspector, localization: _loc);
+        _ = await engine.UpdateSecretWatchExclusionsAsync(
+            project.Id,
+            secretName,
+            [.. candidates.Select(c => c.MatchSha256)],
+            excluded,
+            cancellationToken);
+        Console.WriteLine(_loc.Format("secret.cli.watch_confirm_excluded", excluded.Count));
     }
 
     private async Task<int> RunRemoveAsync(
