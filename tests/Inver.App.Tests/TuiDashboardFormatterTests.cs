@@ -414,4 +414,116 @@ public sealed class TuiDashboardFormatterTests
         Assert.False(opened);
         Assert.Contains("尚未创建", message, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void BannerOmitsTranslatedBrandName_And_BatchSyncSummaryFormatsCountsAndIssues()
+    {
+        LocalizationService zhLoc = new(LocalizationService.ZH_CN);
+        LocalizationService enLoc = new(LocalizationService.EN_US);
+
+        string zhBanner = zhLoc.Format("cli.banner", "0.1.0");
+        Assert.StartsWith("Inver v0.1.0", zhBanner, StringComparison.Ordinal);
+        Assert.DoesNotContain("逆元", zhBanner, StringComparison.Ordinal);
+
+        FourWayStatus projA = new()
+        {
+            Project = new ManagedProjectEntry { Id = "proj-a", RelPath = "Projects/Alpha", Initialized = true },
+            Health = SyncHealth.NeedPush,
+        };
+        FourWayStatus projB = new()
+        {
+            Project = new ManagedProjectEntry { Id = "proj-b", RelPath = "Projects/Beta", Initialized = true },
+            Health = SyncHealth.Aligned,
+        };
+        FourWayStatus projC = new()
+        {
+            Project = new ManagedProjectEntry { Id = "proj-c", RelPath = "Projects/Gamma", Initialized = true },
+            Health = SyncHealth.MissingLocalRepo,
+        };
+
+        BatchSyncRunSummary summary = new()
+        {
+            Mode = "sync",
+            TotalTargets = 3,
+            SkippedUninitialized = 1,
+        };
+        summary.RecordResult(projA, new SyncOperationResult { Project = projA.Project, Outcome = SyncOutcome.Pushed, Message = "ok" });
+        summary.RecordResult(projB, new SyncOperationResult { Project = projB.Project, Outcome = SyncOutcome.UpToDate, Message = "up-to-date" });
+        summary.RecordResult(projC, new SyncOperationResult { Project = projC.Project, Outcome = SyncOutcome.Blocked, Message = "not cloned", NextStepHint = "clone first" });
+
+        Assert.Equal(1, summary.UpdatedCount);
+        Assert.Equal(1, summary.UpToDateCount);
+        Assert.Single(summary.Issues);
+        Assert.Equal("proj-c", summary.FirstIssueProjectId);
+
+        string zhReport = summary.FormatReport(zhLoc);
+        Assert.Contains("批量 SYNC", zhReport, StringComparison.Ordinal);
+        Assert.Contains("Projects/Gamma", zhReport, StringComparison.Ordinal);
+        Assert.Contains("clone first", zhReport, StringComparison.Ordinal);
+
+        string enReport = summary.FormatReport(enLoc);
+        Assert.Contains("Batch SYNC", enReport, StringComparison.Ordinal);
+        Assert.Contains("Projects/Gamma", enReport, StringComparison.Ordinal);
+
+        BatchSyncRunSummary cleanSummary = new() { Mode = "pull", TotalTargets = 1, SkippedUninitialized = 0 };
+        cleanSummary.RecordResult(projB, new SyncOperationResult { Project = projB.Project, Outcome = SyncOutcome.UpToDate, Message = "ok" });
+        Assert.Null(cleanSummary.FirstIssueProjectId);
+        Assert.Contains("无阻断或异常", cleanSummary.FormatReport(zhLoc), StringComparison.Ordinal);
+        Assert.Contains("no blocks or errors", cleanSummary.FormatReport(enLoc), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BatchSyncPickerDialog_DispatchesKeyboardShortcuts_S_P_U_AndEsc()
+    {
+        using IApplication app = Application.Create();
+        app.Init("ansi");
+        app.Driver!.SetScreenSize(100, 30);
+
+        LocalizationService zhLoc = new(LocalizationService.ZH_CN);
+        List<FourWayStatus> statuses =
+        [
+            new() { Project = new ManagedProjectEntry { Id = "p1", RelPath = "Projects/P1", Initialized = true }, Health = SyncHealth.NeedPull },
+            new() { Project = new ManagedProjectEntry { Id = "p2", RelPath = "Projects/P2", Initialized = true }, Health = SyncHealth.NeedPush },
+            new() { Project = new ManagedProjectEntry { Id = "p3", RelPath = "Projects/P3", Initialized = false }, Health = SyncHealth.PendingInit },
+        ];
+
+        string? RunWithKey(Key keyToPress)
+        {
+            string? picked = "UNSET";
+            using Window host = new() { Width = Dim.Fill(), Height = Dim.Fill() };
+            bool launched = false;
+            bool keySent = false;
+
+            app.AddTimeout(TimeSpan.FromMilliseconds(30), () =>
+            {
+                if (!launched && ReferenceEquals(app.TopRunnableView, host))
+                {
+                    launched = true;
+                    _ = Task.Run(() => app.Invoke(() =>
+                    {
+                        picked = SyncBlockDialogs.ShowBatchSyncPickerDialog(app, statuses, zhLoc);
+                        app.RequestStop(host);
+                    }));
+                    return true;
+                }
+
+                if (launched && !keySent && app.TopRunnableView is Dialog)
+                {
+                    keySent = true;
+                    _ = app.Keyboard.RaiseKeyDownEvent(keyToPress);
+                    return false;
+                }
+
+                return true;
+            });
+
+            app.Run(host);
+            return picked;
+        }
+
+        Assert.Equal("sync", RunWithKey(Key.S));
+        Assert.Equal("pull", RunWithKey(Key.P));
+        Assert.Equal("push", RunWithKey(Key.U));
+        Assert.Null(RunWithKey(Key.Esc));
+    }
 }

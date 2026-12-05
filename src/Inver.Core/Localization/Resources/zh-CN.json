@@ -5,7 +5,7 @@
   "common.state.exists": "已就绪",
   "common.state.missing": "不存在",
 
-  "cli.banner": "Inver (逆元) v{0} — 跨设备、多 Agent 工程上下文同步与版本治理工具",
+  "cli.banner": "Inver v{0} — 跨设备、多 Agent 工程上下文同步与版本治理工具",
   "cli.usage.header": "用法: inver [--lang zh-CN|en-US] <command> [options]",
   "cli.usage.commands": "可用命令:",
   "cli.usage.setup": "  setup [options]             初始化本机配置与基准库（支持 --dev-root / --vault-path / --remote / --local / --device-name / --lang）",
@@ -269,6 +269,7 @@
   "tui.bar.sync": "_Sync",
   "tui.bar.pull": "_Pull",
   "tui.bar.push": "P_ush",
+  "tui.bar.batch": "Al_l",
   "tui.bar.init": "_Init",
   "tui.bar.blank": "_Blank",
   "tui.bar.import": "I_mport",
@@ -586,5 +587,18 @@
   "tui.sync.clone_done": "已克隆受管工程 {0} 至 {1}。",
   "tui.sync.prompt.alert_title": "记录跨机同步告警",
   "tui.sync.prompt.alert_body": "工程 {0} 的上下文代码锚点 `{1}` 在代码远端缺失，疑似来源设备漏执行 git push。\n\n是否立即记录跨机同步告警（Sync Alert）并推送至基准远端，待回到源设备时第一时间拦截消警？",
-  "tui.sync.prompt.alert_proceed": "记录并推送告警"
+  "tui.sync.prompt.alert_proceed": "记录并推送告警",
+
+  "tui.batch.title": "批量同步全部工程",
+  "tui.batch.no_projects": "当前没有已初始化的受管工程可执行批量操作（请先用 Init 或 Blank 初始化工程）。",
+  "tui.batch.overview": "将按当前配置策略对全部 {0} 个已初始化受管工程依次执行批量操作：\n\n  受管总数: {1} | 已初始化: {0} | 待初始化(跳过): {2}\n  需拉取: {3} | 需推送: {4} | 已对齐: {5} | 需关注/异常: {6}\n\n请选择要执行的批量动作（快捷按键: S=全部Sync / P=全部Pull / U=全部Push）：",
+  "tui.batch.btn.sync": "全部 Sync",
+  "tui.batch.btn.pull": "全部 Pull",
+  "tui.batch.btn.push": "全部 Push",
+  "tui.batch.progress": "[批量 {0}] ({1}/{2}) 正在处理 {3}...",
+  "tui.batch.summary.title": "批量 {0} 执行结果",
+  "tui.batch.summary.counts": "批量 {0} 已完成 — 目标工程: {1} | 已同步更新: {2} | 已是最新: {3} | 阻断/冲突/失败: {4} | 跳过未初始化: {5}",
+  "tui.batch.summary.all_ok": "全部已初始化受管工程均已完成同步，无阻断或异常。",
+  "tui.batch.summary.issues_header": "需人工处理的工程 ({0})：",
+  "tui.batch.summary.issues_hint": "提示：主列表已自动聚焦首个异常工程，可直接按 S / P / U / C 逐项交互处理。"
 }

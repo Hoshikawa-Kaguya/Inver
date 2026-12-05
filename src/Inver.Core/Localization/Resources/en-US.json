@@ -269,6 +269,7 @@
   "tui.bar.sync": "_Sync",
   "tui.bar.pull": "_Pull",
   "tui.bar.push": "P_ush",
+  "tui.bar.batch": "Al_l",
   "tui.bar.init": "_Init",
   "tui.bar.blank": "_Blank",
   "tui.bar.import": "I_mport",
@@ -586,5 +587,18 @@
   "tui.sync.clone_done": "Cloned Managed Project {0} to {1}.",
   "tui.sync.prompt.alert_title": "Record Cross-Device Sync Alert",
   "tui.sync.prompt.alert_body": "Anchor commit `{1}` for {0} is missing on Repo Remote (the source device likely forgot to `git push`).\n\nRecord and push a Sync Alert now so the source device is intercepted on return?",
-  "tui.sync.prompt.alert_proceed": "Record & Push Alert"
+  "tui.sync.prompt.alert_proceed": "Record & Push Alert",
+
+  "tui.batch.title": "Batch Sync All Projects",
+  "tui.batch.no_projects": "No initialized Managed Projects available for batch operations (initialize via Init or Blank first).",
+  "tui.batch.overview": "Run a batch operation across all {0} initialized Managed Project(s) using your current sync policies:\n\n  Total: {1} | Initialized: {0} | Uninitialized (skipped): {2}\n  NeedPull: {3} | NeedPush: {4} | Aligned: {5} | Attention/Issues: {6}\n\nChoose a batch action (keys: S=Sync All / P=Pull All / U=Push All):",
+  "tui.batch.btn.sync": "Sync All",
+  "tui.batch.btn.pull": "Pull All",
+  "tui.batch.btn.push": "Push All",
+  "tui.batch.progress": "[Batch {0}] ({1}/{2}) Processing {3}...",
+  "tui.batch.summary.title": "Batch {0} Summary",
+  "tui.batch.summary.counts": "Batch {0} finished — Targets: {1} | Updated: {2} | Up-to-date: {3} | Blocked/Conflict/Failed: {4} | Skipped uninitialized: {5}",
+  "tui.batch.summary.all_ok": "All initialized Managed Projects completed cleanly with no blocks or errors.",
+  "tui.batch.summary.issues_header": "Projects requiring attention ({0}):",
+  "tui.batch.summary.issues_hint": "Tip: The project list has focused the first project with issues; press S / P / U / C to resolve interactively."
 }

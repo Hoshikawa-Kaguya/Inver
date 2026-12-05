@@ -250,6 +250,7 @@ public sealed class InverTuiHost
             [KeyCode.S] = Defer(() => TriggerSyncOperation("sync")),
             [KeyCode.P] = Defer(() => TriggerSyncOperation("pull")),
             [KeyCode.U] = Defer(() => TriggerSyncOperation("push")),
+            [KeyCode.L] = Defer(TriggerBatchSync),
             [KeyCode.I] = Defer(TriggerInit),
             [KeyCode.B] = Defer(TriggerBlankInit),
             [KeyCode.M] = Defer(TriggerImport),
@@ -301,6 +302,7 @@ public sealed class InverTuiHost
             TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.sync"), Defer(() => TriggerSyncOperation("sync"))),
             TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.pull"), Defer(() => TriggerSyncOperation("pull"))),
             TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.push"), Defer(() => TriggerSyncOperation("push"))),
+            TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.batch"), Defer(TriggerBatchSync)),
             TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.init"), Defer(TriggerInit)),
             TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.blank"), Defer(TriggerBlankInit)),
             TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.import"), Defer(TriggerImport)),
@@ -910,6 +912,131 @@ public sealed class InverTuiHost
 
         _ = MessageBox.ErrorQuery(_app, mode.ToUpperInvariant(), summary, _loc.GetString("tui.dialog.ok"));
         TriggerRefresh(selected.Project.Id, fetchRemotes: false);
+    }
+
+    private void TriggerBatchSync()
+    {
+        if (_app is null)
+        {
+            return;
+        }
+
+        List<FourWayStatus> snapshot = [.. _statuses];
+        List<FourWayStatus> targets = [.. snapshot.Where(s => s.Project.Initialized)];
+        if (targets.Count == 0)
+        {
+            _ = MessageBox.Query(
+                _app,
+                _loc.GetString("tui.batch.title"),
+                _loc.GetString("tui.batch.no_projects"),
+                _loc.GetString("tui.dialog.ok"));
+            return;
+        }
+
+        string? mode = SyncBlockDialogs.ShowBatchSyncPickerDialog(_app, snapshot, _loc);
+        if (string.IsNullOrEmpty(mode))
+        {
+            return;
+        }
+
+        RunBatchSyncInBackground(mode, targets, snapshot.Count - targets.Count);
+    }
+
+    private void RunBatchSyncInBackground(string mode, List<FourWayStatus> targets, int skippedUninitialized)
+    {
+        if (_app is null)
+        {
+            return;
+        }
+
+        if (!TryBeginBusy())
+        {
+            AppendActivity(_loc.GetString("tui.status.busy_ignored"));
+            return;
+        }
+
+        PushOptions pushOptions = new()
+        {
+            PushCodeRepo = _config.Sync.AssistedRepoPush == AssistedRepoPushPolicy.Auto,
+            IgnoreStaleEvidence = _config.Sync.StaleEvidence == StaleEvidencePolicy.Ignore,
+        };
+        PullOptions pullOptions = new()
+        {
+            SkipCodePull = !_config.Sync.AutoPullCode,
+        };
+
+        string modeLabel = mode.ToUpperInvariant();
+        AppendActivity(_loc.Format("tui.status.busy", $"{mode} all ({targets.Count})"));
+
+        _ = Task.Run(async () =>
+        {
+            BatchSyncRunSummary summary = new()
+            {
+                Mode = mode,
+                TotalTargets = targets.Count,
+                SkippedUninitialized = skippedUninitialized,
+            };
+
+            bool engineInitialized = false;
+            try
+            {
+                SyncEngine engine = await CreateSyncEngineAsync();
+                engineInitialized = true;
+                for (int index = 0; index < targets.Count; index++)
+                {
+                    FourWayStatus item = targets[index];
+                    AppendActivity(_loc.Format("tui.batch.progress", modeLabel, index + 1, targets.Count, item.Project.RelPath));
+
+                    try
+                    {
+                        SyncOperationResult result = mode switch
+                        {
+                            "pull" => await engine.PullProjectAsync(item.Project.Id, pullOptions),
+                            "push" => await engine.PushProjectAsync(item.Project.Id, pushOptions),
+                            _ => await engine.SyncProjectAsync(
+                                item.Project.Id,
+                                new SyncOptions
+                                {
+                                    Push = pushOptions,
+                                    Pull = pullOptions,
+                                }),
+                        };
+
+                        summary.RecordResult(item, result);
+                        AppendActivity($"[{result.Outcome}] {item.Project.RelPath}: {result.Message}");
+                    }
+                    catch (Exception ex) when (IsHandledOperationalException(ex))
+                    {
+                        summary.RecordError(item, ex.Message);
+                        AppendActivity(_loc.Format("cli.error.prefix", $"{item.Project.RelPath}: {ex.Message}"));
+                    }
+                }
+            }
+            catch (Exception ex) when (IsHandledOperationalException(ex))
+            {
+                string errText = _loc.Format("cli.error.prefix", ex.Message);
+                AppendActivity(errText);
+                EndBusy();
+                _app.Invoke(() =>
+                {
+                    _ = MessageBox.ErrorQuery(_app, _loc.GetString("tui.batch.title"), ex.Message, _loc.GetString("tui.dialog.ok"));
+                });
+                return;
+            }
+            finally
+            {
+                EndBusy();
+            }
+
+            if (engineInitialized)
+            {
+                _app.Invoke(() =>
+                {
+                    SyncBlockDialogs.ShowBatchSyncSummaryDialog(_app, summary, _loc);
+                    TriggerRefresh(summary.FirstIssueProjectId ?? GetSelectedManagedStatus()?.Project.Id, fetchRemotes: false);
+                });
+            }
+        });
     }
 
     private void HandleMissingLocalRepoClonePrompt(FourWayStatus selected)

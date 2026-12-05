@@ -1443,6 +1443,210 @@ public static class SyncBlockDialogs
         return (launchAgent, agentChoices[agentIdx], resolvedAny);
     }
 
+    /// <summary>
+    /// 展示一键批量同步全部已初始化受管工程的动作选择弹窗（支持点击或直按 S / P / U）。
+    /// </summary>
+    /// <param name="app">当前 Terminal.Gui 应用实例。</param>
+    /// <param name="statuses">全部受管工程状态快照。</param>
+    /// <param name="loc">多语言服务。</param>
+    /// <returns>选中的批量模式（<c>"sync"</c> / <c>"pull"</c> / <c>"push"</c>），取消返回 <c>null</c>。</returns>
+    public static string? ShowBatchSyncPickerDialog(
+        IApplication app,
+        IReadOnlyList<FourWayStatus> statuses,
+        ILocalizationService loc)
+    {
+        ArgumentNullException.ThrowIfNull(app);
+        ArgumentNullException.ThrowIfNull(statuses);
+        ArgumentNullException.ThrowIfNull(loc);
+
+        int total = statuses.Count;
+        int initialized = 0;
+        int needPull = 0;
+        int needPush = 0;
+        int aligned = 0;
+        foreach (FourWayStatus status in statuses)
+        {
+            if (!status.Project.Initialized)
+            {
+                continue;
+            }
+
+            initialized++;
+            switch (status.Health)
+            {
+                case SyncHealth.NeedPull:
+                    needPull++;
+                    break;
+                case SyncHealth.NeedPush:
+                    needPush++;
+                    break;
+                case SyncHealth.Aligned:
+                    aligned++;
+                    break;
+            }
+        }
+
+        int uninitialized = total - initialized;
+        int attention = Math.Max(0, initialized - needPull - needPush - aligned);
+
+        using NonClosingModalDialog dialog = new()
+        {
+            Title = loc.GetString("tui.batch.title"),
+            Width = 80,
+            Height = 13,
+        };
+
+#pragma warning disable CS0618
+        TextView overviewView = new()
+#pragma warning restore CS0618
+        {
+            X = 1,
+            Y = 1,
+            Width = Dim.Fill(1),
+            Height = Dim.Fill(3),
+            ReadOnly = true,
+            Multiline = true,
+            WordWrap = true,
+            CanFocus = false,
+            Text = loc.Format("tui.batch.overview", initialized, total, uninitialized, needPull, needPush, aligned, attention),
+        };
+
+        string? selectedMode = null;
+
+        void Choose(string? mode)
+        {
+            selectedMode = mode;
+            app.RequestStop(dialog);
+        }
+
+        Button syncBtn = new()
+        {
+            Text = loc.GetString("tui.batch.btn.sync"),
+            IsDefault = true,
+        };
+        Button pullBtn = new()
+        {
+            Text = loc.GetString("tui.batch.btn.pull"),
+        };
+        Button pushBtn = new()
+        {
+            Text = loc.GetString("tui.batch.btn.push"),
+        };
+        Button cancelBtn = new()
+        {
+            Text = loc.GetString("tui.dialog.cancel"),
+        };
+
+        syncBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            Choose("sync");
+        };
+        pullBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            Choose("pull");
+        };
+        pushBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            Choose("push");
+        };
+        cancelBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            Choose(null);
+        };
+
+        dialog.KeyDown += (_, key) =>
+        {
+            if (key.Handled || key.IsCtrl || key.IsAlt)
+            {
+                return;
+            }
+
+            KeyCode baseCode = key.KeyCode & ~(KeyCode.ShiftMask | KeyCode.CtrlMask | KeyCode.AltMask);
+            switch (baseCode)
+            {
+                case KeyCode.S:
+                    key.Handled = true;
+                    Choose("sync");
+                    break;
+                case KeyCode.P:
+                    key.Handled = true;
+                    Choose("pull");
+                    break;
+                case KeyCode.U:
+                    key.Handled = true;
+                    Choose("push");
+                    break;
+            }
+        };
+
+        dialog.Add(overviewView);
+        dialog.AddButton(syncBtn);
+        dialog.AddButton(pullBtn);
+        dialog.AddButton(pushBtn);
+        dialog.AddButton(cancelBtn);
+        syncBtn.SetFocus();
+        app.Run(dialog);
+        return selectedMode;
+    }
+
+    /// <summary>
+    /// 展示批量 Sync / Pull / Push 的结构化汇总报告（含阻断/冲突/失败工程清单与后续处理提示）。
+    /// </summary>
+    /// <param name="app">当前 Terminal.Gui 应用实例。</param>
+    /// <param name="summary">批量执行结果汇总对象。</param>
+    /// <param name="loc">多语言服务。</param>
+    internal static void ShowBatchSyncSummaryDialog(
+        IApplication app,
+        BatchSyncRunSummary summary,
+        ILocalizationService loc)
+    {
+        ArgumentNullException.ThrowIfNull(app);
+        ArgumentNullException.ThrowIfNull(summary);
+        ArgumentNullException.ThrowIfNull(loc);
+
+        using NonClosingModalDialog dialog = new()
+        {
+            Title = loc.Format("tui.batch.summary.title", summary.Mode.ToUpperInvariant()),
+            Width = Dim.Percent(82),
+            Height = summary.Issues.Count > 0 ? Dim.Percent(68) : 11,
+        };
+
+#pragma warning disable CS0618
+        TextView reportView = new()
+#pragma warning restore CS0618
+        {
+            X = 1,
+            Y = 1,
+            Width = Dim.Fill(1),
+            Height = Dim.Fill(3),
+            ReadOnly = true,
+            Multiline = true,
+            WordWrap = true,
+            ViewportSettings = ViewportSettingsFlags.HasVerticalScrollBar,
+            Text = summary.FormatReport(loc),
+        };
+
+        Button okBtn = new()
+        {
+            Text = loc.GetString("tui.dialog.ok"),
+            IsDefault = true,
+        };
+        okBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            app.RequestStop(dialog);
+        };
+
+        dialog.Add(reportView);
+        dialog.AddButton(okBtn);
+        okBtn.SetFocus();
+        app.Run(dialog);
+    }
+
     private static string FormatDisposition(ImportSecretDisposition disposition, ILocalizationService loc) => disposition switch
     {
         ImportSecretDisposition.ConvertToSealedSecret => loc.GetString("tui.import.disp.seal"),
@@ -1500,4 +1704,111 @@ internal sealed class LeakFindingFileGroup
     /// 指示该文件是否包含至少一条本工程已知加密凭据命中。
     /// </summary>
     public bool HasKnownProjectSecret => KnownProjectSecretCount > 0;
+}
+
+/// <summary>
+/// 批量 Sync / Pull / Push 中的单个阻断、冲突或异常工程条目。
+/// </summary>
+internal sealed class BatchSyncIssueItem
+{
+    public required string ProjectId { get; init; }
+
+    public required string RelPath { get; init; }
+
+    public required string OutcomeLabel { get; init; }
+
+    public required string Detail { get; init; }
+}
+
+/// <summary>
+/// 一键批量 Sync / Pull / Push 执行统计与纯文本报告生成器。
+/// </summary>
+internal sealed class BatchSyncRunSummary
+{
+    public required string Mode { get; init; }
+
+    public int TotalTargets { get; init; }
+
+    public int SkippedUninitialized { get; init; }
+
+    public int UpdatedCount { get; private set; }
+
+    public int UpToDateCount { get; private set; }
+
+    public List<BatchSyncIssueItem> Issues { get; } = [];
+
+    public string? FirstIssueProjectId => Issues.Count > 0 ? Issues[0].ProjectId : null;
+
+    public void RecordResult(FourWayStatus status, SyncOperationResult result)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+        ArgumentNullException.ThrowIfNull(result);
+
+        if (result.Outcome == SyncOutcome.UpToDate)
+        {
+            UpToDateCount++;
+            return;
+        }
+
+        if (result.IsSuccess)
+        {
+            UpdatedCount++;
+            return;
+        }
+
+        string detail = string.IsNullOrWhiteSpace(result.NextStepHint)
+            ? result.Message
+            : $"{result.Message} ({result.NextStepHint})";
+        Issues.Add(new BatchSyncIssueItem
+        {
+            ProjectId = status.Project.Id,
+            RelPath = status.Project.RelPath,
+            OutcomeLabel = result.Outcome.ToString(),
+            Detail = detail,
+        });
+    }
+
+    public void RecordError(FourWayStatus status, string errorMessage)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+        Issues.Add(new BatchSyncIssueItem
+        {
+            ProjectId = status.Project.Id,
+            RelPath = status.Project.RelPath,
+            OutcomeLabel = "Error",
+            Detail = errorMessage,
+        });
+    }
+
+    public string FormatReport(ILocalizationService loc)
+    {
+        ArgumentNullException.ThrowIfNull(loc);
+
+        StringBuilder sb = new();
+        sb.AppendLine(loc.Format(
+            "tui.batch.summary.counts",
+            Mode.ToUpperInvariant(),
+            TotalTargets,
+            UpdatedCount,
+            UpToDateCount,
+            Issues.Count,
+            SkippedUninitialized));
+        sb.AppendLine();
+
+        if (Issues.Count == 0)
+        {
+            sb.AppendLine(loc.GetString("tui.batch.summary.all_ok"));
+            return sb.ToString().TrimEnd();
+        }
+
+        sb.AppendLine(loc.Format("tui.batch.summary.issues_header", Issues.Count));
+        foreach (BatchSyncIssueItem issue in Issues)
+        {
+            sb.AppendLine(CultureInfo.InvariantCulture, $"  - [{issue.OutcomeLabel}] {issue.RelPath}: {issue.Detail}");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine(loc.GetString("tui.batch.summary.issues_hint"));
+        return sb.ToString().TrimEnd();
+    }
 }
