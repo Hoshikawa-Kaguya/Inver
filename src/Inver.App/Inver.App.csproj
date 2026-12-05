@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Inver.App.Tests" />
+    <PackageReference Include="Markdig" Version="1.4.2" />
     <PackageReference Include="Terminal.Gui" Version="2.6.0" />
   </ItemGroup>
   <ItemGroup>

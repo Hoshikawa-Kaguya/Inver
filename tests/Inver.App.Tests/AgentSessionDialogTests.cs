@@ -5,6 +5,7 @@ using Inver.App.Tui;
 using Inver.Core.Configuration;
 using Inver.Core.Localization;
 using Terminal.Gui.App;
+using Terminal.Gui.Drivers;
 using Terminal.Gui.Input;
 using Terminal.Gui.ViewBase;
 using Terminal.Gui.Views;
@@ -12,16 +13,42 @@ using Xunit;
 
 namespace Inver.App.Tests;
 
+[Collection("TerminalGui")]
 public sealed class AgentSessionDialogTests
 {
     [Fact]
-    public async Task ShowModal_EnterAndClickSendMultiTurn_AndCloseDoesNotDeadlockUnderMainLoopSyncContext()
+    public void CjkFriendlyMarkdownPipeline_RendersCjkPunctuationBoldCorrectly()
     {
+        Markdig.MarkdownPipeline pipeline = TuiThemeManager.GetCjkFriendlyMarkdownPipeline();
+        string html = Markdig.Markdown.ToHtml("前置**中文（括号）**后续与**“引号”**测试", pipeline);
+
+        Assert.Contains("<strong>中文（括号）</strong>", html, StringComparison.Ordinal);
+        Assert.Contains("<strong>“引号”</strong>", html, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void InputKeyClassification_SupportsShiftCtrlEnterAndCtrlJNewLine_AndBareEnterSend()
+    {
+        Assert.True(AgentSessionDialog.IsSendKey(Key.Enter));
+        Assert.False(AgentSessionDialog.IsNewLineKey(Key.Enter));
+
+        Assert.True(AgentSessionDialog.IsNewLineKey(Key.Enter.WithShift));
+        Assert.True(AgentSessionDialog.IsNewLineKey(Key.Enter.WithCtrl));
+        Assert.True(AgentSessionDialog.IsNewLineKey(new Key(KeyCode.CtrlMask | (KeyCode)'\n')));
+        Assert.True(AgentSessionDialog.IsNewLineKey(Key.J.WithCtrl));
+        Assert.False(AgentSessionDialog.IsSendKey(Key.Enter.WithShift));
+        Assert.False(AgentSessionDialog.IsSendKey(Key.Enter.WithCtrl));
+    }
+
+    [Fact]
+    public async Task ShowModal_MultilineNewLine_MarkdownWrapping_SpinnerAndSlashDone_WorkWithoutDeadlock()
+    {
+        TuiThemeManager.ApplyTheme(TuiThemeMode.Dark);
         using IApplication app = Application.Create();
         app.Init("ansi");
         app.Driver!.SetScreenSize(120, 40);
 
-        AsyncDisposeFakeRunner runner = new(slowTurnDelayMs: 60);
+        AsyncDisposeFakeRunner runner = new(slowTurnDelayMs: 80);
         AgentSessionRequest request = new()
         {
             WorkingDirectory = Environment.CurrentDirectory,
@@ -41,17 +68,19 @@ public sealed class AgentSessionDialogTests
         AgentSessionDialog? createdDialogHost = null;
         bool modalOpened = false;
         bool modalReturned = false;
-        bool sentTurn2ByEnter = false;
-        bool verifiedListEnterDoesNotClose = false;
+        bool observedSpinnerWhileWorking = false;
+        bool sentTurn2Multiline = false;
+        bool verifiedMarkdownEnterDoesNotClose = false;
         bool sentTurn3ByClick = false;
-        bool clickedClose = false;
+        bool closedBySlashDone = false;
         int tickCount = 0;
 
         Rectangle dialogViewport = Rectangle.Empty;
         Rectangle inputFrame = Rectangle.Empty;
         Rectangle sendFrame = Rectangle.Empty;
         Rectangle closeFrame = Rectangle.Empty;
-        List<string> finalTranscript = [];
+        string finalMarkdown = string.Empty;
+        bool hasHorizontalScrollBar = true;
         string? inputTextAfterEnter = null;
         bool sendEnabledImmediatelyAfterEnter = true;
         bool dialogStillRunningAfterEnter = false;
@@ -67,7 +96,6 @@ public sealed class AgentSessionDialogTests
                 modalOpened = true;
                 _ = Task.Run(() => app.Invoke(() =>
                 {
-                    // 在 MainLoopSyncContext 活跃的主循环 Invoke 回调中嵌套打开模态弹窗（与 InverTuiHost 真实调用路径一致）。
                     using AgentSessionDialog dialogHost = new(
                         app,
                         runner,
@@ -84,79 +112,84 @@ public sealed class AgentSessionDialogTests
 
             if (top is Dialog dialog)
             {
-                ListView? transcriptView = dialog.SubViews.OfType<ListView>().FirstOrDefault();
-                TextField? inputField = dialog.SubViews.OfType<TextField>().FirstOrDefault();
+                Markdown? transcriptView = dialog.SubViews.OfType<Markdown>().FirstOrDefault();
+                SpinnerView? spinner = dialog.SubViews.OfType<SpinnerView>().FirstOrDefault();
+#pragma warning disable CS0618
+                TextView? inputView = dialog.SubViews.OfType<TextView>().FirstOrDefault();
+#pragma warning restore CS0618
                 List<Button> buttons = [.. dialog.SubViews.OfType<Button>()];
                 Button? sendButton = buttons.FirstOrDefault();
                 Button? closeButton = buttons.LastOrDefault();
 
-                if (transcriptView is null || inputField is null || sendButton is null || closeButton is null)
+                if (transcriptView is null || spinner is null || inputView is null || sendButton is null || closeButton is null)
                 {
                     return true;
                 }
 
-                // 1. 首轮结束后验证中文按钮布局不越界不重叠，然后在输入框输入中文并按 Enter 发送第 2 轮。
-                if (!sentTurn2ByEnter && runner.CompletedTurns >= 1 && sendButton.Enabled)
+                if (!sendButton.Enabled && spinner.Visible)
+                {
+                    observedSpinnerWhileWorking = true;
+                }
+
+                // 1. 首轮结束后验证多行输入（Shift+Enter 插入换行、Enter 发送）与布局无重叠。
+                if (!sentTurn2Multiline && runner.CompletedTurns >= 1 && sendButton.Enabled)
                 {
                     dialogViewport = dialog.Viewport;
-                    inputFrame = inputField.Frame;
+                    inputFrame = inputView.Frame;
                     sendFrame = sendButton.Frame;
                     closeFrame = closeButton.Frame;
+                    hasHorizontalScrollBar = (transcriptView.ViewportSettings & ViewportSettingsFlags.HasHorizontalScrollBar) != 0;
 
-                    sentTurn2ByEnter = true;
-                    inputField.SetFocus();
-                    inputField.Text = "1.当前阶段为稳定维护阶段。2.是。";
+                    sentTurn2Multiline = true;
+                    inputView.SetFocus();
+                    inputView.Text = "第一行说明";
+                    inputView.MoveEnd();
+                    _ = app.Keyboard.RaiseKeyDownEvent(Key.Enter.WithShift);
+                    inputView.InsertText("第二行补充");
                     _ = app.Keyboard.RaiseKeyDownEvent(Key.Enter);
-                    inputTextAfterEnter = inputField.Text;
+
+                    inputTextAfterEnter = inputView.Text;
                     sendEnabledImmediatelyAfterEnter = sendButton.Enabled;
                     dialogStillRunningAfterEnter = ((IRunnable)dialog).IsRunning && !((IRunnable)dialog).StopRequested;
                     return true;
                 }
 
-                // 2. 在对话列表聚焦时按 Enter 也不应误关闭会话窗。
-                if (sentTurn2ByEnter && !verifiedListEnterDoesNotClose && runner.CompletedTurns >= 2 && sendButton.Enabled)
+                // 2. 在 Markdown 视口聚焦时按 Enter 不应误关闭会话窗。
+                if (sentTurn2Multiline && !verifiedMarkdownEnterDoesNotClose && runner.CompletedTurns >= 2 && sendButton.Enabled)
                 {
-                    verifiedListEnterDoesNotClose = true;
+                    verifiedMarkdownEnterDoesNotClose = true;
                     transcriptView.SetFocus();
                     _ = app.Keyboard.RaiseKeyDownEvent(Key.Enter);
                     return true;
                 }
 
-                // 3. 验证鼠标点击发送按钮触发第 3 轮，且禁用发送按钮前已将焦点安全归还到输入框。
-                if (verifiedListEnterDoesNotClose && !sentTurn3ByClick && sendButton.Enabled)
+                // 3. 验证鼠标点击发送按钮触发第 3 轮，且焦点安全归还到输入框。
+                if (verifiedMarkdownEnterDoesNotClose && !sentTurn3ByClick && sendButton.Enabled)
                 {
                     sentTurn3ByClick = true;
-                    inputField.SetFocus();
-                    inputField.Text = "第 3 轮追问";
+                    inputView.SetFocus();
+                    inputView.Text = "第 3 轮追问";
                     Point sendScreenPos = sendButton.ViewportToScreen(new Point(1, 0));
                     app.Mouse.RaiseMouseEvent(new Mouse { ScreenPosition = sendScreenPos, Flags = MouseFlags.LeftButtonPressed });
                     app.Mouse.RaiseMouseEvent(new Mouse { ScreenPosition = sendScreenPos, Flags = MouseFlags.LeftButtonReleased });
                     app.Mouse.RaiseMouseEvent(new Mouse { ScreenPosition = sendScreenPos, Flags = MouseFlags.LeftButtonClicked });
-                    inputFocusedAfterClickSend = inputField.HasFocus;
+                    inputFocusedAfterClickSend = inputView.HasFocus;
                     return true;
                 }
 
-                // 4. 第 3 轮完成后点击结束关闭按钮，验证主线程绝不与异步 DisposeAsync 发生死锁。
-                if (sentTurn3ByClick && !clickedClose && runner.CompletedTurns >= 3 && sendButton.Enabled)
+                // 4. 第 3 轮完成后输入 /done 按 Enter 优雅退出，且主线程绝不死锁。
+                if (sentTurn3ByClick && !closedBySlashDone && runner.CompletedTurns >= 3 && sendButton.Enabled)
                 {
-                    clickedClose = true;
-                    if (transcriptView.Source is not null)
-                    {
-                        for (int index = 0; index < transcriptView.Source.Count; index++)
-                        {
-                            finalTranscript.Add(transcriptView.Source.ToList()[index]?.ToString() ?? string.Empty);
-                        }
-                    }
-
-                    Point closeScreenPos = closeButton.ViewportToScreen(new Point(1, 0));
-                    app.Mouse.RaiseMouseEvent(new Mouse { ScreenPosition = closeScreenPos, Flags = MouseFlags.LeftButtonPressed });
-                    app.Mouse.RaiseMouseEvent(new Mouse { ScreenPosition = closeScreenPos, Flags = MouseFlags.LeftButtonReleased });
-                    app.Mouse.RaiseMouseEvent(new Mouse { ScreenPosition = closeScreenPos, Flags = MouseFlags.LeftButtonClicked });
+                    closedBySlashDone = true;
+                    finalMarkdown = transcriptView.Text ?? string.Empty;
+                    inputView.SetFocus();
+                    inputView.Text = "/done";
+                    _ = app.Keyboard.RaiseKeyDownEvent(Key.Enter);
                     return true;
                 }
             }
 
-            if (tickCount >= 160)
+            if (tickCount >= 180)
             {
                 if (top is Dialog stuckDialog)
                 {
@@ -172,21 +205,24 @@ public sealed class AgentSessionDialogTests
 
         app.Run(mainWindow);
 
-        Assert.True(modalReturned, "ShowModal 未能正常退出（疑似发生主循环死锁或关闭按钮失效）。");
-        Assert.True(dialogStillRunningAfterEnter, "在输入框按 Enter 发送回复不应关闭会话弹窗。");
+        Assert.True(modalReturned, "ShowModal 未能正常退出。");
+        Assert.True(observedSpinnerWhileWorking, "Agent 工作期间未展示工作态 Spinner 图标。");
+        Assert.False(hasHorizontalScrollBar, "输出区应禁用横向滚动条。");
+        Assert.True(dialogStillRunningAfterEnter, "按 Enter 发送回复不应关闭会话弹窗。");
         Assert.Equal(string.Empty, inputTextAfterEnter);
         Assert.False(sendEnabledImmediatelyAfterEnter);
         Assert.True(inputFocusedAfterClickSend);
         Assert.Equal(3, runner.CompletedTurns);
-        Assert.Equal(["initial prompt", "1.当前阶段为稳定维护阶段。2.是。", "第 3 轮追问"], runner.ReceivedPrompts);
+        Assert.Equal("initial prompt", runner.ReceivedPrompts[0]);
+        Assert.Contains("第一行说明", runner.ReceivedPrompts[1], StringComparison.Ordinal);
+        Assert.Contains("第二行补充", runner.ReceivedPrompts[1], StringComparison.Ordinal);
+        Assert.Contains('\n', runner.ReceivedPrompts[1]);
+        Assert.Equal("第 3 轮追问", runner.ReceivedPrompts[2]);
 
-        string joinedTranscript = string.Join('\n', finalTranscript);
-        Assert.Contains("Reply#1: initial prompt", joinedTranscript, StringComparison.Ordinal);
-        Assert.Contains("> 1.当前阶段为稳定维护阶段。2.是。", joinedTranscript, StringComparison.Ordinal);
-        Assert.Contains("Reply#2: 1.当前阶段为稳定维护阶段。2.是。", joinedTranscript, StringComparison.Ordinal);
-        Assert.Contains("Reply#3: 第 3 轮追问", joinedTranscript, StringComparison.Ordinal);
+        Assert.Contains("Reply#1: initial prompt", finalMarkdown, StringComparison.Ordinal);
+        Assert.Contains("**中文（测试）**", finalMarkdown, StringComparison.Ordinal);
+        Assert.Contains("Reply#3: 第 3 轮追问", finalMarkdown, StringComparison.Ordinal);
 
-        // 验证中文按钮布局完全落在弹窗可视区内且彼此无重叠。
         Assert.True(inputFrame.Right < sendFrame.Left, $"输入框({inputFrame})与发送按钮({sendFrame})重叠。");
         Assert.True(sendFrame.Right < closeFrame.Left, $"发送按钮({sendFrame})与关闭按钮({closeFrame})重叠。");
         Assert.True(closeFrame.Right <= dialogViewport.Width, $"关闭按钮({closeFrame})超出弹窗右边界({dialogViewport.Width})。");
@@ -199,6 +235,7 @@ public sealed class AgentSessionDialogTests
     [Fact]
     public async Task ShowModal_EscapeClosesMidTurnWithoutDeadlock_AndLayoutFitsInEnUs()
     {
+        TuiThemeManager.ApplyTheme(TuiThemeMode.Dark);
         using IApplication app = Application.Create();
         app.Init("ansi");
         app.Driver!.SetScreenSize(100, 32);
@@ -379,12 +416,19 @@ public sealed class AgentSessionDialogTests
                 };
             }
 
+            yield return new AgentStreamEvent
+            {
+                Kind = AgentEventKind.Status,
+                SessionId = SessionId,
+                Text = "分析上下文中...",
+            };
+
             await Task.Delay(_turnDelayMs, cancellationToken).ConfigureAwait(false);
             yield return new AgentStreamEvent
             {
                 Kind = AgentEventKind.AssistantTextDelta,
                 SessionId = SessionId,
-                Text = $"Reply#{turn}: {prompt}",
+                Text = $"**中文（测试）**Reply#{turn}: {prompt}",
             };
             yield return new AgentStreamEvent
             {
@@ -399,7 +443,6 @@ public sealed class AgentSessionDialogTests
 
         public async ValueTask DisposeAsync()
         {
-            // 故意不写 ConfigureAwait(false)，以真实复现旧版在 UI 线程同步阻塞 Wait 时的 MainLoopSyncContext 死锁风险。
             await Task.Delay(50);
             Interlocked.Increment(ref _owner.DisposeCount);
         }

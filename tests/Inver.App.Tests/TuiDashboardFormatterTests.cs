@@ -14,6 +14,7 @@ using Xunit;
 
 namespace Inver.App.Tests;
 
+[Collection("TerminalGui")]
 public sealed class TuiDashboardFormatterTests
 {
     [Fact]
@@ -238,5 +239,30 @@ public sealed class TuiDashboardFormatterTests
         _ = app.Keyboard.RaiseKeyDownEvent(Key.B);
         Assert.Empty(fired);
         Assert.Equal("ub", field.Text);
+    }
+
+    [Fact]
+    public void TuiThemeManager_AppliesUnderlinedMnemonicMenuAndCreatesCleanShortcuts()
+    {
+        TuiThemeManager.ApplyTheme(TuiThemeMode.Dark);
+        Terminal.Gui.Drawing.Scheme menuScheme = Terminal.Gui.Configuration.SchemeManager.GetScheme(Terminal.Gui.Drawing.Schemes.Menu);
+        Assert.True((menuScheme.HotNormal.Style & Terminal.Gui.Drawing.TextStyle.Underline) != 0);
+
+        Shortcut configShortcut = TuiThemeManager.CreateMnemonicShortcut("C_onfig", () => { });
+        Assert.False(configShortcut.BindKeyToApplication);
+        Assert.NotNull(configShortcut.KeyView);
+        Assert.False(configShortcut.KeyView!.Visible);
+        Assert.NotNull(configShortcut.CommandView);
+        Assert.Equal(new System.Text.Rune('_'), configShortcut.CommandView!.HotKeySpecifier);
+
+        Shortcut refreshShortcut = TuiThemeManager.CreateFunctionKeyShortcut(Key.F5, "Refresh", () => { });
+        Assert.Equal(Key.F5, refreshShortcut.Key);
+        Assert.False(refreshShortcut.BindKeyToApplication);
+
+        Assert.Equal("ansi", TuiThemeManager.ResolveDriverName(TerminalDriverMode.Ansi));
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Equal("windows", TuiThemeManager.ResolveDriverName(TerminalDriverMode.Auto));
+        }
     }
 }

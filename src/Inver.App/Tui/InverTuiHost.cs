@@ -12,6 +12,7 @@ using Inver.Core.Import;
 using Inver.Core.Inspection;
 using Inver.Core.Localization;
 using Inver.Core.Paths;
+using Inver.Core.Security;
 using Inver.Core.Sync;
 using Inver.Git;
 using Inver.Mcp;
@@ -26,7 +27,8 @@ using Terminal.Gui.Views;
 namespace Inver.App.Tui;
 
 /// <summary>
-/// Inver 基于 <c>Terminal.Gui v2</c> 的全屏交互式 TUI 主控制台宿主，集成单实例 IPC 聚焦刷新与无头 Agent 托管会话窗。
+/// Inver 基于 <c>Terminal.Gui v2</c> 的全屏交互式 TUI 主控制台宿主，集成单实例 IPC 聚焦刷新、
+/// 深色主题、词内下划线快捷键、自动换行详情与日志、无头 Agent 会话窗、完整凭据/防泄漏管理与独立 Config 配置中心。
 /// </summary>
 public sealed class InverTuiHost
 {
@@ -94,9 +96,11 @@ public sealed class InverTuiHost
         await using TuiIpcServer ipcServer = new(_config.VaultPath, HandleIpcMessage);
         ipcServer.Start();
 
+        TuiThemeManager.ApplyTheme(_config.Tui.Theme);
+
         using IApplication app = Application.Create();
         _app = app;
-        app.Init();
+        InitializeApplicationDriver(app, _config.Tui.TerminalDriver);
 
         using Window mainWindow = BuildMainWindow(app, out TuiViewHandles views);
         _views = views;
@@ -106,6 +110,27 @@ public sealed class InverTuiHost
         _views = null;
         _app = null;
         return 0;
+    }
+
+    private static void InitializeApplicationDriver(IApplication app, TerminalDriverMode mode)
+    {
+        string driverName = TuiThemeManager.ResolveDriverName(mode);
+        try
+        {
+            app.Init(driverName);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or PlatformNotSupportedException)
+        {
+            // 若指定原生驱动在当前终端（如无控制台句柄或特殊仿真器）初始化失败，优雅降级至跨平台 ansi 驱动。
+            if (!string.Equals(driverName, "ansi", StringComparison.OrdinalIgnoreCase))
+            {
+                app.Init("ansi");
+            }
+            else
+            {
+                throw;
+            }
+        }
     }
 
     private Window BuildMainWindow(IApplication app, out TuiViewHandles views)
@@ -143,6 +168,7 @@ public sealed class InverTuiHost
             Y = 0,
             Width = Dim.Fill(),
             Height = Dim.Fill(),
+            ViewportSettings = ViewportSettingsFlags.HasVerticalScrollBar,
         };
         projectListView.ValueChanged += (_, _) => RenderSelectedDetails();
         projectsFrame.Add(projectListView);
@@ -156,40 +182,37 @@ public sealed class InverTuiHost
             Height = Dim.Fill(2),
         };
 
-        ListView detailView = new()
+#pragma warning disable CS0618
+        // 使用自动换行只读 TextView 替代单行 ListView，确保长路径、状态摘要与报错信息绝不横向截断。
+        TextView detailView = new()
         {
             X = 0,
             Y = 0,
             Width = Dim.Fill(),
             Height = Dim.Fill(ACTIVITY_LOG_HEIGHT),
+            ReadOnly = true,
+            Multiline = true,
+            WordWrap = true,
+            ViewportSettings = ViewportSettingsFlags.HasVerticalScrollBar,
+            Text = _loc.GetString("tui.status.loading"),
         };
-        detailView.SetSource(new ObservableCollection<string>([_loc.GetString("tui.status.loading")]));
 
-        ListView activityView = new()
+        TextView activityView = new()
         {
             X = 0,
             Y = Pos.AnchorEnd(ACTIVITY_LOG_HEIGHT),
             Width = Dim.Fill(),
             Height = ACTIVITY_LOG_HEIGHT,
+            ReadOnly = true,
+            Multiline = true,
+            WordWrap = true,
+            ViewportSettings = ViewportSettingsFlags.HasVerticalScrollBar,
         };
+#pragma warning restore CS0618
 
         detailFrame.Add(detailView, activityView);
 
-        StatusBar statusBar = new(
-        [
-            new Shortcut(Key.A, _loc.GetString("tui.bar.scan"), TriggerScan),
-            new Shortcut(Key.S, _loc.GetString("tui.bar.sync"), () => TriggerSyncOperation("sync")),
-            new Shortcut(Key.P, _loc.GetString("tui.bar.pull"), () => TriggerSyncOperation("pull")),
-            new Shortcut(Key.U, _loc.GetString("tui.bar.push"), () => TriggerSyncOperation("push")),
-            new Shortcut(Key.I, _loc.GetString("tui.bar.init"), TriggerInit),
-            new Shortcut(Key.B, _loc.GetString("tui.bar.blank"), TriggerBlankInit),
-            new Shortcut(Key.M, _loc.GetString("tui.bar.import"), TriggerImport),
-            new Shortcut(Key.C, _loc.GetString("tui.bar.conflict"), TriggerConflict),
-            new Shortcut(Key.K, _loc.GetString("tui.bar.secret"), TriggerSecrets),
-            new Shortcut(Key.R, _loc.GetString("tui.bar.rules"), TriggerRules),
-            new Shortcut(Key.F5, _loc.GetString("tui.bar.refresh"), () => TriggerRefresh(null, fetchRemotes: true)),
-            new Shortcut(Key.Q, _loc.GetString("tui.bar.quit"), () => app.RequestStop(window)),
-        ]);
+        StatusBar statusBar = BuildStatusBar(app, window);
 
         Dictionary<KeyCode, Action> shortcutHandlers = new()
         {
@@ -201,8 +224,11 @@ public sealed class InverTuiHost
             [KeyCode.B] = TriggerBlankInit,
             [KeyCode.M] = TriggerImport,
             [KeyCode.C] = TriggerConflict,
+            [KeyCode.E] = TriggerSecrets,
+            // 静默兼容旧版 Secret 快捷键 K，减少既有肌肉记忆切换摩擦。
             [KeyCode.K] = TriggerSecrets,
             [KeyCode.R] = TriggerRules,
+            [KeyCode.O] = TriggerConfig,
             [KeyCode.F5] = () => TriggerRefresh(null, fetchRemotes: true),
             [KeyCode.Q] = () => app.RequestStop(window),
         };
@@ -212,15 +238,35 @@ public sealed class InverTuiHost
 
         views = new TuiViewHandles
         {
+            MainWindow = window,
             AlertBanner = alertBanner,
             ProjectsFrame = projectsFrame,
+            DetailFrame = detailFrame,
             ProjectListView = projectListView,
             DetailView = detailView,
             ActivityView = activityView,
+            StatusBar = statusBar,
         };
 
         return window;
     }
+
+    private StatusBar BuildStatusBar(IApplication app, Window window) => new(
+    [
+        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.scan"), TriggerScan),
+        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.sync"), () => TriggerSyncOperation("sync")),
+        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.pull"), () => TriggerSyncOperation("pull")),
+        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.push"), () => TriggerSyncOperation("push")),
+        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.init"), TriggerInit),
+        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.blank"), TriggerBlankInit),
+        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.import"), TriggerImport),
+        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.conflict"), TriggerConflict),
+        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.secret"), TriggerSecrets),
+        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.rules"), TriggerRules),
+        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.config"), TriggerConfig),
+        TuiThemeManager.CreateFunctionKeyShortcut(Key.F5, _loc.GetString("tui.bar.refresh"), () => TriggerRefresh(null, fetchRemotes: true)),
+        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.quit"), () => app.RequestStop(window)),
+    ]);
 
     /// <summary>
     /// 在应用键盘管线入口为主窗口绑定快捷键分派（先于 <see cref="ListView"/> 字符导航执行），
@@ -292,7 +338,7 @@ public sealed class InverTuiHost
             {
                 VaultRepository vault = new(_config, _git, _repoInspector, _loc);
                 IReadOnlyList<FourWayStatus> loaded = await vault.InspectAllStatusesAsync(fetchRemotes: fetchRemotes);
-                KeyStoreStatus keyStatus = new CrossPlatformKeyStore(_config.VaultPath).GetStatus();
+                KeyStoreStatus keyStatus = new CrossPlatformKeyStore(_config.VaultPath, localization: _loc).GetStatus();
 
                 _app?.Invoke(() =>
                 {
@@ -398,8 +444,51 @@ public sealed class InverTuiHost
             text = TuiDashboardFormatter.BuildProjectDetailText(status, _keyStoreStatus, secretCount, _loc);
         }
 
-        List<string> detailLines = TuiDashboardFormatter.SplitLines(text);
-        _views.DetailView.SetSource(new ObservableCollection<string>(detailLines));
+        _views.DetailView.Text = text;
+        _views.DetailView.MoveHome();
+    }
+
+    private void TriggerConfig()
+    {
+        if (_app is null || _views is null)
+        {
+            return;
+        }
+
+        ConfigCenterResult result = ConfigCenterDialog.ShowModal(_app, _config, _loc);
+        if (!result.Saved)
+        {
+            return;
+        }
+
+        if (result.LanguageChanged)
+        {
+            string resolvedLang = _loc.ResolveLanguage(null, _config.Language);
+            _loc.SetLanguage(resolvedLang);
+        }
+
+        if (result.ThemeChanged)
+        {
+            TuiThemeManager.ApplyTheme(_config.Tui.Theme);
+        }
+
+        // 实时刷新主窗口标题、面板标题与底部快捷栏（语言或主题变更即刻生效，无需重启）。
+        _views.MainWindow.Title = TuiDashboardFormatter.BuildHeaderTitle(_version, _config, _loc);
+        _views.DetailFrame.Title = _loc.GetString("tui.pane.details");
+        _views.MainWindow.Remove(_views.StatusBar);
+        _views.StatusBar.Dispose();
+        StatusBar refreshedBar = BuildStatusBar(_app, _views.MainWindow);
+        _views.StatusBar = refreshedBar;
+        _views.MainWindow.Add(refreshedBar);
+        _views.MainWindow.SetNeedsDraw();
+
+        AppendActivity(_loc.GetString("tui.config.saved_activity"));
+        if (result.DriverChanged)
+        {
+            AppendActivity(_loc.GetString("tui.config.driver_restart_hint"));
+        }
+
+        TriggerRefresh(GetSelectedManagedStatus()?.Project.Id, fetchRemotes: false);
     }
 
     private void TriggerScan()
@@ -418,18 +507,22 @@ public sealed class InverTuiHost
                 VaultRepository vault = new(_config, _git, _repoInspector, _loc);
                 VaultRegistry registry = await vault.LoadRegistryAsync();
                 IEnumerable<string> registered = registry.Projects
-                    .Where(entry => !entry.Archived)
-                    .Select(entry => entry.RelPath);
+                    .Where(p => !p.Archived)
+                    .Select(p => p.RelPath);
 
-                IReadOnlyList<DiscoveredRepo> repos = DevRootScanner.Scan(_config.DevRoot, _config.ScanMaxDepth, registered);
-                List<DiscoveredRepo> unregistered = [.. repos.Where(r => !r.AlreadyRegistered)];
+                IReadOnlyList<DiscoveredRepo> allRepos = DevRootScanner.Scan(
+                    _config.DevRoot,
+                    _config.ScanMaxDepth,
+                    registered);
+                List<DiscoveredRepo> discovered = [.. allRepos.Where(r => !r.AlreadyRegistered)];
 
+                EndBusy();
                 _app.Invoke(() =>
                 {
-                    _unregisteredRepos = unregistered;
+                    _unregisteredRepos = [.. discovered];
                     RebuildProjectList(null);
 
-                    if (unregistered.Count == 0)
+                    if (discovered.Count == 0)
                     {
                         _ = MessageBox.Query(
                             _app,
@@ -439,17 +532,10 @@ public sealed class InverTuiHost
                         return;
                     }
 
-                    string preview = string.Join('\n', unregistered.Take(12).Select(r => $"  [+] {r.RelPath}"));
-                    int? choice = MessageBox.Query(
-                        _app,
-                        _loc.GetString("tui.dialog.scan.title"),
-                        _loc.Format("tui.dialog.scan.prompt", unregistered.Count, preview),
-                        _loc.GetString("tui.dialog.ok"),
-                        _loc.GetString("tui.dialog.cancel"));
-
-                    if (choice == 0)
+                    List<DiscoveredRepo> chosen = SyncBlockDialogs.ShowScanEnrollDialog(_app, discovered, _loc);
+                    if (chosen.Count > 0)
                     {
-                        EnrollRepositoriesInBackground(unregistered);
+                        EnrollReposInBackground(chosen);
                     }
                 });
             }
@@ -464,7 +550,7 @@ public sealed class InverTuiHost
         });
     }
 
-    private void EnrollRepositoriesInBackground(List<DiscoveredRepo> repos)
+    private void EnrollReposInBackground(IReadOnlyList<DiscoveredRepo> repos)
     {
         if (!TryBeginBusy())
         {
@@ -476,12 +562,14 @@ public sealed class InverTuiHost
             try
             {
                 VaultRepository vault = new(_config, _git, _repoInspector, _loc);
+                int enrolled = 0;
                 foreach (DiscoveredRepo repo in repos)
                 {
                     _ = await vault.RegisterProjectAsync(repo.RelPath, pushMetaIfSynced: false);
+                    enrolled++;
                 }
 
-                if (!vault.IsLocalOnlyMode && repos.Count > 0)
+                if (_config.Mode == VaultMode.Synced && enrolled > 0)
                 {
                     await vault.PushBranchAsync(ProjectIdGenerator.META_BRANCH_NAME);
                 }
@@ -489,8 +577,11 @@ public sealed class InverTuiHost
                 EndBusy();
                 _app?.Invoke(() =>
                 {
-                    _unregisteredRepos = [];
-                    AppendActivity(_loc.Format("tui.dialog.scan.enrolled", repos.Count));
+                    HashSet<string> enrolledRel = repos
+                        .Select(r => r.RelPath)
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    _unregisteredRepos.RemoveAll(r => enrolledRel.Contains(r.RelPath));
+                    AppendActivity(_loc.Format("tui.dialog.scan.enrolled", enrolled));
                     TriggerRefresh(null, fetchRemotes: false);
                 });
             }
@@ -505,12 +596,29 @@ public sealed class InverTuiHost
         });
     }
 
-    private void TriggerSyncOperation(string mode)
+    private void TriggerSyncOperation(
+        string mode,
+        PushOptions? explicitPushOptions = null,
+        PullOptions? explicitPullOptions = null)
     {
         FourWayStatus? selected = GetSelectedManagedStatus();
-        if (selected is null)
+        if (selected is null || _app is null)
         {
             ShowSelectProjectNotice();
+            return;
+        }
+
+        // 场景内聚动作 1：本机缺失代码仓时，Pull/Sync 直接引导一键补克隆。
+        if (selected.Health == SyncHealth.MissingLocalRepo && mode is "pull" or "sync")
+        {
+            HandleMissingLocalRepoClonePrompt(selected);
+            return;
+        }
+
+        // 场景内聚动作 2：远端缺失代码锚点时，Pull/Sync 直接引导记录并推送跨机 Sync Alert。
+        if (selected.Health == SyncHealth.MissingAnchor && mode is "pull" or "sync")
+        {
+            HandleMissingAnchorAlertPrompt(selected);
             return;
         }
 
@@ -519,6 +627,16 @@ public sealed class InverTuiHost
             AppendActivity(_loc.GetString("tui.status.busy_ignored"));
             return;
         }
+
+        PushOptions pushOptions = explicitPushOptions ?? new PushOptions
+        {
+            PushCodeRepo = _config.Sync.AssistedRepoPush == AssistedRepoPushPolicy.Auto,
+            IgnoreStaleEvidence = _config.Sync.StaleEvidence == StaleEvidencePolicy.Ignore,
+        };
+        PullOptions pullOptions = explicitPullOptions ?? new PullOptions
+        {
+            SkipCodePull = !_config.Sync.AutoPullCode,
+        };
 
         AppendActivity(_loc.Format("tui.status.busy", $"{mode} {selected.Project.RelPath}"));
 
@@ -529,23 +647,276 @@ public sealed class InverTuiHost
                 SyncEngine engine = await CreateSyncEngineAsync();
                 SyncOperationResult result = mode switch
                 {
-                    "pull" => await engine.PullProjectAsync(selected.Project.Id),
-                    "push" => await engine.PushProjectAsync(selected.Project.Id),
-                    _ => await engine.SyncProjectAsync(selected.Project.Id),
+                    "pull" => await engine.PullProjectAsync(selected.Project.Id, pullOptions),
+                    "push" => await engine.PushProjectAsync(selected.Project.Id, pushOptions),
+                    _ => await engine.SyncProjectAsync(
+                        selected.Project.Id,
+                        new SyncOptions
+                        {
+                            Push = pushOptions,
+                            Pull = pullOptions,
+                        }),
                 };
 
                 EndBusy();
-                _app?.Invoke(() =>
-                {
-                    string summary = string.IsNullOrWhiteSpace(result.NextStepHint)
-                        ? $"[{result.Outcome}] {result.Message}"
-                        : $"[{result.Outcome}] {result.Message}\n{result.NextStepHint}";
-                    AppendActivity(summary);
-                    if (!result.IsSuccess)
-                    {
-                        _ = MessageBox.ErrorQuery(_app, mode.ToUpperInvariant(), summary, _loc.GetString("tui.dialog.ok"));
-                    }
+                _app.Invoke(() => HandleSyncOperationResult(selected, mode, engine, result, pushOptions, pullOptions));
+            }
+            catch (Exception ex) when (IsHandledOperationalException(ex))
+            {
+                AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
+            }
+            finally
+            {
+                EndBusy();
+            }
+        });
+    }
 
+    private void HandleSyncOperationResult(
+        FourWayStatus selected,
+        string mode,
+        SyncEngine engine,
+        SyncOperationResult result,
+        PushOptions pushOptions,
+        PullOptions pullOptions)
+    {
+        if (_app is null)
+        {
+            return;
+        }
+
+        string summary = string.IsNullOrWhiteSpace(result.NextStepHint)
+            ? $"[{result.Outcome}] {result.Message}"
+            : $"[{result.Outcome}] {result.Message}\n{result.NextStepHint}";
+        AppendActivity(summary);
+
+        if (result.IsSuccess)
+        {
+            TriggerRefresh(selected.Project.Id, fetchRemotes: false);
+            return;
+        }
+
+        // 1. 明文防泄漏拦截：打开专用明细审阅弹窗（展示全部具体文件/行号/规则/打码片段，支持豁免与本地跳过）。
+        if (result.LeakFindings.Count > 0)
+        {
+            bool retry = SyncBlockDialogs.ShowLeakBlockedDialog(
+                _app,
+                _config,
+                selected.Project,
+                result.LeakFindings,
+                engine,
+                _loc);
+            if (retry)
+            {
+                TriggerSyncOperation(mode, pushOptions, pullOptions);
+            }
+            else
+            {
+                TriggerRefresh(selected.Project.Id, fetchRemotes: false);
+            }
+
+            return;
+        }
+
+        // 2. 上下文合并冲突：直接引导打开冲突处理弹窗。
+        if (result.Outcome == SyncOutcome.Conflict && result.ConflictFiles.Count > 0)
+        {
+            TriggerRefresh(selected.Project.Id, fetchRemotes: false);
+            (bool launchAgent, AgentKind? agentOverride, _) = SyncBlockDialogs.ShowContextConflictDialog(
+                _app,
+                selected,
+                result.ConflictFiles,
+                engine,
+                _config.DefaultAgent,
+                _loc);
+            if (launchAgent)
+            {
+                string prompt = _promptBuilder.BuildContextConflictMergePrompt(
+                    selected.Project.RelPath,
+                    selected.LocalRepoPath,
+                    result.ConflictFiles);
+                LaunchAgentModal(
+                    selected.Project.Id,
+                    selected.LocalRepoPath,
+                    AgentWorkflowKind.ContextConflictMerge,
+                    prompt,
+                    agentOverride);
+            }
+
+            return;
+        }
+
+        // 3. 代码仓已提交未推送阻断：若策略为 Ask，弹窗一键授权代码仓辅助推送（绝不自动 commit）。
+        if (result.Outcome == SyncOutcome.Blocked
+            && mode is "push" or "sync"
+            && !pushOptions.PushCodeRepo
+            && _config.Sync.AssistedRepoPush == AssistedRepoPushPolicy.Ask
+            && !selected.LocalRepo.IsDirty
+            && selected.LocalRepo.AheadCount > 0)
+        {
+            int? confirm = MessageBox.Query(
+                _app,
+                _loc.GetString("tui.sync.prompt.push_repo_title"),
+                _loc.Format("tui.sync.prompt.push_repo_body", selected.Project.RelPath, selected.LocalRepo.AheadCount),
+                _loc.GetString("tui.dialog.cancel"),
+                _loc.GetString("tui.sync.prompt.push_repo_proceed"));
+            if (confirm == 1)
+            {
+                pushOptions.PushCodeRepo = true;
+                TriggerSyncOperation(mode, pushOptions, pullOptions);
+                return;
+            }
+
+            TriggerRefresh(selected.Project.Id, fetchRemotes: false);
+            return;
+        }
+
+        // 4. 脏工作区阻断：若策略为 Ask，提供二次确认放行。
+        if (result.Outcome == SyncOutcome.Blocked
+            && mode is "push" or "sync"
+            && !pushOptions.AllowDirty
+            && _config.Sync.DirtyWorktreePush == DirtyWorktreePushPolicy.Ask
+            && selected.LocalRepo.IsDirty)
+        {
+            int? confirm = MessageBox.Query(
+                _app,
+                _loc.GetString("tui.sync.prompt.dirty_title"),
+                _loc.Format("tui.sync.prompt.dirty_body", selected.Project.RelPath),
+                _loc.GetString("tui.dialog.cancel"),
+                _loc.GetString("tui.sync.prompt.dirty_proceed"));
+            if (confirm == 1)
+            {
+                pushOptions.AllowDirty = true;
+                TriggerSyncOperation(mode, pushOptions, pullOptions);
+                return;
+            }
+
+            TriggerRefresh(selected.Project.Id, fetchRemotes: false);
+            return;
+        }
+
+        // 5. 过期活跃证据阻断：若策略为 Ask，提供「一键降级至 scratch/」「本次临时忽略」「取消」。
+        if (result.Outcome == SyncOutcome.Blocked
+            && mode is "push" or "sync"
+            && !pushOptions.IgnoreStaleEvidence
+            && _config.Sync.StaleEvidence == StaleEvidencePolicy.Ask
+            && selected.StaleEvidenceCount > 0)
+        {
+            int? choice = MessageBox.Query(
+                _app,
+                _loc.GetString("tui.sync.prompt.stale_title"),
+                _loc.Format("tui.sync.prompt.stale_body", selected.Project.RelPath, selected.StaleEvidenceCount),
+                _loc.GetString("tui.sync.prompt.stale_demote"),
+                _loc.GetString("tui.sync.prompt.stale_ignore"),
+                _loc.GetString("tui.dialog.cancel"));
+            if (choice == 0)
+            {
+                _ = engine.DemoteAllStaleEvidenceAsync(selected.Project.Id).GetAwaiter().GetResult();
+                TriggerSyncOperation(mode, pushOptions, pullOptions);
+                return;
+            }
+
+            if (choice == 1)
+            {
+                pushOptions.IgnoreStaleEvidence = true;
+                TriggerSyncOperation(mode, pushOptions, pullOptions);
+                return;
+            }
+
+            TriggerRefresh(selected.Project.Id, fetchRemotes: false);
+            return;
+        }
+
+        _ = MessageBox.ErrorQuery(_app, mode.ToUpperInvariant(), summary, _loc.GetString("tui.dialog.ok"));
+        TriggerRefresh(selected.Project.Id, fetchRemotes: false);
+    }
+
+    private void HandleMissingLocalRepoClonePrompt(FourWayStatus selected)
+    {
+        if (_app is null)
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(selected.Project.RepoUrl))
+        {
+            _ = MessageBox.ErrorQuery(
+                _app,
+                _loc.GetString("tui.sync.prompt.clone_title"),
+                selected.RecommendedAction,
+                _loc.GetString("tui.dialog.ok"));
+            return;
+        }
+
+        int? confirm = MessageBox.Query(
+            _app,
+            _loc.GetString("tui.sync.prompt.clone_title"),
+            _loc.Format("tui.sync.prompt.clone_body", selected.Project.RelPath, selected.Project.RepoUrl),
+            _loc.GetString("tui.dialog.cancel"),
+            _loc.GetString("tui.sync.prompt.clone_proceed"));
+        if (confirm != 1 || !TryBeginBusy())
+        {
+            return;
+        }
+
+        AppendActivity(_loc.Format("tui.status.busy", $"clone {selected.Project.RelPath}"));
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                string localPath = RelativePathNormalizer.ResolveLocalPath(_config.DevRoot, selected.Project.RelPath);
+                GitCommandResult cloneRes = await _repoInspector.CloneAsync(selected.Project.RepoUrl!, localPath); // SAFE: 上方已检查 RepoUrl 非空。
+                cloneRes.EnsureSuccess($"clone {selected.Project.RelPath}");
+                EndBusy();
+                _app.Invoke(() =>
+                {
+                    AppendActivity(_loc.Format("tui.sync.clone_done", selected.Project.RelPath, localPath));
+                    TriggerRefresh(selected.Project.Id, fetchRemotes: false);
+                });
+            }
+            catch (Exception ex) when (IsHandledOperationalException(ex))
+            {
+                AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
+            }
+            finally
+            {
+                EndBusy();
+            }
+        });
+    }
+
+    private void HandleMissingAnchorAlertPrompt(FourWayStatus selected)
+    {
+        if (_app is null)
+        {
+            return;
+        }
+
+        string shortSha = selected.Context.Manifest?.Anchor?.ShortSha ?? "unknown";
+        int? confirm = MessageBox.Query(
+            _app,
+            _loc.GetString("tui.sync.prompt.alert_title"),
+            _loc.Format("tui.sync.prompt.alert_body", selected.Project.RelPath, shortSha),
+            _loc.GetString("tui.dialog.cancel"),
+            _loc.GetString("tui.sync.prompt.alert_proceed"));
+        if (confirm != 1 || !TryBeginBusy())
+        {
+            return;
+        }
+
+        AppendActivity(_loc.Format("tui.status.busy", $"alert {selected.Project.RelPath}"));
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                SyncEngine engine = await CreateSyncEngineAsync();
+                SyncOperationResult result = await engine.RecordSyncAlertAsync(
+                    selected.Project.Id,
+                    SyncAlertKind.MissingAnchorCommit);
+                EndBusy();
+                _app.Invoke(() =>
+                {
+                    AppendActivity($"[{result.Outcome}] {result.Message}");
                     TriggerRefresh(selected.Project.Id, fetchRemotes: false);
                 });
             }
@@ -573,7 +944,6 @@ public sealed class InverTuiHost
             ? _loc.Format("tui.dialog.blank.confirm_overwrite", selected.Project.RelPath)
             : _loc.Format("tui.dialog.blank.confirm_new", selected.Project.RelPath);
 
-        // 将取消置于默认第 0 项，防止手滑误触快捷键或连按回车直接创建/覆盖空白骨架。
         int? choice = MessageBox.Query(
             _app,
             _loc.GetString("tui.dialog.blank.title"),
@@ -587,7 +957,6 @@ public sealed class InverTuiHost
 
         if (!TryBeginBusy())
         {
-            AppendActivity(_loc.GetString("tui.status.busy_ignored"));
             return;
         }
 
@@ -600,11 +969,7 @@ public sealed class InverTuiHost
                 VaultRepository vault = new(_config, _git, _repoInspector, _loc);
                 _ = await vault.InitializeProjectSpaceAsync(selected.Project.Id);
                 EndBusy();
-                _app?.Invoke(() =>
-                {
-                    AppendActivity(_loc.Format("inspect.init_done", selected.Project.RelPath));
-                    TriggerRefresh(selected.Project.Id, fetchRemotes: false);
-                });
+                _app.Invoke(() => TriggerRefresh(selected.Project.Id, fetchRemotes: false));
             }
             catch (Exception ex) when (IsHandledOperationalException(ex))
             {
@@ -623,6 +988,16 @@ public sealed class InverTuiHost
         if (selected is null || _app is null)
         {
             ShowSelectProjectNotice();
+            return;
+        }
+
+        if (selected.Health == SyncHealth.MissingLocalRepo || !Directory.Exists(selected.LocalRepoPath))
+        {
+            _ = MessageBox.ErrorQuery(
+                _app,
+                _loc.GetString("tui.dialog.init.title"),
+                _loc.Format("tui.dialog.init.missing_repo", selected.LocalRepoPath),
+                _loc.GetString("tui.dialog.ok"));
             return;
         }
 
@@ -647,33 +1022,22 @@ public sealed class InverTuiHost
                 EndBusy();
                 _app.Invoke(() =>
                 {
-                    string summary = FormatInspectionPopupSummary(selected.Project.RelPath, report);
-                    if (selected.Project.Initialized)
-                    {
-                        summary = _loc.GetString("tui.dialog.init.overwrite_warning") + "\n" + summary;
-                    }
-
-                    int? choice = MessageBox.Query(
+                    (AgentWorkflowKind? workflow, AgentKind? agentOverride) = SyncBlockDialogs.ShowInitDialog(
                         _app,
-                        _loc.GetString("tui.dialog.init.title"),
-                        summary,
-                        _loc.GetString("tui.dialog.init.light"),
-                        _loc.GetString("tui.dialog.init.full"),
-                        _loc.GetString("tui.dialog.cancel"));
-
-                    if (choice is null or 2)
+                        selected,
+                        report,
+                        _config.DefaultAgent,
+                        _loc);
+                    if (workflow is null)
                     {
                         return;
                     }
 
-                    AgentWorkflowKind workflow = choice == 0
-                        ? AgentWorkflowKind.InitLightweight
-                        : AgentWorkflowKind.InitFull;
                     string prompt = workflow == AgentWorkflowKind.InitLightweight
                         ? _promptBuilder.BuildInitLightweightPrompt(selected.Project.RelPath, selected.LocalRepoPath, report)
                         : _promptBuilder.BuildInitFullPrompt(selected.Project.RelPath, selected.LocalRepoPath, report);
 
-                    PrepareSpaceAndLaunchAgent(selected, workflow, prompt);
+                    PrepareSpaceAndLaunchAgent(selected, workflow.Value, prompt, agentOverride);
                 });
             }
             catch (Exception ex) when (IsHandledOperationalException(ex))
@@ -688,11 +1052,15 @@ public sealed class InverTuiHost
     }
 
     // 仅在用户确认初始化模式后才创建孤儿分支与骨架，避免取消弹窗时产生副作用写入。
-    private void PrepareSpaceAndLaunchAgent(FourWayStatus selected, AgentWorkflowKind workflow, string prompt)
+    private void PrepareSpaceAndLaunchAgent(
+        FourWayStatus selected,
+        AgentWorkflowKind workflow,
+        string prompt,
+        AgentKind? explicitAgent = null)
     {
         if (selected.Project.Initialized)
         {
-            LaunchAgentModal(selected.Project.Id, selected.LocalRepoPath, workflow, prompt);
+            LaunchAgentModal(selected.Project.Id, selected.LocalRepoPath, workflow, prompt, explicitAgent);
             return;
         }
 
@@ -708,7 +1076,7 @@ public sealed class InverTuiHost
                 VaultRepository vault = new(_config, _git, _repoInspector, _loc);
                 _ = await vault.InitializeProjectSpaceAsync(selected.Project.Id);
                 EndBusy();
-                _app?.Invoke(() => LaunchAgentModal(selected.Project.Id, selected.LocalRepoPath, workflow, prompt));
+                _app?.Invoke(() => LaunchAgentModal(selected.Project.Id, selected.LocalRepoPath, workflow, prompt, explicitAgent));
             }
             catch (Exception ex) when (IsHandledOperationalException(ex))
             {
@@ -733,14 +1101,15 @@ public sealed class InverTuiHost
         using Dialog inputDialog = new()
         {
             Title = _loc.GetString("tui.dialog.import.title"),
-            Width = 76,
-            Height = 10,
+            Width = 78,
+            Height = 12,
         };
 
         Label label = new()
         {
             X = 1,
             Y = 1,
+            Width = Dim.Fill(1),
             Text = _loc.GetString("tui.dialog.import.label"),
         };
 
@@ -749,13 +1118,35 @@ public sealed class InverTuiHost
             X = 1,
             Y = 2,
             Width = Dim.Fill(1),
+            Text = string.Empty,
+        };
+
+        AgentKind?[] agentChoices = [null, AgentKind.Antigravity, AgentKind.ClaudeCode, AgentKind.Codex];
+        int agentIdx = 0;
+        Button agentSelectorBtn = new()
+        {
+            X = 1,
+            Y = 4,
+        };
+
+        void RefreshAgentSelector()
+        {
+            AgentKind? ov = agentChoices[agentIdx];
+            string text = ov is null ? _loc.Format("tui.agent.selector_default", _config.DefaultAgent) : ov.Value.ToString();
+            agentSelectorBtn.Text = _loc.Format("tui.agent.selector_label", text);
+        }
+
+        agentSelectorBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            agentIdx = (agentIdx + 1) % agentChoices.Length;
+            RefreshAgentSelector();
         };
 
         int selectedAction = -1;
         Button fastBtn = new()
         {
             Text = _loc.GetString("tui.dialog.import.fast"),
-            IsDefault = true,
         };
         Button agentBtn = new()
         {
@@ -785,10 +1176,12 @@ public sealed class InverTuiHost
             _app.RequestStop(inputDialog);
         };
 
-        inputDialog.Add(label, pathField);
+        inputDialog.Add(label, pathField, agentSelectorBtn);
         inputDialog.AddButton(fastBtn);
         inputDialog.AddButton(agentBtn);
         inputDialog.AddButton(cancelBtn);
+        RefreshAgentSelector();
+        pathField.SetFocus();
 
         _app.Run(inputDialog);
 
@@ -798,10 +1191,14 @@ public sealed class InverTuiHost
             return;
         }
 
-        RunImportInBackground(selected, sourceDir, launchAgent: selectedAction == 1);
+        RunImportInBackground(selected, sourceDir, launchAgent: selectedAction == 1, agentChoices[agentIdx]);
     }
 
-    private void RunImportInBackground(FourWayStatus selected, string sourceDir, bool launchAgent)
+    private void RunImportInBackground(
+        FourWayStatus selected,
+        string sourceDir,
+        bool launchAgent,
+        AgentKind? explicitAgent)
     {
         if (!TryBeginBusy())
         {
@@ -815,44 +1212,73 @@ public sealed class InverTuiHost
         {
             try
             {
+                VaultRepository vault = new(_config, _git, _repoInspector, _loc);
+                await vault.InitializeVaultAsync();
+                CrossPlatformKeyStore keyStore = new(_config.VaultPath, localization: _loc);
+                ProjectSecretManager secretManager = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, _loc);
+                VaultMeta vaultMeta = await vault.LoadVaultMetaAsync();
+
+                bool vaultUnlocked = false;
+                if (vaultMeta.EncryptionEnabled)
+                {
+                    byte[]? probeVdk = await secretManager.TryResolveUnlockedVdkAsync(vaultMeta);
+                    if (probeVdk is not null)
+                    {
+                        vaultUnlocked = true;
+                        CryptographicOperations.ZeroMemory(probeVdk);
+                    }
+                }
+
+                List<LeakExemptionEntry>? existingExemptions = null;
+                List<string> activePhaseIds = [];
+                IReadOnlyList<string>? knownSecrets = null;
+
+                if (Directory.Exists(selected.WorktreePath))
+                {
+                    ProjectManifest? manifest = await ContextSpaceLayout.LoadManifestAsync(selected.WorktreePath);
+                    if (manifest is not null)
+                    {
+                        existingExemptions = manifest.LeakExemptions;
+                        activePhaseIds =
+                        [
+                            .. manifest.Phases
+                                .Where(p => p.Status == PhaseStatus.Active)
+                                .Select(p => p.Id),
+                        ];
+                    }
+
+                    knownSecrets = await secretManager.LoadKnownPlaintextValuesAsync(selected.WorktreePath);
+                }
+
+                LocalOnlySkipStore skipStore = new(vault.Paths.VaultRoot);
+                HashSet<string> skippedSources = await skipStore.GetSkippedImportSourcePathsAsync(selected.Project.Id);
+
                 ImportPlan plan = await ExternalContextImporter.PreviewAsync(
                     sourceDir,
                     _config.Limits,
                     new SecretLeakScanner(),
-                    _loc);
+                    _loc,
+                    existingExemptions,
+                    skippedSources,
+                    knownSecrets);
 
                 EndBusy();
                 _app?.Invoke(() =>
                 {
-                    string overwriteNote = selected.Project.Initialized
-                        ? _loc.GetString("tui.dialog.import.confirm_overwrite_note")
-                        : string.Empty;
-                    string body = _loc.Format(
-                        "tui.dialog.import.confirm_body",
-                        selected.Project.RelPath,
-                        sourceDir,
-                        plan.CountByCategory(ImportCategory.StateEntry),
-                        plan.CountByCategory(ImportCategory.Plan),
-                        plan.CountByCategory(ImportCategory.Note),
-                        plan.CountByCategory(ImportCategory.Archive),
-                        plan.CountByCategory(ImportCategory.Evidence),
-                        plan.CountByCategory(ImportCategory.Scratch),
-                        plan.CountByCategory(ImportCategory.SecretCandidate),
-                        overwriteNote);
-
-                    int? confirm = MessageBox.Query(
+                    (bool confirmed, string? activePhaseId) = SyncBlockDialogs.ShowImportPreviewDialog(
                         _app,
-                        _loc.GetString("tui.dialog.import.confirm_title"),
-                        body,
-                        _loc.GetString("tui.dialog.cancel"),
-                        _loc.GetString("tui.dialog.import.proceed"));
-                    if (confirm != 1)
+                        selected,
+                        plan,
+                        activePhaseIds,
+                        vaultUnlocked,
+                        _loc);
+                    if (!confirmed)
                     {
                         AppendActivity(_loc.GetString("import.cancelled"));
                         return;
                     }
 
-                    ExecuteConfirmedImportInBackground(selected, plan, launchAgent);
+                    ExecuteConfirmedImportInBackground(selected, plan, activePhaseId, launchAgent, explicitAgent);
                 });
             }
             catch (Exception ex) when (IsHandledOperationalException(ex))
@@ -866,7 +1292,12 @@ public sealed class InverTuiHost
         });
     }
 
-    private void ExecuteConfirmedImportInBackground(FourWayStatus selected, ImportPlan plan, bool launchAgent)
+    private void ExecuteConfirmedImportInBackground(
+        FourWayStatus selected,
+        ImportPlan plan,
+        string? activePhaseId,
+        bool launchAgent,
+        AgentKind? explicitAgent)
     {
         if (!TryBeginBusy())
         {
@@ -886,12 +1317,108 @@ public sealed class InverTuiHost
                     : (await vault.InitializeProjectSpaceAsync(selected.Project.Id)).WorktreePath;
 
                 ImportExecutionResult result;
+                int sealedConvertedCount = 0;
+
                 await using (ProjectLock projectLock = await ProjectLock.AcquireAsync(vault.Paths.VaultRoot, selected.Project.Id))
                 {
                     result = await ExternalContextImporter.ExecuteFastImportAsync(
                         plan,
                         wtPath,
-                        _config.Limits);
+                        _config.Limits,
+                        new ImportExecutionOptions
+                        {
+                            ActivePhaseId = activePhaseId,
+                            UpdateStateEntry = true,
+                        });
+
+                    // 1. 将开发者批准放行的误报记录为跨设备同步的泄漏豁免。
+                    if (result.ApprovedExemptedItems.Count > 0)
+                    {
+                        ProjectManifest manifest = await ContextSpaceLayout.LoadManifestAsync(wtPath)
+                            ?? new ProjectManifest
+                            {
+                                ProjectId = selected.Project.Id,
+                                RelPath = selected.Project.RelPath,
+                            };
+
+                        foreach (ImportFileItem approved in result.ApprovedExemptedItems)
+                        {
+                            string targetRel = approved.FallbackTargetRelativePath ?? approved.SourceRelativePath;
+                            if (approved.IsHardSecretFilename || approved.LeakFindings.Count == 0)
+                            {
+                                _ = LeakExemptionMatcher.AddOrUpdate(
+                                    manifest.LeakExemptions,
+                                    LeakExemptionMatcher.CreateWholeFileExemption(targetRel, _config.DeviceName));
+                            }
+                            else
+                            {
+                                foreach (SecretLeakFinding finding in approved.LeakFindings)
+                                {
+                                    _ = LeakExemptionMatcher.AddOrUpdate(
+                                        manifest.LeakExemptions,
+                                        LeakExemptionMatcher.CreateFindingExemption(finding, _config.DeviceName));
+                                }
+                            }
+                        }
+
+                        await ContextSpaceLayout.SaveManifestAsync(wtPath, manifest);
+                    }
+
+                    // 2. 将开发者标记为“本地跳过机密”的新源文件写入纯本机台账（绝不上云）。
+                    LocalOnlySkipStore skipStore = new(vault.Paths.VaultRoot);
+                    foreach (ImportFileItem skipped in result.SkippedLocalOnlyFiles)
+                    {
+                        if (skipped.IsPreSkippedLocalOnly)
+                        {
+                            continue;
+                        }
+
+                        _ = await skipStore.AddOrUpdateAsync(new LocalOnlySkipEntry
+                        {
+                            ProjectId = selected.Project.Id,
+                            Kind = LocalOnlySkipKind.ImportSource,
+                            OriginalPath = skipped.SourceFullPath,
+                            LocalFilePath = skipped.SourceFullPath,
+                            MarkedAtUtc = DateTimeOffset.UtcNow,
+                        });
+                    }
+
+                    // 3. 将开发者选择转为加密凭据的候选文件用已解锁 VDK 逐文件加密保存。
+                    if (result.PendingSealedSecretConversions.Count > 0)
+                    {
+                        CrossPlatformKeyStore keyStore = new(_config.VaultPath, localization: _loc);
+                        ProjectSecretManager secretManager = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, _loc);
+                        VaultMeta meta = await vault.LoadVaultMetaAsync();
+                        byte[]? vdk = await secretManager.TryResolveUnlockedVdkAsync(meta);
+                        if (vdk is not null)
+                        {
+                            try
+                            {
+                                foreach (ImportFileItem toSeal in result.PendingSealedSecretConversions)
+                                {
+                                    byte[] rawBytes = await File.ReadAllBytesAsync(toSeal.SourceFullPath);
+                                    try
+                                    {
+                                        _ = await ProjectSecretManager.AddOrUpdateAsync(
+                                            wtPath,
+                                            selected.Project.Id,
+                                            toSeal.SourceRelativePath,
+                                            rawBytes,
+                                            vdk);
+                                        sealedConvertedCount++;
+                                    }
+                                    finally
+                                    {
+                                        CryptographicOperations.ZeroMemory(rawBytes);
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                CryptographicOperations.ZeroMemory(vdk);
+                            }
+                        }
+                    }
                 }
 
                 EndBusy();
@@ -902,6 +1429,10 @@ public sealed class InverTuiHost
                         result.ImportedTrackedFiles.Count,
                         result.ImportedScratchFiles.Count,
                         result.SkippedSecretCandidates.Count));
+                    if (sealedConvertedCount > 0)
+                    {
+                        AppendActivity(_loc.Format("tui.import.converted_secrets_done", sealedConvertedCount));
+                    }
 
                     if (launchAgent && result.ImportedTrackedFiles.Count > 0)
                     {
@@ -913,7 +1444,8 @@ public sealed class InverTuiHost
                             selected.Project.Id,
                             selected.LocalRepoPath,
                             AgentWorkflowKind.ImportReorganize,
-                            prompt);
+                            prompt,
+                            explicitAgent);
                     }
                     else
                     {
@@ -943,26 +1475,56 @@ public sealed class InverTuiHost
 
         if (selected.Health == SyncHealth.ContextConflict)
         {
+            if (!TryBeginBusy())
+            {
+                AppendActivity(_loc.GetString("tui.status.busy_ignored"));
+                return;
+            }
+
             _ = Task.Run(async () =>
             {
                 try
                 {
                     SyncEngine engine = await CreateSyncEngineAsync();
                     IReadOnlyList<ContextConflictFile> files = await engine.GetConflictFilesAsync(selected.Project.Id);
-                    string prompt = _promptBuilder.BuildContextConflictMergePrompt(
-                        selected.Project.RelPath,
-                        selected.LocalRepoPath,
-                        files);
+                    EndBusy();
 
-                    _app.Invoke(() => LaunchAgentModal(
-                        selected.Project.Id,
-                        selected.LocalRepoPath,
-                        AgentWorkflowKind.ContextConflictMerge,
-                        prompt));
+                    _app.Invoke(() =>
+                    {
+                        (bool launchAgent, AgentKind? agentOverride, bool resolvedAny) = SyncBlockDialogs.ShowContextConflictDialog(
+                            _app,
+                            selected,
+                            files,
+                            engine,
+                            _config.DefaultAgent,
+                            _loc);
+
+                        if (launchAgent)
+                        {
+                            string prompt = _promptBuilder.BuildContextConflictMergePrompt(
+                                selected.Project.RelPath,
+                                selected.LocalRepoPath,
+                                files);
+                            LaunchAgentModal(
+                                selected.Project.Id,
+                                selected.LocalRepoPath,
+                                AgentWorkflowKind.ContextConflictMerge,
+                                prompt,
+                                agentOverride);
+                        }
+                        else if (resolvedAny)
+                        {
+                            TriggerRefresh(selected.Project.Id, fetchRemotes: false);
+                        }
+                    });
                 }
                 catch (Exception ex) when (IsHandledOperationalException(ex))
                 {
                     AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
+                }
+                finally
+                {
+                    EndBusy();
                 }
             });
             return;
@@ -970,6 +1532,12 @@ public sealed class InverTuiHost
 
         if (selected.Health is SyncHealth.RepoDiverged or SyncHealth.DirtyConflict or SyncHealth.BranchMismatch)
         {
+            if (!TryBeginBusy())
+            {
+                AppendActivity(_loc.GetString("tui.status.busy_ignored"));
+                return;
+            }
+
             _ = Task.Run(async () =>
             {
                 try
@@ -980,16 +1548,33 @@ public sealed class InverTuiHost
                         selected.LocalRepoPath,
                         selected.Summary,
                         snapshot);
+                    EndBusy();
 
-                    _app.Invoke(() => LaunchAgentModal(
-                        selected.Project.Id,
-                        selected.LocalRepoPath,
-                        AgentWorkflowKind.CodeConflictDiagnose,
-                        prompt));
+                    _app.Invoke(() =>
+                    {
+                        int? confirm = MessageBox.Query(
+                            _app,
+                            _loc.GetString("tui.dialog.conflict.title"),
+                            _loc.Format("tui.conflict.code_diagnose_prompt", selected.Project.RelPath, selected.Health),
+                            _loc.GetString("tui.conflict.btn.agent_diagnose"),
+                            _loc.GetString("tui.dialog.cancel"));
+                        if (confirm == 0)
+                        {
+                            LaunchAgentModal(
+                                selected.Project.Id,
+                                selected.LocalRepoPath,
+                                AgentWorkflowKind.CodeConflictDiagnose,
+                                prompt);
+                        }
+                    });
                 }
                 catch (Exception ex) when (IsHandledOperationalException(ex))
                 {
                     AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
+                }
+                finally
+                {
+                    EndBusy();
                 }
             });
             return;
@@ -1010,25 +1595,28 @@ public sealed class InverTuiHost
         }
 
         FourWayStatus? selected = GetSelectedManagedStatus();
-        StringBuilder sb = new();
-        sb.AppendLine(CultureInfo.InvariantCulture, $"{_keyStoreStatus.BackendName}: {_keyStoreStatus.SecurityNote}");
-
-        if (selected is not null)
+        try
         {
-            IReadOnlyList<SecretDescriptor> secrets = ProjectSecretManager.ListSecrets(selected.WorktreePath);
-            sb.AppendLine();
-            sb.AppendLine(CultureInfo.InvariantCulture, $"{selected.Project.RelPath} ({secrets.Count}):");
-            foreach (SecretDescriptor descriptor in secrets)
+            VaultRepository vault = new(_config, _git, _repoInspector, _loc);
+            vault.InitializeVaultAsync().GetAwaiter().GetResult();
+            CrossPlatformKeyStore keyStore = new(_config.VaultPath, localization: _loc);
+            ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, _loc);
+            SyncEngine engine = new(_config, _git, vault, _repoInspector, new SecretLeakScanner(), secretHook, _loc);
+
+            bool requestPush = SecretSecurityDialog.ShowModal(_app, _config, selected, vault, engine, keyStore, _loc);
+            if (requestPush && selected is not null)
             {
-                sb.AppendLine(CultureInfo.InvariantCulture, $"  - {descriptor.Name} -> {descriptor.LocalPlaintextPath}");
+                TriggerSyncOperation("push");
+            }
+            else
+            {
+                TriggerRefresh(selected?.Project.Id, fetchRemotes: false);
             }
         }
-
-        _ = MessageBox.Query(
-            _app,
-            _loc.GetString("tui.dialog.secret.title"),
-            sb.ToString().TrimEnd(),
-            _loc.GetString("tui.dialog.ok"));
+        catch (Exception ex) when (IsHandledOperationalException(ex))
+        {
+            _ = MessageBox.ErrorQuery(_app, _loc.GetString("tui.dialog.secret.title"), ex.Message, _loc.GetString("tui.dialog.ok"));
+        }
     }
 
     private void TriggerRules()
@@ -1044,45 +1632,15 @@ public sealed class InverTuiHost
             {
                 AgentBindingService service = new(localization: _loc);
                 IReadOnlyList<AgentBindingStatus> statuses = await service.InspectAsync();
-                StringBuilder sb = new();
-                foreach (AgentBindingStatus st in statuses)
-                {
-                    string ruleText = st.RulesInstalled
-                        ? _loc.Format("rules.state.installed", st.RulesVersion, st.RulesLanguageCode ?? "legacy")
-                        : _loc.GetString("rules.state.none");
-                    string mcpText = st.McpRegistered
-                        ? _loc.GetString("rules.mcp.registered")
-                        : _loc.GetString("rules.mcp.none");
-                    sb.AppendLine(CultureInfo.InvariantCulture, $"{st.Target.Name,-12} | Rules: {ruleText} | MCP: {mcpText}");
-                }
-
                 EndBusy();
+
                 _app.Invoke(() =>
                 {
-                    int? choice = MessageBox.Query(
-                        _app,
-                        _loc.GetString("tui.dialog.rules.title"),
-                        sb.ToString().TrimEnd(),
-                        _loc.GetString("tui.dialog.rules.inject"),
-                        _loc.GetString("tui.dialog.rules.eject"),
-                        _loc.GetString("tui.dialog.cancel"));
-
-                    if (choice == 0)
+                    (string? action, List<AgentKind> selectedAgents, string targetLang) =
+                        SyncBlockDialogs.ShowRulesDialog(_app, statuses, _loc);
+                    if (action is not null && selectedAgents.Count > 0)
                     {
-                        RunRulesActionInBackground(inject: true);
-                    }
-                    else if (choice == 1)
-                    {
-                        int? confirmEject = MessageBox.Query(
-                            _app,
-                            _loc.GetString("tui.dialog.rules.title"),
-                            _loc.GetString("tui.dialog.rules.eject_confirm"),
-                            _loc.GetString("tui.dialog.cancel"),
-                            _loc.GetString("tui.dialog.rules.eject_proceed"));
-                        if (confirmEject == 1)
-                        {
-                            RunRulesActionInBackground(inject: false);
-                        }
+                        RunRulesActionInBackground(action == "inject", selectedAgents, targetLang);
                     }
                 });
             }
@@ -1097,28 +1655,46 @@ public sealed class InverTuiHost
         });
     }
 
-    private void RunRulesActionInBackground(bool inject)
+    private void RunRulesActionInBackground(bool inject, IReadOnlyList<AgentKind> agents, string targetLanguage)
     {
+        if (!TryBeginBusy())
+        {
+            AppendActivity(_loc.GetString("tui.status.busy_ignored"));
+            return;
+        }
+
         _ = Task.Run(async () =>
         {
             try
             {
                 AgentBindingService service = new(localization: _loc);
+                string cmd = CliDispatcher.ResolveCurrentExecutable();
                 if (inject)
                 {
-                    string cmd = CliDispatcher.ResolveCurrentExecutable();
-                    _ = await service.InjectAsync(cmd, languageCode: _loc.CurrentLanguage);
-                    AppendActivity(_loc.Format("rules.inject.done", _loc.CurrentLanguage, cmd));
+                    foreach (AgentKind kind in agents)
+                    {
+                        _ = await service.InjectAsync(cmd, kind, targetLanguage);
+                    }
+
+                    AppendActivity(_loc.Format("rules.inject.done", targetLanguage, cmd));
                 }
                 else
                 {
-                    _ = await service.EjectAsync();
+                    foreach (AgentKind kind in agents)
+                    {
+                        _ = await service.EjectAsync(kind);
+                    }
+
                     AppendActivity(_loc.GetString("rules.eject.done"));
                 }
             }
             catch (Exception ex) when (IsHandledOperationalException(ex))
             {
                 AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
+            }
+            finally
+            {
+                EndBusy();
             }
         });
     }
@@ -1127,7 +1703,8 @@ public sealed class InverTuiHost
         string projectId,
         string repoPath,
         AgentWorkflowKind workflow,
-        string prompt)
+        string prompt,
+        AgentKind? explicitAgent = null)
     {
         if (_app is null)
         {
@@ -1136,7 +1713,7 @@ public sealed class InverTuiHost
 
         try
         {
-            IAgentRunner runner = _agentRegistry.ResolveAvailableRunner(null, _config.DefaultAgent);
+            IAgentRunner runner = _agentRegistry.ResolveAvailableRunner(explicitAgent, _config.DefaultAgent);
             AgentSessionRequest request = new()
             {
                 WorkingDirectory = repoPath,
@@ -1158,8 +1735,8 @@ public sealed class InverTuiHost
     {
         VaultRepository vault = new(_config, _git, _repoInspector, _loc);
         await vault.InitializeVaultAsync();
-        CrossPlatformKeyStore keyStore = new(_config.VaultPath);
-        ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore);
+        CrossPlatformKeyStore keyStore = new(_config.VaultPath, localization: _loc);
+        ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, _loc);
         return new SyncEngine(_config, _git, vault, _repoInspector, new SecretLeakScanner(), secretHook, _loc);
     }
 
@@ -1173,7 +1750,8 @@ public sealed class InverTuiHost
         or ArgumentException
         or KeyNotFoundException
         or TimeoutException
-        or CryptographicException;
+        or CryptographicException
+        or UnauthorizedAccessException;
 
     private FourWayStatus? GetSelectedManagedStatus()
     {
@@ -1200,48 +1778,26 @@ public sealed class InverTuiHost
     private void AppendActivity(string line)
     {
         string timestamped = $"[{DateTime.Now:HH:mm:ss}] {line}";
-        List<string> snapshot;
+        string combined;
         lock (_logLock)
         {
             _activityLines.Add(timestamped);
-            snapshot = [.. _activityLines];
+            if (_activityLines.Count > 200)
+            {
+                _activityLines.RemoveRange(0, _activityLines.Count - 200);
+            }
+
+            combined = string.Join('\n', _activityLines);
         }
 
         _app?.Invoke(() =>
         {
             if (_views is not null)
             {
-                _views.ActivityView.SetSource(new ObservableCollection<string>(snapshot));
-                _views.ActivityView.MoveEnd(false);
+                _views.ActivityView.Text = combined;
+                _views.ActivityView.MoveEnd();
             }
         });
-    }
-
-    private string FormatInspectionPopupSummary(string relPath, CodebaseInspectionReport report)
-    {
-        StringBuilder sb = new();
-        sb.AppendLine(_loc.Format("inspect.card.header", relPath));
-        sb.AppendLine(_loc.Format(
-            "inspect.card.volume",
-            report.TotalLinesOfCode,
-            report.SourceFileCount,
-            report.TopLevelDirCount,
-            report.SecondLevelDirCount));
-        string yesLabel = _loc.GetString("common.state.yes");
-        string noLabel = _loc.GetString("common.state.no");
-        sb.AppendLine(_loc.Format(
-            "inspect.card.clarity",
-            report.ClarityScore,
-            report.HasReadme ? yesLabel : noLabel,
-            report.HasArchitectureDocs ? yesLabel : noLabel,
-            report.HasAutomatedTests ? yesLabel : noLabel));
-        sb.AppendLine(_loc.Format("inspect.card.risk", report.RiskLevel, report.RecommendedInitMode));
-        foreach (string reason in report.RiskReasons)
-        {
-            sb.AppendLine(CultureInfo.InvariantCulture, $"  - {reason}");
-        }
-
-        return sb.ToString().TrimEnd();
     }
 
     private static int CountProjectSecrets(string? worktreePath)
@@ -1256,14 +1812,22 @@ public sealed class InverTuiHost
 
     private sealed class TuiViewHandles
     {
+        public required Window MainWindow { get; init; }
+
         public required Label AlertBanner { get; init; }
 
         public required FrameView ProjectsFrame { get; init; }
 
+        public required FrameView DetailFrame { get; init; }
+
         public required ListView ProjectListView { get; init; }
 
-        public required ListView DetailView { get; init; }
+#pragma warning disable CS0618
+        public required TextView DetailView { get; init; }
 
-        public required ListView ActivityView { get; init; }
+        public required TextView ActivityView { get; init; }
+#pragma warning restore CS0618
+
+        public required StatusBar StatusBar { get; set; }
     }
 }

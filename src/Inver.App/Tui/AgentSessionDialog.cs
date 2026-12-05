@@ -1,9 +1,12 @@
-using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using Inver.Agents;
 using Inver.Core.Localization;
 using Terminal.Gui.App;
+using Terminal.Gui.Drivers;
 using Terminal.Gui.Input;
 using Terminal.Gui.ViewBase;
 using Terminal.Gui.Views;
@@ -11,23 +14,34 @@ using Terminal.Gui.Views;
 namespace Inver.App.Tui;
 
 /// <summary>
-/// 承载无头 Agent 多轮流式对话的 Terminal.Gui v2 模态窗口，实时显示工具调用与助手回复并支持连续问答。
+/// 承载无头 Agent 多轮流式对话的 Terminal.Gui v2 模态窗口：支持深色主题、CJK 友好 Markdown 渲染、
+/// 自动换行（禁用横向滚动）、类 Claude Code 工作态 Spinner 以及支持 Shift+Enter / Ctrl+Enter / Ctrl+J 换行的多行输入区。
 /// </summary>
 public sealed class AgentSessionDialog : IDisposable
 {
+    private const int INPUT_AREA_HEIGHT = 4;
+    private const int STREAM_FLUSH_INTERVAL_MS = 80;
+    private const int WORKING_TICK_INTERVAL_MS = 250;
+    private const int BOTTOM_FOLLOW_TOLERANCE_LINES = 2;
+
+    private static readonly KeyCode WindowsCtrlEnterCode = KeyCode.CtrlMask | (KeyCode)'\n';
+
     private readonly IApplication _app;
     private readonly IAgentRunner _runner;
     private readonly AgentSessionRequest _request;
     private readonly string _initialPrompt;
     private readonly ILocalizationService _loc;
-    private readonly List<string> _transcriptLines = [string.Empty];
+    private readonly StringBuilder _markdownBuffer = new();
     private readonly Lock _transcriptLock = new();
 
     private IAgentSession? _session;
     private CancellationTokenSource? _sessionCts;
     private int _turnInFlight;
-    private int _uiFlushScheduled;
+    private int _markdownDirty;
     private volatile bool _isClosed;
+    private volatile bool _followOutput = true;
+    private string _workingStatusText = string.Empty;
+    private Stopwatch? _turnStopwatch;
 
     /// <summary>
     /// 最近一次后台会话释放任务（供自动化测试确认异步清理完成，不阻塞 UI 线程）。
@@ -62,11 +76,30 @@ public sealed class AgentSessionDialog : IDisposable
     }
 
     /// <summary>
+    /// 判断按键是否为多行输入框中的换行组合键（<c>Shift+Enter</c> / <c>Ctrl+Enter</c> / Windows <c>Ctrl+\n</c> / <c>Ctrl+J</c>）。
+    /// </summary>
+    /// <param name="key">按键事件对象。</param>
+    /// <returns>若应插入换行则返回 <c>true</c>。</returns>
+    internal static bool IsNewLineKey(Key key) =>
+        key == Key.Enter.WithShift
+        || key == Key.Enter.WithCtrl
+        || key.KeyCode == WindowsCtrlEnterCode
+        || key == Key.J.WithCtrl;
+
+    /// <summary>
+    /// 判断按键是否为多行输入框中的发送键（无修饰键的裸 <c>Enter</c>）。
+    /// </summary>
+    /// <param name="key">按键事件对象。</param>
+    /// <returns>若应发送消息则返回 <c>true</c>。</returns>
+    internal static bool IsSendKey(Key key) => key.KeyCode == KeyCode.Enter;
+
+    /// <summary>
     /// 以模态弹窗形式启动无头 Agent 会话并阻塞至用户关闭窗口。
     /// </summary>
     public void ShowModal()
     {
         _isClosed = false;
+        _followOutput = true;
         CancellationTokenSource sessionCts = new();
         CancellationTokenSource? previousCts = Interlocked.Exchange(ref _sessionCts, sessionCts);
         previousCts?.Dispose();
@@ -78,64 +111,243 @@ public sealed class AgentSessionDialog : IDisposable
             Height = Dim.Percent(88),
         };
 
-        ListView transcriptView = new()
+        Markdown transcriptView = new()
         {
             X = 0,
             Y = 0,
             Width = Dim.Fill(),
-            Height = Dim.Fill(4),
+            Height = Dim.Fill(INPUT_AREA_HEIGHT + 2),
+            MarkdownPipeline = TuiThemeManager.GetCjkFriendlyMarkdownPipeline(),
+            ShowCopyButtons = true,
+            ShowHeadingPrefix = false,
+            UseThemeBackground = false,
+            ViewportSettings = ViewportSettingsFlags.HasVerticalScrollBar,
         };
 
-        Label inputHint = new()
+        SpinnerView workingSpinner = new()
         {
             X = 0,
-            Y = Pos.AnchorEnd(3),
+            Y = Pos.AnchorEnd(INPUT_AREA_HEIGHT + 1),
+            Width = 2,
+            Height = 1,
+            Style = new SpinnerStyle.Dots(),
+            AutoSpin = false,
+            Visible = false,
+        };
+
+        Label statusLabel = new()
+        {
+            X = 0,
+            Y = Pos.AnchorEnd(INPUT_AREA_HEIGHT + 1),
             Width = Dim.Fill(),
+            Height = 1,
             Text = _loc.GetString("tui.agent.input_hint"),
         };
 
         Button sendButton = new()
         {
-            Y = Pos.AnchorEnd(2),
+            Y = Pos.AnchorEnd(INPUT_AREA_HEIGHT),
             Text = _loc.GetString("tui.agent.send"),
             Enabled = false,
         };
 
         Button closeButton = new()
         {
-            Y = Pos.AnchorEnd(2),
+            Y = Pos.AnchorEnd(INPUT_AREA_HEIGHT),
             Text = _loc.GetString("tui.agent.close"),
         };
 
-        TextField inputField = new()
+        // TextView 保持 Multiline=true、WordWrap=true、EnterKeyAddsLine=true（Terminal.Gui v2 将 EnterKeyAddsLine 设 false 会静默关掉多行与换行），
+        // 改为在 KeyDown 中按修饰键精确分流发送与换行。
+        // Terminal.Gui 2.6.0 将内置 TextView 标为 Obsolete 并建议外置 Editor 包；在不引入额外依赖的前提下局部抑制 CS0618。
+#pragma warning disable CS0618
+        TextView inputView = new()
+#pragma warning restore CS0618
         {
             X = 0,
-            Y = Pos.AnchorEnd(2),
+            Y = Pos.AnchorEnd(INPUT_AREA_HEIGHT),
             Width = Dim.Fill(Dim.Width(sendButton) + Dim.Width(closeButton) + 2),
+            Height = INPUT_AREA_HEIGHT,
+            Multiline = true,
+            WordWrap = true,
+            EnterKeyAddsLine = true,
+            TabKeyAddsTab = false,
+            ViewportSettings = ViewportSettingsFlags.HasVerticalScrollBar,
         };
-        sendButton.X = Pos.Right(inputField) + 1;
+        sendButton.X = Pos.Right(inputView) + 1;
         closeButton.X = Pos.Right(sendButton) + 1;
 
-        void TriggerSend()
+        int savedViewportY = 0;
+        bool restoringViewport = false;
+
+        // 每次给 Markdown.Text 赋值会触发重排并重置 Viewport.Y=0，这里在布局完成后按智能滚底策略恢复视口位置。
+        transcriptView.SubViewLayout += (_, _) =>
         {
-            string reply = (inputField.Text ?? string.Empty).Trim();
-            if (Volatile.Read(ref _turnInFlight) != 0 || string.IsNullOrEmpty(reply))
+            if (_isClosed || restoringViewport)
             {
                 return;
             }
 
-            inputField.Text = string.Empty;
-            // 在禁用发送按钮前将焦点安全归还到输入框，防止焦点滞留在已禁用按钮上导致键鼠交互异常。
-            inputField.SetFocus();
-            AppendTranscript(transcriptView, $"\n> {reply}\n\n");
-            StartTurnInBackground(reply, transcriptView, sendButton, sessionCts.Token);
+            restoringViewport = true;
+            try
+            {
+                int maxScrollY = Math.Max(0, transcriptView.LineCount - Math.Max(1, transcriptView.Viewport.Height));
+                int targetY = _followOutput ? maxScrollY : Math.Clamp(savedViewportY, 0, maxScrollY);
+                if (transcriptView.Viewport.Y != targetY || transcriptView.Viewport.X != 0)
+                {
+                    transcriptView.Viewport = transcriptView.Viewport with { X = 0, Y = targetY };
+                }
+            }
+            finally
+            {
+                restoringViewport = false;
+            }
+        };
+
+        transcriptView.ViewportChanged += (_, _) =>
+        {
+            if (_isClosed || restoringViewport)
+            {
+                return;
+            }
+
+            if (transcriptView.Viewport.X != 0)
+            {
+                transcriptView.Viewport = transcriptView.Viewport with { X = 0 };
+            }
+
+            int maxScrollY = Math.Max(0, transcriptView.LineCount - Math.Max(1, transcriptView.Viewport.Height));
+            savedViewportY = transcriptView.Viewport.Y;
+            _followOutput = savedViewportY >= Math.Max(0, maxScrollY - BOTTOM_FOLLOW_TOLERANCE_LINES);
+        };
+
+        void FlushMarkdownToUi()
+        {
+            if (_isClosed || Interlocked.Exchange(ref _markdownDirty, 0) == 0)
+            {
+                return;
+            }
+
+            string snapshot;
+            lock (_transcriptLock)
+            {
+                snapshot = _markdownBuffer.ToString();
+            }
+
+            int maxScrollBefore = Math.Max(0, transcriptView.LineCount - Math.Max(1, transcriptView.Viewport.Height));
+            if (!_followOutput)
+            {
+                savedViewportY = transcriptView.Viewport.Y;
+            }
+            else
+            {
+                savedViewportY = maxScrollBefore;
+            }
+
+            transcriptView.Text = snapshot;
+            transcriptView.Layout();
+
+            int maxScrollAfter = Math.Max(0, transcriptView.LineCount - Math.Max(1, transcriptView.Viewport.Height));
+            int targetY = _followOutput ? maxScrollAfter : Math.Clamp(savedViewportY, 0, maxScrollAfter);
+            restoringViewport = true;
+            try
+            {
+                transcriptView.Viewport = transcriptView.Viewport with { X = 0, Y = targetY };
+            }
+            finally
+            {
+                restoringViewport = false;
+            }
         }
 
-        // 在输入框显式消费 Enter（Command.Accept）直接发送回复，绝不让 Accept 冒泡到 Dialog 误关闭会话窗。
-        inputField.Accepting += (_, args) =>
+        void UpdateWorkingIndicatorUi()
         {
-            args.Handled = true;
-            TriggerSend();
+            if (_isClosed)
+            {
+                return;
+            }
+
+            bool working = Volatile.Read(ref _turnInFlight) != 0;
+            if (working)
+            {
+                if (!workingSpinner.Visible)
+                {
+                    workingSpinner.Visible = true;
+                    workingSpinner.AutoSpin = true;
+                    statusLabel.X = Pos.Right(workingSpinner) + 1;
+                }
+
+                string baseStatus = Volatile.Read(ref _workingStatusText);
+                if (string.IsNullOrWhiteSpace(baseStatus))
+                {
+                    baseStatus = _loc.GetString("tui.agent.working.thinking");
+                }
+
+                int elapsedSeconds = (int)(_turnStopwatch?.Elapsed.TotalSeconds ?? 0);
+                statusLabel.Text = _loc.Format("tui.agent.working.elapsed", baseStatus, elapsedSeconds);
+            }
+            else
+            {
+                if (workingSpinner.Visible)
+                {
+                    workingSpinner.AutoSpin = false;
+                    workingSpinner.Visible = false;
+                    statusLabel.X = 0;
+                }
+
+                statusLabel.Text = _loc.GetString("tui.agent.input_hint");
+            }
+        }
+
+        void CloseDialog()
+        {
+            _isClosed = true;
+            sessionCts.Cancel();
+            _app.RequestStop(dialog);
+        }
+
+        void TriggerSend()
+        {
+            string reply = (inputView.Text ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(reply))
+            {
+                return;
+            }
+
+            if (IsExitSlashCommand(reply))
+            {
+                inputView.Text = string.Empty;
+                CloseDialog();
+                return;
+            }
+
+            if (Volatile.Read(ref _turnInFlight) != 0)
+            {
+                return;
+            }
+
+            inputView.Text = string.Empty;
+            inputView.SetFocus();
+            _followOutput = true;
+            AppendUserMessage(reply);
+            FlushMarkdownToUi();
+            StartTurnInBackground(reply, sendButton, FlushMarkdownToUi, UpdateWorkingIndicatorUi, sessionCts.Token);
+        }
+
+        inputView.KeyDown += (_, key) =>
+        {
+            if (IsNewLineKey(key))
+            {
+                key.Handled = true;
+                _ = inputView.InvokeCommand(Command.NewLine);
+                return;
+            }
+
+            if (IsSendKey(key))
+            {
+                key.Handled = true;
+                TriggerSend();
+            }
         };
 
         transcriptView.Accepting += (_, args) =>
@@ -152,23 +364,60 @@ public sealed class AgentSessionDialog : IDisposable
         closeButton.Accepting += (_, args) =>
         {
             args.Handled = true;
-            _isClosed = true;
-            sessionCts.Cancel();
-            _app.RequestStop(dialog);
+            CloseDialog();
         };
 
-        dialog.Add(transcriptView, inputHint, inputField, sendButton, closeButton);
-        inputField.SetFocus();
+        dialog.Add(transcriptView, workingSpinner, statusLabel, inputView, sendButton, closeButton);
+        inputView.SetFocus();
 
-        AppendTranscript(
-            transcriptView,
-            _loc.Format("agent.session.starting", _runner.BinaryName, _request.Workflow) + "\n\n");
+        AppendMarkdownChunk(
+            $"*{_loc.Format("agent.session.starting", _runner.BinaryName, _request.Workflow)}*\n\n");
+        FlushMarkdownToUi();
 
-        StartInitialSessionInBackground(transcriptView, sendButton, sessionCts.Token);
+        object? flushTimerToken = _app.AddTimeout(TimeSpan.FromMilliseconds(STREAM_FLUSH_INTERVAL_MS), () =>
+        {
+            if (_isClosed)
+            {
+                return false;
+            }
 
-        _app.Run(dialog);
-        _isClosed = true;
-        CleanupSession();
+            FlushMarkdownToUi();
+            return true;
+        });
+
+        object? workingTimerToken = _app.AddTimeout(TimeSpan.FromMilliseconds(WORKING_TICK_INTERVAL_MS), () =>
+        {
+            if (_isClosed)
+            {
+                return false;
+            }
+
+            UpdateWorkingIndicatorUi();
+            return true;
+        });
+
+        StartInitialSessionInBackground(sendButton, FlushMarkdownToUi, UpdateWorkingIndicatorUi, sessionCts.Token);
+
+        try
+        {
+            _app.Run(dialog);
+        }
+        finally
+        {
+            _isClosed = true;
+            if (flushTimerToken is not null)
+            {
+                _ = _app.RemoveTimeout(flushTimerToken);
+            }
+
+            if (workingTimerToken is not null)
+            {
+                _ = _app.RemoveTimeout(workingTimerToken);
+            }
+
+            workingSpinner.AutoSpin = false;
+            CleanupSession();
+        }
     }
 
     /// <inheritdoc />
@@ -178,11 +427,12 @@ public sealed class AgentSessionDialog : IDisposable
     }
 
     private void StartInitialSessionInBackground(
-        ListView transcriptView,
         Button sendButton,
+        Action flushUi,
+        Action updateWorkingUi,
         CancellationToken cancellationToken)
     {
-        Volatile.Write(ref _turnInFlight, 1);
+        BeginTurn(_loc.Format("tui.agent.working.starting", _runner.BinaryName), updateWorkingUi);
         _ = Task.Run(
             async () =>
             {
@@ -203,7 +453,8 @@ public sealed class AgentSessionDialog : IDisposable
                         return;
                     }
 
-                    await StreamTurnAsync(startedSession, _initialPrompt, transcriptView, cancellationToken)
+                    Volatile.Write(ref _workingStatusText, _loc.GetString("tui.agent.working.thinking"));
+                    await StreamTurnAsync(startedSession, _initialPrompt, flushUi, cancellationToken)
                         .ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
@@ -211,18 +462,11 @@ public sealed class AgentSessionDialog : IDisposable
                 }
                 catch (Exception ex) when (IsHandledSessionException(ex))
                 {
-                    AppendTranscript(transcriptView, "\n" + _loc.Format("agent.session.error", ex.Message) + "\n");
+                    AppendMarkdownChunk($"\n\n> **{_loc.Format("agent.session.error", ex.Message)}**\n\n");
                 }
                 finally
                 {
-                    Volatile.Write(ref _turnInFlight, 0);
-                    TryInvokeOnUi(() =>
-                    {
-                        if (!_isClosed)
-                        {
-                            sendButton.Enabled = true;
-                        }
-                    });
+                    EndTurn(sendButton, flushUi, updateWorkingUi);
                 }
             },
             CancellationToken.None);
@@ -230,8 +474,9 @@ public sealed class AgentSessionDialog : IDisposable
 
     private void StartTurnInBackground(
         string prompt,
-        ListView transcriptView,
         Button sendButton,
+        Action flushUi,
+        Action updateWorkingUi,
         CancellationToken cancellationToken)
     {
         IAgentSession? session = Volatile.Read(ref _session);
@@ -240,41 +485,60 @@ public sealed class AgentSessionDialog : IDisposable
             return;
         }
 
+        _turnStopwatch = Stopwatch.StartNew();
+        Volatile.Write(ref _workingStatusText, _loc.GetString("tui.agent.working.thinking"));
         sendButton.Enabled = false;
+        updateWorkingUi();
 
         _ = Task.Run(
             async () =>
             {
                 try
                 {
-                    await StreamTurnAsync(session, prompt, transcriptView, cancellationToken).ConfigureAwait(false);
+                    await StreamTurnAsync(session, prompt, flushUi, cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
                 }
                 catch (Exception ex) when (IsHandledSessionException(ex))
                 {
-                    AppendTranscript(transcriptView, "\n" + _loc.Format("agent.session.error", ex.Message) + "\n");
+                    AppendMarkdownChunk($"\n\n> **{_loc.Format("agent.session.error", ex.Message)}**\n\n");
                 }
                 finally
                 {
-                    Volatile.Write(ref _turnInFlight, 0);
-                    TryInvokeOnUi(() =>
-                    {
-                        if (!_isClosed)
-                        {
-                            sendButton.Enabled = true;
-                        }
-                    });
+                    EndTurn(sendButton, flushUi, updateWorkingUi);
                 }
             },
             CancellationToken.None);
     }
 
+    private void BeginTurn(string initialStatus, Action updateWorkingUi)
+    {
+        Volatile.Write(ref _turnInFlight, 1);
+        _turnStopwatch = Stopwatch.StartNew();
+        Volatile.Write(ref _workingStatusText, initialStatus);
+        TryInvokeOnUi(updateWorkingUi);
+    }
+
+    private void EndTurn(Button sendButton, Action flushUi, Action updateWorkingUi)
+    {
+        _turnStopwatch?.Stop();
+        Volatile.Write(ref _turnInFlight, 0);
+        TryInvokeOnUi(() =>
+        {
+            if (!_isClosed)
+            {
+                flushUi();
+                sendButton.Enabled = true;
+                updateWorkingUi();
+            }
+        });
+    }
+
     private async Task StreamTurnAsync(
         IAgentSession session,
         string prompt,
-        ListView transcriptView,
+        Action flushUi,
         CancellationToken cancellationToken)
     {
         bool emittedDelta = false;
@@ -284,18 +548,29 @@ public sealed class AgentSessionDialog : IDisposable
             switch (evt.Kind)
             {
                 case AgentEventKind.SessionStarted:
-                    AppendTranscript(transcriptView, _loc.Format("agent.session.started", evt.SessionId ?? "N/A") + "\n");
+                    AppendMarkdownChunk($"`{_loc.Format("agent.session.started", evt.SessionId ?? "N/A")}`\n\n");
                     break;
 
                 case AgentEventKind.ToolUse:
-                    AppendTranscript(
-                        transcriptView,
-                        (emittedDelta ? "\n" : string.Empty) + _loc.Format("agent.session.tool", evt.ToolName ?? evt.Text) + "\n");
+                    string toolName = evt.ToolName ?? evt.Text;
+                    Volatile.Write(ref _workingStatusText, _loc.Format("tui.agent.working.tool", toolName));
+                    AppendMarkdownChunk(
+                        (emittedDelta ? "\n\n" : string.Empty) + $"- `{_loc.Format("agent.session.tool", toolName).Trim()}`\n\n");
                     emittedDelta = false;
+                    TryInvokeOnUi(flushUi);
+                    break;
+
+                case AgentEventKind.Status:
+                    if (!string.IsNullOrWhiteSpace(evt.Text))
+                    {
+                        Volatile.Write(ref _workingStatusText, evt.Text.Trim());
+                    }
+
                     break;
 
                 case AgentEventKind.AssistantTextDelta:
-                    AppendTranscript(transcriptView, evt.Text);
+                    Volatile.Write(ref _workingStatusText, _loc.GetString("tui.agent.working.responding"));
+                    AppendMarkdownChunk(evt.Text);
                     emittedDelta = true;
                     emittedAssistantOutput = true;
                     break;
@@ -303,40 +578,59 @@ public sealed class AgentSessionDialog : IDisposable
                 case AgentEventKind.AssistantMessage:
                     if (!emittedDelta && !string.IsNullOrEmpty(evt.Text))
                     {
-                        AppendTranscript(transcriptView, evt.Text + "\n");
+                        AppendMarkdownChunk(evt.Text + "\n\n");
                         emittedAssistantOutput = true;
                     }
                     else if (emittedDelta)
                     {
-                        AppendTranscript(transcriptView, "\n");
+                        AppendMarkdownChunk("\n\n");
                         emittedDelta = false;
                     }
 
+                    TryInvokeOnUi(flushUi);
                     break;
 
                 case AgentEventKind.Error:
-                    AppendTranscript(transcriptView, "\n" + _loc.Format("agent.session.error", evt.Text) + "\n");
+                    AppendMarkdownChunk($"\n\n> **{_loc.Format("agent.session.error", evt.Text)}**\n\n");
                     emittedDelta = false;
+                    TryInvokeOnUi(flushUi);
                     break;
 
                 case AgentEventKind.TurnCompleted:
                     if (emittedDelta)
                     {
-                        AppendTranscript(transcriptView, "\n");
+                        AppendMarkdownChunk("\n\n");
                         emittedDelta = false;
                     }
                     else if (!emittedAssistantOutput && !string.IsNullOrWhiteSpace(evt.Text))
                     {
-                        AppendTranscript(transcriptView, evt.Text + "\n");
+                        AppendMarkdownChunk(evt.Text + "\n\n");
                     }
 
+                    TryInvokeOnUi(flushUi);
                     break;
             }
         }
     }
 
-    // 按增量块追加行并合并同一帧内的高频 UI 刷新，避免每个流式 Token 都全量重切整篇对话。
-    private void AppendTranscript(ListView transcriptView, string chunk)
+    private void AppendUserMessage(string reply)
+    {
+        string normalized = reply.Replace("\r\n", "\n", StringComparison.Ordinal);
+        string[] lines = normalized.Split('\n');
+        StringBuilder block = new();
+        block.AppendLine();
+        block.AppendLine("---");
+        block.AppendLine(CultureInfo.InvariantCulture, $"> **{_loc.GetString("tui.agent.user_label")}:** {lines[0]}");
+        for (int index = 1; index < lines.Length; index++)
+        {
+            block.AppendLine(CultureInfo.InvariantCulture, $"> {lines[index]}");
+        }
+
+        block.AppendLine();
+        AppendMarkdownChunk(block.ToString());
+    }
+
+    private void AppendMarkdownChunk(string chunk)
     {
         if (_isClosed || string.IsNullOrEmpty(chunk))
         {
@@ -344,59 +638,32 @@ public sealed class AgentSessionDialog : IDisposable
         }
 
         string normalized = chunk.Replace("\r\n", "\n", StringComparison.Ordinal);
-        string[] parts = normalized.Split('\n');
-
         lock (_transcriptLock)
         {
-            _transcriptLines[^1] += parts[0];
-            for (int index = 1; index < parts.Length; index++)
-            {
-                _transcriptLines.Add(parts[index]);
-            }
+            _markdownBuffer.Append(normalized);
         }
 
-        if (Interlocked.Exchange(ref _uiFlushScheduled, 1) != 0)
-        {
-            return;
-        }
-
-        if (!TryInvokeOnUi(() =>
-            {
-                Interlocked.Exchange(ref _uiFlushScheduled, 0);
-                if (_isClosed)
-                {
-                    return;
-                }
-
-                List<string> snapshot;
-                lock (_transcriptLock)
-                {
-                    snapshot = [.. _transcriptLines];
-                }
-
-                transcriptView.SetSource(new ObservableCollection<string>(snapshot));
-                transcriptView.MoveEnd(false);
-            }))
-        {
-            Interlocked.Exchange(ref _uiFlushScheduled, 0);
-        }
+        Volatile.Write(ref _markdownDirty, 1);
     }
 
-    private bool TryInvokeOnUi(Action action)
+    private static bool IsExitSlashCommand(string text) =>
+        string.Equals(text, "/done", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(text, "/exit", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(text, "/quit", StringComparison.OrdinalIgnoreCase);
+
+    private void TryInvokeOnUi(Action action)
     {
         if (_isClosed)
         {
-            return false;
+            return;
         }
 
         try
         {
             _app.Invoke(action);
-            return true;
         }
         catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
         {
-            return false;
         }
     }
 
@@ -452,8 +719,8 @@ public sealed class AgentSessionDialog : IDisposable
         or ObjectDisposedException
         or Win32Exception;
 
-    // 阻止子视图未消费的 Command.Accept（例如在日志列表或文本框按 Enter）冒泡到 Dialog 触发默认 RequestStop 关闭窗口；
-    // 会话窗口仅允许通过「结束关闭」按钮或 Esc（Command.Quit）显式关闭。
+    // 阻止子视图未消费的 Command.Accept（例如 Markdown 链接回车或按钮以外区域的 Enter）冒泡到 Dialog 误关闭会话窗；
+    // 会话窗口仅允许通过「结束关闭」按钮、/done 指令或 Esc（Command.Quit）显式关闭。
     private sealed class SessionModalDialog : Dialog
     {
         protected override bool OnAccepting(CommandEventArgs args)
