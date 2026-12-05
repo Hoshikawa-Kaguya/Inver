@@ -1,6 +1,6 @@
-# Inver（逆元）设计蓝图
+# Inver 设计蓝图
 
-> **Inver（逆元 / Inver-Device）** 是一款跨平台（Windows / Linux / macOS）的 CLI + TUI + stdio MCP 一体化工具，用于在多台开发机与多种 AI Agent（Antigravity、Claude Code、Codex）之间稳固、标准化、版本化地同步**工程上下文**，并将其与代码仓库版本严格锚定。
+> **Inver** 是一款跨平台（Windows / Linux / macOS）的 CLI + TUI + stdio MCP 一体化工具，用于在多台开发机与多种 AI Agent（Antigravity、Claude Code、Codex）之间稳固、标准化、版本化地同步**工程上下文**，并将其与代码仓库版本严格锚定。
 
 相关核心词汇以 [GLOSSARY.md](../GLOSSARY.md) 为准，关键架构权衡记录见 `docs/adr/`：
 - [单基准库每工程独立孤儿分支与本地 Worktree 托管](./adr/0001-single-vault-orphan-branches.md)

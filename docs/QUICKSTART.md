@@ -1,4 +1,4 @@
-# Inver（逆元）使用与构建指南
+# Inver 使用与构建指南
 
 **Inver** 是一款跨平台（Windows / Linux / macOS）、多 AI Agent（Antigravity / Claude Code / Codex）工程上下文同步与版本治理工具，由单一自包含 .NET 10 可执行文件提供 **CLI + Terminal.Gui v2 TUI + 内置 stdio MCP Server**。
 

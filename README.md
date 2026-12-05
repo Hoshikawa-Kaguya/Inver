@@ -1,4 +1,4 @@
-# Inver（逆元）
+# Inver
 
 跨平台（Windows / Linux / macOS）、多 AI Agent（Antigravity / Claude Code / Codex）的工程上下文同步与版本治理工具。
 
