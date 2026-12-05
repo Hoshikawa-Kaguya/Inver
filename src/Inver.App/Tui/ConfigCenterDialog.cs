@@ -348,7 +348,7 @@ public static class ConfigCenterDialog
                 }
 
                 LocalConfigStore store = new();
-                store.SaveAsync(config).GetAwaiter().GetResult();
+                TuiAsyncBridge.RunOffUiContext(() => store.SaveAsync(config));
                 saved = true;
                 app.RequestStop(dialog);
             }

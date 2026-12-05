@@ -39,7 +39,9 @@ public static class TuiThemeManager
     {
         TerminalDriverMode.Windows => OperatingSystem.IsWindows() ? "windows" : "ansi",
         TerminalDriverMode.Ansi => "ansi",
-        _ => OperatingSystem.IsWindows() ? "windows" : "ansi",
+        // Terminal.Gui 2.6.0 全平台默认采用 ansi 驱动（Windows 下由 WindowsVTInputHelper + AnsiInputProcessor 驱动，
+        // 完整支持 Kitty CSI-u 协议与按键去重）；仅当用户显式指定 windows 时才启用旧版 Win32 ReadConsoleInput 驱动。
+        _ => "ansi",
     };
 
     /// <summary>

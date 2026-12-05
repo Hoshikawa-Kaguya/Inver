@@ -121,10 +121,13 @@ public sealed class InverTuiHost
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or PlatformNotSupportedException)
         {
-            // 若指定原生驱动在当前终端（如无控制台句柄或特殊仿真器）初始化失败，优雅降级至跨平台 ansi 驱动。
-            if (!string.Equals(driverName, "ansi", StringComparison.OrdinalIgnoreCase))
+            // 若首选驱动在当前终端初始化失败，按平台自动降级至备选驱动。
+            string fallback = string.Equals(driverName, "ansi", StringComparison.OrdinalIgnoreCase) && OperatingSystem.IsWindows()
+                ? "windows"
+                : "ansi";
+            if (!string.Equals(driverName, fallback, StringComparison.OrdinalIgnoreCase))
             {
-                app.Init("ansi");
+                app.Init(fallback);
             }
             else
             {
@@ -212,25 +215,37 @@ public sealed class InverTuiHost
 
         detailFrame.Add(detailView, activityView);
 
+        // 将主窗口快捷键与状态栏动作统一推迟至当轮主循环定时器阶段执行，
+        // 避免模态弹窗在 AnsiResponseParser 持锁解析键盘/鼠标事件栈内重入，同时防止快速连击叠加弹窗。
+        Action Defer(Action action) => () => app.AddTimeout(TimeSpan.Zero, () =>
+        {
+            if (ReferenceEquals(app.TopRunnable, window))
+            {
+                action();
+            }
+
+            return false;
+        });
+
         StatusBar statusBar = BuildStatusBar(app, window);
 
         Dictionary<KeyCode, Action> shortcutHandlers = new()
         {
-            [KeyCode.A] = TriggerScan,
-            [KeyCode.S] = () => TriggerSyncOperation("sync"),
-            [KeyCode.P] = () => TriggerSyncOperation("pull"),
-            [KeyCode.U] = () => TriggerSyncOperation("push"),
-            [KeyCode.I] = TriggerInit,
-            [KeyCode.B] = TriggerBlankInit,
-            [KeyCode.M] = TriggerImport,
-            [KeyCode.C] = TriggerConflict,
-            [KeyCode.E] = TriggerSecrets,
+            [KeyCode.A] = Defer(TriggerScan),
+            [KeyCode.S] = Defer(() => TriggerSyncOperation("sync")),
+            [KeyCode.P] = Defer(() => TriggerSyncOperation("pull")),
+            [KeyCode.U] = Defer(() => TriggerSyncOperation("push")),
+            [KeyCode.I] = Defer(TriggerInit),
+            [KeyCode.B] = Defer(TriggerBlankInit),
+            [KeyCode.M] = Defer(TriggerImport),
+            [KeyCode.C] = Defer(TriggerConflict),
+            [KeyCode.E] = Defer(TriggerSecrets),
             // 静默兼容旧版 Secret 快捷键 K，减少既有肌肉记忆切换摩擦。
-            [KeyCode.K] = TriggerSecrets,
-            [KeyCode.R] = TriggerRules,
-            [KeyCode.O] = TriggerConfig,
-            [KeyCode.F5] = () => TriggerRefresh(null, fetchRemotes: true),
-            [KeyCode.Q] = () => app.RequestStop(window),
+            [KeyCode.K] = Defer(TriggerSecrets),
+            [KeyCode.R] = Defer(TriggerRules),
+            [KeyCode.O] = Defer(TriggerConfig),
+            [KeyCode.F5] = Defer(() => TriggerRefresh(null, fetchRemotes: true)),
+            [KeyCode.Q] = Defer(() => app.RequestStop(window)),
         };
         BindMainWindowShortcuts(window, app, shortcutHandlers);
 
@@ -251,22 +266,35 @@ public sealed class InverTuiHost
         return window;
     }
 
-    private StatusBar BuildStatusBar(IApplication app, Window window) => new(
-    [
-        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.scan"), TriggerScan),
-        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.sync"), () => TriggerSyncOperation("sync")),
-        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.pull"), () => TriggerSyncOperation("pull")),
-        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.push"), () => TriggerSyncOperation("push")),
-        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.init"), TriggerInit),
-        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.blank"), TriggerBlankInit),
-        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.import"), TriggerImport),
-        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.conflict"), TriggerConflict),
-        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.secret"), TriggerSecrets),
-        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.rules"), TriggerRules),
-        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.config"), TriggerConfig),
-        TuiThemeManager.CreateFunctionKeyShortcut(Key.F5, _loc.GetString("tui.bar.refresh"), () => TriggerRefresh(null, fetchRemotes: true)),
-        TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.quit"), () => app.RequestStop(window)),
-    ]);
+    private StatusBar BuildStatusBar(IApplication app, Window window)
+    {
+        Action Defer(Action action) => () => app.AddTimeout(TimeSpan.Zero, () =>
+        {
+            if (ReferenceEquals(app.TopRunnable, window))
+            {
+                action();
+            }
+
+            return false;
+        });
+
+        return new StatusBar(
+        [
+            TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.scan"), Defer(TriggerScan)),
+            TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.sync"), Defer(() => TriggerSyncOperation("sync"))),
+            TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.pull"), Defer(() => TriggerSyncOperation("pull"))),
+            TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.push"), Defer(() => TriggerSyncOperation("push"))),
+            TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.init"), Defer(TriggerInit)),
+            TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.blank"), Defer(TriggerBlankInit)),
+            TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.import"), Defer(TriggerImport)),
+            TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.conflict"), Defer(TriggerConflict)),
+            TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.secret"), Defer(TriggerSecrets)),
+            TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.rules"), Defer(TriggerRules)),
+            TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.config"), Defer(TriggerConfig)),
+            TuiThemeManager.CreateFunctionKeyShortcut(Key.F5, _loc.GetString("tui.bar.refresh"), Defer(() => TriggerRefresh(null, fetchRemotes: true))),
+            TuiThemeManager.CreateMnemonicShortcut(_loc.GetString("tui.bar.quit"), Defer(() => app.RequestStop(window))),
+        ]);
+    }
 
     /// <summary>
     /// 在应用键盘管线入口为主窗口绑定快捷键分派（先于 <see cref="ListView"/> 字符导航执行），
@@ -811,7 +839,7 @@ public sealed class InverTuiHost
                 _loc.GetString("tui.dialog.cancel"));
             if (choice == 0)
             {
-                _ = engine.DemoteAllStaleEvidenceAsync(selected.Project.Id).GetAwaiter().GetResult();
+                _ = TuiAsyncBridge.RunOffUiContext(() => engine.DemoteAllStaleEvidenceAsync(selected.Project.Id));
                 TriggerSyncOperation(mode, pushOptions, pullOptions);
                 return;
             }
@@ -1598,7 +1626,7 @@ public sealed class InverTuiHost
         try
         {
             VaultRepository vault = new(_config, _git, _repoInspector, _loc);
-            vault.InitializeVaultAsync().GetAwaiter().GetResult();
+            TuiAsyncBridge.RunOffUiContext(() => vault.InitializeVaultAsync());
             CrossPlatformKeyStore keyStore = new(_config.VaultPath, localization: _loc);
             ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, _loc);
             SyncEngine engine = new(_config, _git, vault, _repoInspector, new SecretLeakScanner(), secretHook, _loc);
