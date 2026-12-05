@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Drawing;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -22,7 +23,6 @@ public sealed class AgentSessionDialog : IDisposable
     private const int INPUT_AREA_HEIGHT = 4;
     private const int STREAM_FLUSH_INTERVAL_MS = 80;
     private const int WORKING_TICK_INTERVAL_MS = 250;
-    private const int BOTTOM_FOLLOW_TOLERANCE_LINES = 2;
 
     private static readonly KeyCode WindowsCtrlEnterCode = KeyCode.CtrlMask | (KeyCode)'\n';
 
@@ -94,7 +94,142 @@ public sealed class AgentSessionDialog : IDisposable
     internal static bool IsSendKey(Key key) => key.KeyCode == KeyCode.Enter;
 
     /// <summary>
-    /// 以模态弹窗形式启动无头 Agent 会话并阻塞至用户关闭窗口。
+    /// 按当前多语言配置返回业务工作流的可读名称。
+    /// </summary>
+    /// <param name="workflow">工作流枚举值。</param>
+    /// <param name="loc">多语言服务。</param>
+    /// <returns>本地化工作流显示名。</returns>
+    internal static string FormatWorkflowName(AgentWorkflowKind workflow, ILocalizationService loc)
+    {
+        ArgumentNullException.ThrowIfNull(loc);
+        string key = workflow switch
+        {
+            AgentWorkflowKind.InitFull => "agent.workflow.init_full",
+            AgentWorkflowKind.InitLightweight => "agent.workflow.init_lightweight",
+            AgentWorkflowKind.ImportReorganize => "agent.workflow.import_reorganize",
+            AgentWorkflowKind.ContextConflictMerge => "agent.workflow.context_conflict_merge",
+            AgentWorkflowKind.CodeConflictDiagnose => "agent.workflow.code_conflict_diagnose",
+            _ => "agent.workflow.init_full",
+        };
+        return loc.GetString(key);
+    }
+
+    /// <summary>
+    /// 确保多行自动换行 <see cref="TextView"/> 在键入、粘贴、自动换行或移动光标时始终将光标所在行保持在可视视口内，
+    /// 避免 Terminal.Gui 2.6.0 <c>WordWrap</c> 重排时视口滞后或回弹到顶部，同时不干扰鼠标滚轮自由回看历史输入行。
+    /// </summary>
+    /// <param name="textView">可编辑多行输入视图。</param>
+#pragma warning disable CS0618
+    internal static void AttachMultilineCursorFollow(TextView textView)
+#pragma warning restore CS0618
+    {
+        ArgumentNullException.ThrowIfNull(textView);
+
+        bool adjusting = false;
+        bool pendingFollow = false;
+
+        void EnsureCursorVisible(bool clearPending)
+        {
+            if (adjusting)
+            {
+                return;
+            }
+
+            adjusting = true;
+            try
+            {
+                int viewportHeight = Math.Max(1, textView.Viewport.Height);
+                int contentWidth = Math.Max(textView.GetContentSize().Width, textView.Viewport.Width);
+                int totalLines = textView.Lines > 0
+                    ? textView.Lines
+                    : Math.Max(1, textView.GetContentSize().Height);
+
+                // 当 WordWrap 增减折行而 ContentSize 尚未刷新时先同步高度，防止 Viewport.Y 被旧高度截断或残留空白滚动区。
+                if (textView.GetContentSize().Height != totalLines)
+                {
+                    textView.SetContentSize(new Size(contentWidth, totalLines));
+                }
+
+                int maxScrollY = Math.Max(0, totalLines - viewportHeight);
+                int cursorRow = Math.Clamp(textView.CurrentRow, 0, Math.Max(0, totalLines - 1));
+                int currentY = textView.Viewport.Y;
+                int targetY = currentY;
+
+                if (cursorRow < currentY)
+                {
+                    targetY = cursorRow;
+                }
+                else if (cursorRow >= currentY + viewportHeight)
+                {
+                    targetY = cursorRow - viewportHeight + 1;
+                }
+
+                targetY = Math.Clamp(targetY, 0, maxScrollY);
+                if (textView.Viewport.Y != targetY)
+                {
+                    textView.Viewport = textView.Viewport with { Y = targetY };
+                }
+
+                if (textView.VerticalScrollBar.Value != textView.Viewport.Y)
+                {
+                    textView.VerticalScrollBar.Value = textView.Viewport.Y;
+                }
+
+                if (clearPending)
+                {
+                    pendingFollow = false;
+                }
+            }
+            finally
+            {
+                adjusting = false;
+            }
+        }
+
+        void RequestFollow()
+        {
+            pendingFollow = true;
+            EnsureCursorVisible(clearPending: false);
+        }
+
+        textView.ContentsChanged += (_, _) => RequestFollow();
+        textView.UnwrappedCursorPositionChanged += (_, _) => RequestFollow();
+        textView.ContentSizeChanged += (_, _) =>
+        {
+            if (pendingFollow)
+            {
+                EnsureCursorVisible(clearPending: false);
+            }
+        };
+        textView.DrawingContent += (_, _) =>
+        {
+            if (pendingFollow)
+            {
+                EnsureCursorVisible(clearPending: true);
+            }
+        };
+    }
+
+    /// <summary>
+    /// 计算 Markdown 视图当前可滚动的最大纵向偏移量（同时兼容内容高度与行数统计）。
+    /// </summary>
+    /// <param name="view">Markdown 输出视图。</param>
+    /// <returns>最大合法 <c>Viewport.Y</c> 值。</returns>
+    internal static int ComputeMaxScrollY(Markdown view)
+    {
+        ArgumentNullException.ThrowIfNull(view);
+        int contentHeight = view.GetContentSize().Height;
+        if (contentHeight <= 0)
+        {
+            contentHeight = view.LineCount;
+        }
+
+        int viewportHeight = Math.Max(1, view.Viewport.Height);
+        return Math.Max(0, contentHeight - viewportHeight);
+    }
+
+    /// <summary>
+    /// 以模态弹窗形式启动 AI 助手对话并阻塞至用户关闭窗口。
     /// </summary>
     public void ShowModal()
     {
@@ -104,9 +239,10 @@ public sealed class AgentSessionDialog : IDisposable
         CancellationTokenSource? previousCts = Interlocked.Exchange(ref _sessionCts, sessionCts);
         previousCts?.Dispose();
 
+        string workflowLabel = FormatWorkflowName(_request.Workflow, _loc);
         using SessionModalDialog dialog = new()
         {
-            Title = _loc.Format("tui.agent.title", _runner.BinaryName, _request.Workflow),
+            Title = _loc.Format("tui.agent.title", _runner.BinaryName, workflowLabel),
             Width = Dim.Percent(90),
             Height = Dim.Percent(88),
         };
@@ -174,14 +310,15 @@ public sealed class AgentSessionDialog : IDisposable
             TabKeyAddsTab = false,
             ViewportSettings = ViewportSettingsFlags.HasVerticalScrollBar,
         };
+        AttachMultilineCursorFollow(inputView);
         sendButton.X = Pos.Right(inputView) + 1;
         closeButton.X = Pos.Right(sendButton) + 1;
 
         int savedViewportY = 0;
+        bool updatingMarkdown = false;
         bool restoringViewport = false;
 
-        // 每次给 Markdown.Text 赋值会触发重排并重置 Viewport.Y=0，这里在布局完成后按智能滚底策略恢复视口位置。
-        transcriptView.SubViewLayout += (_, _) =>
+        void ApplyTrackedViewportPosition()
         {
             if (_isClosed || restoringViewport)
             {
@@ -191,34 +328,53 @@ public sealed class AgentSessionDialog : IDisposable
             restoringViewport = true;
             try
             {
-                int maxScrollY = Math.Max(0, transcriptView.LineCount - Math.Max(1, transcriptView.Viewport.Height));
+                int maxScrollY = ComputeMaxScrollY(transcriptView);
                 int targetY = _followOutput ? maxScrollY : Math.Clamp(savedViewportY, 0, maxScrollY);
                 if (transcriptView.Viewport.Y != targetY || transcriptView.Viewport.X != 0)
                 {
                     transcriptView.Viewport = transcriptView.Viewport with { X = 0, Y = targetY };
+                }
+
+                if (transcriptView.VerticalScrollBar.Value != transcriptView.Viewport.Y)
+                {
+                    transcriptView.VerticalScrollBar.Value = transcriptView.Viewport.Y;
                 }
             }
             finally
             {
                 restoringViewport = false;
             }
-        };
+        }
+
+        // Terminal.Gui 2.6.0 的 Markdown 在 SetMarkdown 后置位内部 _scrollToTopPending，
+        // 并在 OnSubViewLayout 中把 Viewport.Y 重置为 0；在 SubViewsLaidOut（OnSubViewLayout 之后）恢复目标滚动位置，
+        // 确保位于最底部时紧跟最新消息，而不在最底部时保持用户当前阅读行不动。
+        transcriptView.SubViewsLaidOut += (_, _) => ApplyTrackedViewportPosition();
 
         transcriptView.ViewportChanged += (_, _) =>
         {
-            if (_isClosed || restoringViewport)
+            // 严禁把 Markdown.Text 赋值/布局引起的内部 Viewport 重置误判为用户主动滚动，否则会错误关闭底部跟随。
+            if (_isClosed || updatingMarkdown || restoringViewport)
             {
                 return;
             }
 
             if (transcriptView.Viewport.X != 0)
             {
-                transcriptView.Viewport = transcriptView.Viewport with { X = 0 };
+                restoringViewport = true;
+                try
+                {
+                    transcriptView.Viewport = transcriptView.Viewport with { X = 0 };
+                }
+                finally
+                {
+                    restoringViewport = false;
+                }
             }
 
-            int maxScrollY = Math.Max(0, transcriptView.LineCount - Math.Max(1, transcriptView.Viewport.Height));
+            int maxScrollY = ComputeMaxScrollY(transcriptView);
             savedViewportY = transcriptView.Viewport.Y;
-            _followOutput = savedViewportY >= Math.Max(0, maxScrollY - BOTTOM_FOLLOW_TOLERANCE_LINES);
+            _followOutput = savedViewportY >= maxScrollY;
         };
 
         void FlushMarkdownToUi()
@@ -234,29 +390,23 @@ public sealed class AgentSessionDialog : IDisposable
                 snapshot = _markdownBuffer.ToString();
             }
 
-            int maxScrollBefore = Math.Max(0, transcriptView.LineCount - Math.Max(1, transcriptView.Viewport.Height));
             if (!_followOutput)
             {
                 savedViewportY = transcriptView.Viewport.Y;
             }
-            else
-            {
-                savedViewportY = maxScrollBefore;
-            }
 
-            transcriptView.Text = snapshot;
-            transcriptView.Layout();
-
-            int maxScrollAfter = Math.Max(0, transcriptView.LineCount - Math.Max(1, transcriptView.Viewport.Height));
-            int targetY = _followOutput ? maxScrollAfter : Math.Clamp(savedViewportY, 0, maxScrollAfter);
-            restoringViewport = true;
+            // 必须将 Text 赋值与 Layout 全程包在 updatingMarkdown=true 内，
+            // 阻止 Markdown 重排触发的 ViewportChanged(Y=0) 破坏 _followOutput 与 savedViewportY。
+            updatingMarkdown = true;
             try
             {
-                transcriptView.Viewport = transcriptView.Viewport with { X = 0, Y = targetY };
+                transcriptView.Text = snapshot;
+                transcriptView.Layout();
+                ApplyTrackedViewportPosition();
             }
             finally
             {
-                restoringViewport = false;
+                updatingMarkdown = false;
             }
         }
 
@@ -295,7 +445,11 @@ public sealed class AgentSessionDialog : IDisposable
                     statusLabel.X = 0;
                 }
 
-                statusLabel.Text = _loc.GetString("tui.agent.input_hint");
+                string hint = _loc.GetString("tui.agent.input_hint");
+                if (!string.Equals(statusLabel.Text, hint, StringComparison.Ordinal))
+                {
+                    statusLabel.Text = hint;
+                }
             }
         }
 
@@ -371,7 +525,7 @@ public sealed class AgentSessionDialog : IDisposable
         inputView.SetFocus();
 
         AppendMarkdownChunk(
-            $"*{_loc.Format("agent.session.starting", _runner.BinaryName, _request.Workflow)}*\n\n");
+            $"*{_loc.Format("agent.session.starting", _runner.BinaryName, workflowLabel)}*\n\n");
         FlushMarkdownToUi();
 
         object? flushTimerToken = _app.AddTimeout(TimeSpan.FromMilliseconds(STREAM_FLUSH_INTERVAL_MS), () =>

@@ -50,7 +50,10 @@ public sealed class HeadlessSessionConsole
         CancellationToken cancellationToken = default)
     {
         IAgentRunner runner = _registry.ResolveAvailableRunner(explicitAgent, config.DefaultAgent);
-        _output.WriteLine(_loc.Format("agent.session.starting", runner.BinaryName, request.Workflow));
+        _output.WriteLine(_loc.Format(
+            "agent.session.starting",
+            runner.BinaryName,
+            Tui.AgentSessionDialog.FormatWorkflowName(request.Workflow, _loc)));
 
         await using IAgentSession session = await runner.StartSessionAsync(request, cancellationToken);
         string? currentPrompt = initialPrompt;

@@ -1006,6 +1006,7 @@ public static class SecretSecurityDialog
             TabKeyAddsTab = false,
             ViewportSettings = ViewportSettingsFlags.HasVerticalScrollBar,
         };
+        AgentSessionDialog.AttachMultilineCursorFollow(multiLineContent);
 
         TextField maskedSingleLine = new()
         {
