@@ -63,12 +63,12 @@ inver [全局前置选项] <command> [子命令] [参数与选项]
 | `inver init <target>` | 零 Token 静态体检、风险评估与无头 AI Agent 问答初始化 |
 | `inver import <target> --from <dir>` | 从外部旧文档目录安全预分类并导入至工程上下文 |
 | `inver status [project]` | 查看全部或单个受管工程的四方同步健康状态与建议操作 |
-| `inver pull [project]` | 拉取代码远端与基准远端并同步物化本机加密凭据 |
+| `inver pull [project]` | 拉取代码远端与基准远端并将加密凭据解密到本地 |
 | `inver push [project]` | 防泄漏校验与过期证据检查后提交并推送工程上下文（满足条件自动消警） |
 | `inver sync [project]` | 按四方同步状态机自动执行对齐、拉取、推送或无冲突双向合并 |
 | `inver alert <list\|record>` | 查看或记录跨机同步告警（Sync Alert） |
 | `inver conflict <list\|resolve\|assist>` | 查看上下文冲突、按策略解决冲突或启动无头 Agent 协助 |
-| `inver secret <status\|init\|unlock\|passwd\|list\|add\|rm\|materialize>` | 管理端到端加密凭据（E2EE）、状态查询、密钥链解锁、物化解密与主口令轮换 |
+| `inver secret <status\|init\|unlock\|passwd\|list\|add\|rm\|materialize>` | 管理端到端加密凭据（E2EE）、状态查询、密钥链解锁、解密到本地与修改主口令 |
 | `inver leak <list\|allow\|skip-local\|revoke>` | 审阅、批准或撤销跨设备**泄漏豁免**与纯本机**本地跳过机密** |
 | `inver rules <status\|inject\|eject>` | 检查、幂等注入/跨语言切换或无痕卸载多 Agent 规则块与 MCP 配置 |
 | `inver mcp` | 启动内置 stdio MCP Server（提供 13 项上下文治理工具） |
@@ -279,7 +279,7 @@ inver status [project] [--fetch] [--json]
 
 ### 5.2 `inver pull`
 
-拉取基准远端工程上下文与代码远端提交，并在本机已解锁主密钥时自动将跨设备加密凭据解密物化到受控本机隔离区。
+拉取基准远端工程上下文与代码远端提交，并在本机已解锁主密钥时自动将跨设备加密凭据解密到本机受限目录。
 
 ```text
 inver pull [project] [--skip-code]
@@ -377,9 +377,9 @@ inver secret materialize [project]
 | `unlock` | `[--passphrase <pwd>]`<br>`[--recovery <key>]` | 在新设备或未解锁本机上，使用主口令（亦可通过 `INVER_PASSPHRASE` 环境变量或交互输入提供）或应急恢复密钥解锁 VDK 并存入系统密钥链。 |
 | `passwd` | `[--new-passphrase <pwd>]` | 轮换基准库主口令（需先解锁本机 VDK）。仅用新口令重新包裹 VDK 并更新 `vault.meta.json`，**无需重写任何历史 `.invsec` 密文**。 |
 | `list` | `<project>` | 列出该受管工程已登记的全部加密凭据名称、密文字节大小、本机解密状态与本机隔离明文路径；**绝不输出明文内容**。 |
-| `add` | `<project> <name>`<br>`--file <path>` 或 `--value <text>` | 加密并新增/覆盖单份凭据（`--file` 与 `--value` 二选一），写入 `secrets/<name>.invsec` 并物化本机明文副本；使用 `--file` 时**整个文件的全部内容都会被完整加密作为一份凭据**（只读复制，不删原文件）。 |
-| `rm` | `<project> <name>` | 移除指定凭据的入库 `.invsec` 密文与本机隔离明文副本。 |
-| `materialize` | `[project]` | 使用本机已解锁主密钥，将指定工程或全部已初始化工程的 `.invsec` 密文解密物化至 `secrets-plain/`。 |
+| `add` | `<project> <name>`<br>`--file <path>` 或 `--value <text>` | 加密并新增/覆盖单份凭据（`--file` 与 `--value` 二选一），写入 `secrets/<name>.invsec` 并同步解密到本机；使用 `--file` 时**整个文件的全部内容都会被完整加密作为一份凭据**（只读复制，不删原文件）。 |
+| `rm` | `<project> <name>` | 移除指定凭据的云端 `.invsec` 密文与本机解密文件。 |
+| `materialize` | `[project]` | 使用本机已解锁主密钥，将指定工程或全部已初始化工程的 `.invsec` 密文重新解密到本机 `secrets-plain/` 目录。 |
 
 ### 6.1 防泄漏豁免与本地跳过机密（`inver leak`）
 
@@ -421,7 +421,7 @@ inver secret init
 inver secret add Projects/MyApp env-local --file D:\DEV\Projects\MyApp\.env.local
 inver push Projects/MyApp
 
-# 3. 另一台设备解锁并拉取后自动物化本机明文副本
+# 3. 另一台设备解锁并拉取后自动解密到本机受限目录
 inver secret unlock
 inver pull Projects/MyApp
 inver secret list Projects/MyApp
@@ -515,7 +515,7 @@ inver [--lang <code>] mcp
 | `B̲lank` | `B` | 为当前工程创建零 Token 空白上下文骨架（`project blank`） |
 | `Im̲port` | `M` | 从外部目录预分类并导入（展示总大小、活跃阶段绑定与疑似凭据三态处置） |
 | `C̲onflict` | `C` | 查看上下文冲突文件，支持逐文件选保留本机/采用远端或启动无头 Agent 协助/诊断 |
-| `Se̲cret` | `E`（兼容 `K`） | 打开完整加密凭据管理窗（初始化/解锁/新建多行/添加现有文件/删除/物化/换口令）及泄漏豁免与本地跳过管理页 |
+| `Se̲cret` | `E`（兼容 `K`） | 打开完整加密凭据管理窗（初始化/解锁/新建多行/添加现有文件/删除/解密到本地/修改主口令）及泄漏豁免与本地跳过管理页 |
 | `R̲ules` | `R` | 按单个 Agent 勾选挂载/升级或无痕卸载规则与 MCP，支持切换目标规则语言 |
 | `Co̲nfig` | `O` | 打开独立配置中心（同步授权策略、运行与主题语言偏好、7 项护栏阈值，保存即生效） |
 | `F5 Refresh` | `F5` | 联网刷新全部受管工程状态（执行只读 `fetch`） |
