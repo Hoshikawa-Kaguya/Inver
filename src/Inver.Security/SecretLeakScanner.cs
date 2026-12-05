@@ -72,7 +72,14 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
     public IReadOnlyList<SecretLeakFinding> ScanContent(
         string relativePath,
         string content,
-        IReadOnlyList<string>? knownSecretValues = null)
+        IReadOnlyList<string>? knownSecretValues = null) =>
+        ScanContent(relativePath, content, WrapKnownValues(knownSecretValues));
+
+    /// <inheritdoc />
+    public IReadOnlyList<SecretLeakFinding> ScanContent(
+        string relativePath,
+        string content,
+        IReadOnlyList<KnownSecretEntry> knownSecretEntries)
     {
         if (string.IsNullOrEmpty(content))
         {
@@ -86,17 +93,25 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
         while (reader.ReadLine() is string line)
         {
             lineNumber++;
-            ScanLine(relativePath, lineNumber, line, knownSecretValues, findings);
+            ScanLine(relativePath, lineNumber, line, knownSecretEntries, findings);
         }
 
         return findings;
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<SecretLeakFinding>> ScanFileAsync(
+    public Task<IReadOnlyList<SecretLeakFinding>> ScanFileAsync(
         string fullFilePath,
         string relativePath,
         IReadOnlyList<string>? knownSecretValues = null,
+        CancellationToken cancellationToken = default) =>
+        ScanFileAsync(fullFilePath, relativePath, WrapKnownValues(knownSecretValues), cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<SecretLeakFinding>> ScanFileAsync(
+        string fullFilePath,
+        string relativePath,
+        IReadOnlyList<KnownSecretEntry> knownSecretEntries,
         CancellationToken cancellationToken = default)
     {
         if (!File.Exists(fullFilePath))
@@ -105,14 +120,21 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
         }
 
         List<SecretLeakFinding> findings = [];
-        await ScanSingleFileAsync(fullFilePath, relativePath, knownSecretValues, findings, cancellationToken);
+        await ScanSingleFileAsync(fullFilePath, relativePath, knownSecretEntries, findings, cancellationToken);
         return findings;
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<SecretLeakFinding>> ScanWorktreeAsync(
+    public Task<IReadOnlyList<SecretLeakFinding>> ScanWorktreeAsync(
         string worktreePath,
         IReadOnlyList<string>? knownSecretValues = null,
+        CancellationToken cancellationToken = default) =>
+        ScanWorktreeAsync(worktreePath, WrapKnownValues(knownSecretValues), cancellationToken);
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<SecretLeakFinding>> ScanWorktreeAsync(
+        string worktreePath,
+        IReadOnlyList<KnownSecretEntry> knownSecretEntries,
         CancellationToken cancellationToken = default)
     {
         if (!Directory.Exists(worktreePath))
@@ -128,7 +150,7 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
             await ScanSingleFileAsync(
                 stateFilePath,
                 ContextSpaceLayout.STATE_FILE_NAME,
-                knownSecretValues,
+                knownSecretEntries,
                 findings,
                 cancellationToken);
         }
@@ -150,17 +172,22 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
                 }
 
                 string relPath = RelativePathNormalizer.ToRelativePath(worktreePath, filePath);
-                await ScanSingleFileAsync(filePath, relPath, knownSecretValues, findings, cancellationToken);
+                await ScanSingleFileAsync(filePath, relPath, knownSecretEntries, findings, cancellationToken);
             }
         }
 
         return findings;
     }
 
+    private static IReadOnlyList<KnownSecretEntry> WrapKnownValues(IReadOnlyList<string>? knownSecretValues) =>
+        knownSecretValues is null || knownSecretValues.Count == 0
+            ? []
+            : [.. knownSecretValues.Select(value => new KnownSecretEntry { SecretName = string.Empty, Value = value })];
+
     private static async Task ScanSingleFileAsync(
         string fullPath,
         string relPath,
-        IReadOnlyList<string>? knownSecretValues,
+        IReadOnlyList<KnownSecretEntry>? knownSecretEntries,
         List<SecretLeakFinding> findings,
         CancellationToken cancellationToken)
     {
@@ -190,7 +217,7 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
         while (await reader.ReadLineAsync(cancellationToken) is string line)
         {
             lineNumber++;
-            ScanLine(relPath, lineNumber, line, knownSecretValues, findings);
+            ScanLine(relPath, lineNumber, line, knownSecretEntries, findings);
         }
     }
 
@@ -198,7 +225,7 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
         string relativePath,
         int lineNumber,
         string line,
-        IReadOnlyList<string>? knownSecretValues,
+        IReadOnlyList<KnownSecretEntry>? knownSecretEntries,
         List<SecretLeakFinding> findings)
     {
         if (string.IsNullOrWhiteSpace(line))
@@ -208,7 +235,7 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
 
         if (line.Length <= MAX_SCAN_CHUNK_CHARS)
         {
-            ScanSegment(relativePath, lineNumber, line, knownSecretValues, findings);
+            ScanSegment(relativePath, lineNumber, line, knownSecretEntries, findings);
             return;
         }
 
@@ -218,7 +245,7 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
         for (int offset = 0; offset < line.Length; offset += step)
         {
             int len = Math.Min(MAX_SCAN_CHUNK_CHARS, line.Length - offset);
-            ScanSegment(relativePath, lineNumber, line.Substring(offset, len), knownSecretValues, findings);
+            ScanSegment(relativePath, lineNumber, line.Substring(offset, len), knownSecretEntries, findings);
             if (findings.Count > initialCount)
             {
                 break;
@@ -230,16 +257,24 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
         string relativePath,
         int lineNumber,
         string segment,
-        IReadOnlyList<string>? knownSecretValues,
+        IReadOnlyList<KnownSecretEntry>? knownSecretEntries,
         List<SecretLeakFinding> findings)
     {
-        if (knownSecretValues is not null)
+        if (knownSecretEntries is not null && knownSecretEntries.Count > 0)
         {
-            foreach (string knownValue in knownSecretValues)
+            HashSet<string>? matchedKnownValues = null;
+            foreach (KnownSecretEntry entry in knownSecretEntries)
             {
+                string knownValue = entry.Value;
                 if (knownValue.Length >= MIN_KNOWN_SECRET_LENGTH
                     && segment.Contains(knownValue, StringComparison.Ordinal))
                 {
+                    matchedKnownValues ??= new HashSet<string>(StringComparer.Ordinal);
+                    if (!matchedKnownValues.Add(knownValue))
+                    {
+                        continue;
+                    }
+
                     findings.Add(new SecretLeakFinding
                     {
                         RelativePath = relativePath,
@@ -247,6 +282,7 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
                         RuleName = SecretLeakFinding.KNOWN_PROJECT_SECRET_RULE,
                         MaskedPreview = MaskSecret(knownValue),
                         MatchSha256 = LeakExemptionMatcher.ComputeMatchSha256(knownValue),
+                        SourceSecretName = string.IsNullOrWhiteSpace(entry.SecretName) ? null : entry.SecretName,
                     });
                 }
             }
@@ -447,6 +483,13 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
             ArrayPool<byte>.Shared.Return(probe, clearArray: false);
         }
     }
+
+    /// <summary>
+    /// 生成脱敏打码摘要片段，供扫描报告与凭据监控行确认界面的统一脱敏展示。
+    /// </summary>
+    /// <param name="raw">原始敏感片段。</param>
+    /// <returns>仅保留首尾少量字符的打码文本。</returns>
+    internal static string MaskSecretValue(string raw) => MaskSecret(raw);
 
     private static string MaskSecret(string raw)
     {

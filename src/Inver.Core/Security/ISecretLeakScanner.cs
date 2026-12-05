@@ -47,6 +47,94 @@ public interface ISecretLeakScanner
         string worktreePath,
         IReadOnlyList<string>? knownSecretValues = null,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// 使用携带来源凭据名的已知凭据条目列表扫描单段文本内容。
+    /// </summary>
+    /// <param name="relativePath">文件相对路径。</param>
+    /// <param name="content">待检查文本内容。</param>
+    /// <param name="knownSecretEntries">带来源凭据逻辑名的已知明文值列表。</param>
+    /// <returns>命中列表；已知凭据命中将携带 <see cref="SecretLeakFinding.SourceSecretName"/>。</returns>
+    IReadOnlyList<SecretLeakFinding> ScanContent(
+        string relativePath,
+        string content,
+        IReadOnlyList<KnownSecretEntry> knownSecretEntries) =>
+        ScanContent(relativePath, content, [.. knownSecretEntries.Select(e => e.Value)]);
+
+    /// <summary>
+    /// 使用携带来源凭据名的已知凭据条目列表流式扫描单个本机文本文件。
+    /// </summary>
+    /// <param name="fullFilePath">本机文件绝对路径。</param>
+    /// <param name="relativePath">用于报告展示的相对路径。</param>
+    /// <param name="knownSecretEntries">带来源凭据逻辑名的已知明文值列表。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>命中列表。</returns>
+    Task<IReadOnlyList<SecretLeakFinding>> ScanFileAsync(
+        string fullFilePath,
+        string relativePath,
+        IReadOnlyList<KnownSecretEntry> knownSecretEntries,
+        CancellationToken cancellationToken = default) =>
+        ScanFileAsync(fullFilePath, relativePath, [.. knownSecretEntries.Select(e => e.Value)], cancellationToken);
+
+    /// <summary>
+    /// 使用携带来源凭据名的已知凭据条目列表扫描整个工程上下文工作树。
+    /// </summary>
+    /// <param name="worktreePath">工程上下文工作树根目录。</param>
+    /// <param name="knownSecretEntries">带来源凭据逻辑名的已知明文值列表。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>全部命中记录。</returns>
+    Task<IReadOnlyList<SecretLeakFinding>> ScanWorktreeAsync(
+        string worktreePath,
+        IReadOnlyList<KnownSecretEntry> knownSecretEntries,
+        CancellationToken cancellationToken = default) =>
+        ScanWorktreeAsync(worktreePath, [.. knownSecretEntries.Select(e => e.Value)], cancellationToken);
+}
+
+/// <summary>
+/// 带来源凭据逻辑名的已知明文值条目，仅在内存中瞬态用于防泄漏精确比对与来源归因。
+/// </summary>
+public sealed class KnownSecretEntry
+{
+    /// <summary>
+    /// 来源加密凭据的逻辑名（如 <c>api.env</c> 或 <c>sankaku-credentials</c>）。
+    /// </summary>
+    public required string SecretName { get; init; }
+
+    /// <summary>
+    /// 提取出的待比对明文值（仅驻留内存，绝不落盘或打印）。
+    /// </summary>
+    public required string Value { get; init; }
+}
+
+/// <summary>
+/// 供开发者交互确认是否纳入防泄漏监控的脱敏候选项（不含完整明文）。
+/// </summary>
+public sealed class SecretLeakCandidate
+{
+    /// <summary>
+    /// 候选值所在文件的 1-based 行号。
+    /// </summary>
+    public int LineNumber { get; init; }
+
+    /// <summary>
+    /// 结构化文件（JSON / .env / YAML）中的键名；裸文本行则为 <c>null</c>。
+    /// </summary>
+    public string? KeyName { get; init; }
+
+    /// <summary>
+    /// 脱敏打码后的摘要预览（绝不暴露完整明文）。
+    /// </summary>
+    public required string MaskedPreview { get; init; }
+
+    /// <summary>
+    /// 候选值 UTF-8 字节的 SHA-256 小写十六进制指纹。
+    /// </summary>
+    public required string MatchSha256 { get; init; }
+
+    /// <summary>
+    /// 指示该候选值是否来自无键名裸文本行（单行或多行）。
+    /// </summary>
+    public bool IsBareLine { get; init; }
 }
 
 /// <summary>
@@ -83,6 +171,11 @@ public sealed class SecretLeakFinding
     /// 匹配片段 UTF-8 字节的 SHA-256 小写十六进制指纹，用于行号无关的泄漏豁免匹配。
     /// </summary>
     public string MatchSha256 { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 当命中规则为 <see cref="KNOWN_PROJECT_SECRET_RULE"/> 时，指示来源托管加密凭据的逻辑名（不含明文）。
+    /// </summary>
+    public string? SourceSecretName { get; set; }
 
     /// <summary>
     /// 指示该命中是否精确匹配了本工程已登记的真实加密凭据值。
@@ -135,6 +228,18 @@ public static class LeakExemptionMatcher
         string findingPath = NormalizePathSafe(finding.RelativePath);
         foreach (LeakExemptionEntry entry in exemptions)
         {
+            if (entry.Scope == LeakExemptionScope.KnownSecretValue)
+            {
+                if (finding.IsKnownProjectSecret
+                    && !string.IsNullOrEmpty(finding.MatchSha256)
+                    && string.Equals(finding.MatchSha256, entry.MatchSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
             string entryPath = NormalizePathSafe(entry.RelativePath);
             if (!string.Equals(findingPath, entryPath, StringComparison.OrdinalIgnoreCase))
             {
@@ -252,6 +357,44 @@ public static class LeakExemptionMatcher
     }
 
     /// <summary>
+    /// 构造「已知凭据非敏感值忽略」豁免条目（例如裸凭据文件里被开发者确认仅为公开用户名的行），
+    /// 生效后该值哈希不再在当前工程内触发 <see cref="SecretLeakFinding.KNOWN_PROJECT_SECRET_RULE"/>。
+    /// </summary>
+    /// <param name="sourceSecretName">来源加密凭据的逻辑名。</param>
+    /// <param name="matchSha256">忽略值的 SHA-256 小写十六进制指纹。</param>
+    /// <param name="maskedPreview">脱敏预览片段。</param>
+    /// <param name="deviceName">批准设备名。</param>
+    /// <param name="reason">可选说明。</param>
+    /// <returns>新建的凭据值忽略条目。</returns>
+    public static LeakExemptionEntry CreateKnownSecretValueExemption(
+        string sourceSecretName,
+        string matchSha256,
+        string maskedPreview,
+        string deviceName,
+        string? reason = null)
+    {
+        string normalizedSource = string.IsNullOrWhiteSpace(sourceSecretName)
+            ? "*"
+            : NormalizePathSafe(sourceSecretName);
+        string shortHash = matchSha256.Length >= 8
+            ? matchSha256[..8]
+            : Guid.NewGuid().ToString("N")[..8];
+
+        return new LeakExemptionEntry
+        {
+            Id = $"ex-val-{shortHash}",
+            Scope = LeakExemptionScope.KnownSecretValue,
+            RelativePath = normalizedSource,
+            RuleName = SecretLeakFinding.KNOWN_PROJECT_SECRET_RULE,
+            MatchSha256 = matchSha256,
+            MaskedPreview = maskedPreview,
+            Reason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim(),
+            ApprovedByDeviceName = deviceName,
+            ApprovedAtUtc = DateTimeOffset.UtcNow,
+        };
+    }
+
+    /// <summary>
     /// 将新豁免条目幂等并入清单（去重同路径/同粒度/同指纹）。
     /// </summary>
     /// <param name="exemptions">目标豁免集合。</param>
@@ -262,15 +405,19 @@ public static class LeakExemptionMatcher
         ArgumentNullException.ThrowIfNull(exemptions);
         ArgumentNullException.ThrowIfNull(entry);
 
-        string normalizedPath = NormalizePathSafe(entry.RelativePath);
+        string normalizedPath = string.Equals(entry.RelativePath, "*", StringComparison.Ordinal)
+            ? "*"
+            : NormalizePathSafe(entry.RelativePath);
         entry.RelativePath = normalizedPath;
 
         bool exists = exemptions.Any(existing =>
             existing.Scope == entry.Scope
-            && string.Equals(NormalizePathSafe(existing.RelativePath), normalizedPath, StringComparison.OrdinalIgnoreCase)
-            && (entry.Scope == LeakExemptionScope.WholeFile
-                || (string.Equals(existing.RuleName, entry.RuleName, StringComparison.Ordinal)
-                    && string.Equals(existing.MatchSha256, entry.MatchSha256, StringComparison.OrdinalIgnoreCase))));
+            && (entry.Scope == LeakExemptionScope.KnownSecretValue
+                ? string.Equals(existing.MatchSha256, entry.MatchSha256, StringComparison.OrdinalIgnoreCase)
+                : string.Equals(NormalizePathSafe(existing.RelativePath), normalizedPath, StringComparison.OrdinalIgnoreCase)
+                    && (entry.Scope == LeakExemptionScope.WholeFile
+                        || (string.Equals(existing.RuleName, entry.RuleName, StringComparison.Ordinal)
+                            && string.Equals(existing.MatchSha256, entry.MatchSha256, StringComparison.OrdinalIgnoreCase)))));
         if (exists)
         {
             return false;
@@ -324,6 +471,20 @@ public interface IProjectSecretSyncHook
     Task<IReadOnlyList<string>> LoadKnownPlaintextValuesAsync(
         string worktreePath,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// 读取本机已解密隔离区中带来源凭据逻辑名的已知明文凭据条目，供防泄漏扫描器精确归因来源凭据。
+    /// </summary>
+    /// <param name="worktreePath">工程上下文工作树根目录。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>带来源凭据名的已知明文条目列表。</returns>
+    async Task<IReadOnlyList<KnownSecretEntry>> LoadKnownSecretEntriesAsync(
+        string worktreePath,
+        CancellationToken cancellationToken = default)
+    {
+        IReadOnlyList<string> rawValues = await LoadKnownPlaintextValuesAsync(worktreePath, cancellationToken);
+        return [.. rawValues.Select(v => new KnownSecretEntry { SecretName = string.Empty, Value = v })];
+    }
 }
 
 /// <summary>

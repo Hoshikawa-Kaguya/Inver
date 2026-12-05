@@ -460,10 +460,10 @@ public sealed class SyncEngine
             && _leakScanner is not null)
         {
             ProjectManifest? manifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken);
-            IReadOnlyList<string> knownPlaintexts = _secretSyncHook is not null
-                ? await _secretSyncHook.LoadKnownPlaintextValuesAsync(worktreePath, cancellationToken)
+            IReadOnlyList<KnownSecretEntry> knownEntries = _secretSyncHook is not null
+                ? await _secretSyncHook.LoadKnownSecretEntriesAsync(worktreePath, cancellationToken)
                 : [];
-            IReadOnlyList<SecretLeakFinding> rawLeaks = _leakScanner.ScanContent(normalizedPath, mergedContent, knownPlaintexts);
+            IReadOnlyList<SecretLeakFinding> rawLeaks = _leakScanner.ScanContent(normalizedPath, mergedContent, knownEntries);
             IReadOnlyList<SecretLeakFinding> leaks = LeakExemptionMatcher.FilterFindings(rawLeaks, manifest?.LeakExemptions);
             if (leaks.Count > 0)
             {
@@ -562,6 +562,74 @@ public sealed class SyncEngine
         }
 
         return added;
+    }
+
+    /// <summary>
+    /// 在工程锁保护下同步单份加密凭据的「非敏感值忽略」配置（写入新增忽略项并移除重新勾选监控的项）。
+    /// </summary>
+    /// <param name="projectIdOrRelPath">受管工程 ID 或相对路径。</param>
+    /// <param name="secretName">加密凭据逻辑名。</param>
+    /// <param name="allCandidateHashes">该凭据当前全部候选值的 SHA-256 指纹集合。</param>
+    /// <param name="excludedCandidates">开发者明确取消防泄漏监控的候选项列表。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>本次生效的忽略条目总数。</returns>
+    public async Task<int> UpdateSecretWatchExclusionsAsync(
+        string projectIdOrRelPath,
+        string secretName,
+        IReadOnlyCollection<string> allCandidateHashes,
+        IReadOnlyList<SecretLeakCandidate> excludedCandidates,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(allCandidateHashes);
+        ArgumentNullException.ThrowIfNull(excludedCandidates);
+
+        ManagedProjectEntry project = await _vault.ResolveRegisteredProjectAsync(projectIdOrRelPath, cancellationToken);
+        string worktreePath = await _vault.EnsureProjectWorktreeAsync(project, cancellationToken);
+
+        await using ProjectLock projectLock = await ProjectLock.AcquireAsync(
+            _vault.Paths.VaultRoot,
+            project.Id,
+            cancellationToken: cancellationToken);
+
+        ProjectManifest manifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken)
+            ?? new ProjectManifest
+            {
+                ProjectId = project.Id,
+                RelPath = project.RelPath,
+            };
+
+        HashSet<string> candidateHashSet = allCandidateHashes.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> excludedHashSet = excludedCandidates
+            .Select(c => c.MatchSha256)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        // 先移除本次被用户重新勾选恢复监控的 KnownSecretValue 忽略条目。
+        int removed = manifest.LeakExemptions.RemoveAll(entry =>
+            entry.Scope == LeakExemptionScope.KnownSecretValue
+            && !string.IsNullOrEmpty(entry.MatchSha256)
+            && candidateHashSet.Contains(entry.MatchSha256)
+            && !excludedHashSet.Contains(entry.MatchSha256));
+
+        int added = 0;
+        foreach (SecretLeakCandidate excluded in excludedCandidates)
+        {
+            LeakExemptionEntry entry = LeakExemptionMatcher.CreateKnownSecretValueExemption(
+                secretName,
+                excluded.MatchSha256,
+                excluded.MaskedPreview,
+                _config.DeviceName);
+            if (LeakExemptionMatcher.AddOrUpdate(manifest.LeakExemptions, entry))
+            {
+                added++;
+            }
+        }
+
+        if (removed > 0 || added > 0)
+        {
+            await ContextSpaceLayout.SaveManifestAsync(worktreePath, manifest, cancellationToken);
+        }
+
+        return excludedCandidates.Count;
     }
 
     /// <summary>
@@ -938,12 +1006,12 @@ public sealed class SyncEngine
             return null;
         }
 
-        IReadOnlyList<string> knownPlaintexts = _secretSyncHook is not null
-            ? await _secretSyncHook.LoadKnownPlaintextValuesAsync(worktreePath, cancellationToken)
+        IReadOnlyList<KnownSecretEntry> knownEntries = _secretSyncHook is not null
+            ? await _secretSyncHook.LoadKnownSecretEntriesAsync(worktreePath, cancellationToken)
             : [];
         IReadOnlyList<SecretLeakFinding> rawLeaks = await _leakScanner.ScanWorktreeAsync(
             worktreePath,
-            knownPlaintexts,
+            knownEntries,
             cancellationToken);
         IReadOnlyList<SecretLeakFinding> leaks = LeakExemptionMatcher.FilterFindings(rawLeaks, manifest.LeakExemptions);
 

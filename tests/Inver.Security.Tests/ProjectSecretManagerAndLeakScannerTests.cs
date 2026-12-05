@@ -188,6 +188,90 @@ public sealed class ProjectSecretManagerAndLeakScannerTests : IDisposable
         Assert.Single(LeakExemptionMatcher.FilterFindings(knownLeak, [wholeFileExemption]));
     }
 
+    [Fact]
+    public async Task InspectSecretCandidates_PreservesSingleAndMultiLineBareValues_And_KnownSecretValueExemptionScopesPerValue()
+    {
+        // 1. 单行裸文本（含 Base64 == 填充与冒号 Token）保持完整，不被误拆。
+        IReadOnlyList<SecretLeakCandidate> base64Candidates =
+            ProjectSecretManager.InspectSecretCandidates("YWJjZGVmZ2hpamtsbW5vcA==\n");
+        Assert.Single(base64Candidates);
+        Assert.True(base64Candidates[0].IsBareLine);
+        Assert.Equal(1, base64Candidates[0].LineNumber);
+
+        IReadOnlyList<SecretLeakCandidate> colonTokenCandidates =
+            ProjectSecretManager.InspectSecretCandidates("123456789:AAHdqTcvCH1vGWJxfSeofSAs0\n");
+        Assert.Single(colonTokenCandidates);
+        Assert.True(colonTokenCandidates[0].IsBareLine);
+
+        // 2. 多行裸文本中类似用户名的行与密码行均完整保留，绝不静默丢弃。
+        string multiLineBare = "alice_public_id\ns3cr3tP@ss99\n";
+        IReadOnlyList<SecretLeakCandidate> bareCandidates =
+            ProjectSecretManager.InspectSecretCandidates(multiLineBare);
+        Assert.Equal(2, bareCandidates.Count);
+        Assert.All(bareCandidates, c => Assert.True(c.IsBareLine));
+        Assert.Equal(1, bareCandidates[0].LineNumber);
+        Assert.Equal(2, bareCandidates[1].LineNumber);
+        Assert.DoesNotContain("alice_public_id", bareCandidates[0].MaskedPreview, StringComparison.Ordinal);
+        Assert.DoesNotContain("s3cr3tP@ss99", bareCandidates[1].MaskedPreview, StringComparison.Ordinal);
+
+        // 3. Markdown 列表型键值可正确识别敏感字段键名。
+        IReadOnlyList<SecretLeakCandidate> bulletKvCandidates =
+            ProjectSecretManager.InspectSecretCandidates("- Username: bob_public\n- Password: myBulletSecret99\n");
+        Assert.Single(bulletKvCandidates);
+        Assert.Equal("Password", bulletKvCandidates[0].KeyName);
+        Assert.False(bulletKvCandidates[0].IsBareLine);
+
+        // 4. 已知凭据命中应标注来源凭据名，且 KnownSecretValue 豁免跨文件仅忽略指定值、仍拦截同行其他密钥。
+        string worktree = Path.Combine(_tempDir, "wt-attribution");
+        ProjectManifest manifest = new()
+        {
+            ProjectId = "demo-04",
+            RelPath = "Projects/Attribution",
+        };
+        await ContextSpaceLayout.EnsureSkeletonAsync(worktree, manifest, "Attribution");
+
+        byte[] vdk = RandomNumberGenerator.GetBytes(SecretEnvelope.VDK_BYTE_LENGTH);
+        _ = await ProjectSecretManager.AddOrUpdateAsync(
+            worktree,
+            "demo-04",
+            "service-creds.txt",
+            Encoding.UTF8.GetBytes(multiLineBare),
+            vdk);
+
+        CrossPlatformKeyStore keyStore = new(Path.Combine(_tempDir, "vault-stub-attr"), forceFileFallback: true);
+        ProjectSecretManager manager = new(_ => Task.FromResult(new VaultMeta()), keyStore);
+        IReadOnlyList<KnownSecretEntry> knownEntries = await manager.LoadKnownSecretEntriesAsync(worktree);
+        Assert.Equal(2, knownEntries.Count);
+        Assert.All(knownEntries, e => Assert.Equal("service-creds.txt", e.SecretName));
+
+        SecretLeakScanner scanner = new();
+        IReadOnlyList<SecretLeakFinding> docAFindings = scanner.ScanContent(
+            "notes/research.md",
+            "example account: alice_public_id\n",
+            knownEntries);
+        Assert.Single(docAFindings);
+        Assert.Equal(SecretLeakFinding.KNOWN_PROJECT_SECRET_RULE, docAFindings[0].RuleName);
+        Assert.Equal("service-creds.txt", docAFindings[0].SourceSecretName);
+
+        LeakExemptionEntry nonSecretExemption = LeakExemptionMatcher.CreateKnownSecretValueExemption(
+            "service-creds.txt",
+            bareCandidates[0].MatchSha256,
+            bareCandidates[0].MaskedPreview,
+            "DevBox");
+
+        Assert.Empty(LeakExemptionMatcher.FilterFindings(docAFindings, [nonSecretExemption]));
+
+        // 另一路径文档提到同一个已忽略值也放行，但泄露第二行真实密码仍拦截。
+        IReadOnlyList<SecretLeakFinding> docBFindings = scanner.ScanContent(
+            "archive/other.md",
+            "account=alice_public_id\nleaked=s3cr3tP@ss99\n",
+            knownEntries);
+        IReadOnlyList<SecretLeakFinding> remaining = LeakExemptionMatcher.FilterFindings(docBFindings, [nonSecretExemption]);
+        Assert.Single(remaining);
+        Assert.Equal(2, remaining[0].LineNumber);
+        Assert.Equal("service-creds.txt", remaining[0].SourceSecretName);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_tempDir))

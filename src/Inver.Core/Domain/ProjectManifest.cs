@@ -295,6 +295,12 @@ public enum LeakExemptionScope
     /// 放行指定文件的全部常规正则规则命中（高危已知真实加密凭据匹配仍需单独强确认）。
     /// </summary>
     WholeFile,
+
+    /// <summary>
+    /// 开发者显式确认某份加密凭据中的特定值（如裸文件里的公开用户名）属于非敏感内容，
+    /// 不再在当前工程内触发 <c>KnownProjectSecretMatch</c>（仅保存来源凭据名与值哈希，绝不存明文）。
+    /// </summary>
+    KnownSecretValue,
 }
 
 /// <summary>

@@ -310,8 +310,8 @@ public sealed class ContextToolService
         }
 
         ProjectManifest? existingManifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken);
-        IReadOnlyList<string> knownPlaintexts = await _secretHook.LoadKnownPlaintextValuesAsync(worktreePath, cancellationToken);
-        IReadOnlyList<SecretLeakFinding> rawLeaks = _leakScanner.ScanContent(normalized, content, knownPlaintexts);
+        IReadOnlyList<KnownSecretEntry> knownEntries = await _secretHook.LoadKnownSecretEntriesAsync(worktreePath, cancellationToken);
+        IReadOnlyList<SecretLeakFinding> rawLeaks = _leakScanner.ScanContent(normalized, content, knownEntries);
         IReadOnlyList<SecretLeakFinding> leaks = LeakExemptionMatcher.FilterFindings(rawLeaks, existingManifest?.LeakExemptions);
         if (leaks.Count > 0)
         {
@@ -634,11 +634,11 @@ public sealed class ContextToolService
         if (!ContainsNullByte(payloadBytes))
         {
             ProjectManifest? existingManifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken);
-            IReadOnlyList<string> knownPlaintexts = await _secretHook.LoadKnownPlaintextValuesAsync(worktreePath, cancellationToken);
+            IReadOnlyList<KnownSecretEntry> knownEntries = await _secretHook.LoadKnownSecretEntriesAsync(worktreePath, cancellationToken);
             IReadOnlyList<SecretLeakFinding> rawLeaks = _leakScanner.ScanContent(
                 normalizedRel,
                 InverFileStore.Utf8NoBom.GetString(payloadBytes),
-                knownPlaintexts);
+                knownEntries);
             IReadOnlyList<SecretLeakFinding> leaks = LeakExemptionMatcher.FilterFindings(rawLeaks, existingManifest?.LeakExemptions);
             if (leaks.Count > 0)
             {

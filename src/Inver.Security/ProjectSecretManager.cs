@@ -17,7 +17,8 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
     private const int MIN_KNOWN_SECRET_MATCH_LENGTH = 8;
     private const int MIN_HIGH_ENTROPY_VALUE_LENGTH = 16;
     private const int MIN_PEM_BODY_LINE_LENGTH = 24;
-    private const int MAX_BARE_SECRET_LINES = 3;
+    private const int MAX_BARE_SECRET_LINES = 50;
+    private const int MAX_BARE_MULTI_LINE_WITH_SPACES = 3;
     private const double MIN_HIGH_ENTROPY_BITS = 3.4;
     private const int BINARY_PROBE_BYTES = 2048;
     private const long MAX_KNOWN_SECRET_TEXT_BYTES = 256L * 1024L;
@@ -40,6 +41,10 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
         "salt",
         "dsn",
         "conn",
+        "密码",
+        "密钥",
+        "令牌",
+        "口令",
     ];
 
     private readonly Func<CancellationToken, Task<VaultMeta>> _metaLoader;
@@ -355,13 +360,23 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
         string worktreePath,
         CancellationToken cancellationToken = default)
     {
+        IReadOnlyList<KnownSecretEntry> entries = await LoadKnownSecretEntriesAsync(worktreePath, cancellationToken);
+        return [.. entries.Select(e => e.Value).Distinct(StringComparer.Ordinal)];
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<KnownSecretEntry>> LoadKnownSecretEntriesAsync(
+        string worktreePath,
+        CancellationToken cancellationToken = default)
+    {
         string plainRoot = Path.Combine(worktreePath, ContextSpaceLayout.SECRETS_PLAIN_DIR_NAME);
         if (!Directory.Exists(plainRoot))
         {
             return [];
         }
 
-        HashSet<string> values = new(StringComparer.Ordinal);
+        List<KnownSecretEntry> entries = [];
+        HashSet<string> seenPerSecret = new(StringComparer.Ordinal);
         foreach (string filePath in Directory.EnumerateFiles(plainRoot, "*", SearchOption.AllDirectories))
         {
             FileInfo info = new(filePath);
@@ -375,11 +390,62 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
                 continue;
             }
 
+            string secretName = RelativePathNormalizer.ToRelativePath(plainRoot, filePath);
             string text = await File.ReadAllTextAsync(filePath, Encoding.UTF8, cancellationToken);
-            ExtractKnownSecretValues(text, values);
+            List<ExtractedSecretCandidate> extracted = ExtractCandidatesInternal(text);
+            foreach (ExtractedSecretCandidate item in extracted)
+            {
+                string dedupe = $"{secretName}\0{item.Value}";
+                if (seenPerSecret.Add(dedupe))
+                {
+                    entries.Add(new KnownSecretEntry
+                    {
+                        SecretName = secretName,
+                        Value = item.Value,
+                    });
+                }
+            }
         }
 
-        return [.. values];
+        return entries;
+    }
+
+    /// <summary>
+    /// 检查单份凭据文本将被纳入已知凭据防泄漏监控的全部候选项（仅返回行号、键名、脱敏预览与 SHA-256 指纹，绝不返回明文），
+    /// 供新增凭据或后续管理时由开发者显式逐项确认（单行与多行均适用，绝不静默丢弃可能为真实密钥的行）。
+    /// </summary>
+    /// <param name="content">内存中的凭据文本内容。</param>
+    /// <returns>按行号排序的脱敏候选项列表。</returns>
+    public static IReadOnlyList<SecretLeakCandidate> InspectSecretCandidates(string content)
+    {
+        if (string.IsNullOrWhiteSpace(content))
+        {
+            return [];
+        }
+
+        List<ExtractedSecretCandidate> extracted = ExtractCandidatesInternal(content);
+        List<SecretLeakCandidate> candidates = new(extracted.Count);
+        HashSet<string> seenHashes = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (ExtractedSecretCandidate item in extracted)
+        {
+            string sha256 = LeakExemptionMatcher.ComputeMatchSha256(item.Value);
+            if (!seenHashes.Add(sha256))
+            {
+                continue;
+            }
+
+            candidates.Add(new SecretLeakCandidate
+            {
+                LineNumber = item.LineNumber,
+                KeyName = item.KeyName,
+                MaskedPreview = SecretLeakScanner.MaskSecretValue(item.Value),
+                MatchSha256 = sha256,
+                IsBareLine = item.IsBareLine,
+            });
+        }
+
+        return candidates;
     }
 
     /// <summary>
@@ -394,32 +460,35 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
     /// <param name="filePath">文件绝对路径。</param>
     public static void RestrictLocalFilePermissions(string filePath) => RestrictPlainFilePermissions(filePath);
 
-    private static void ExtractKnownSecretValues(string content, HashSet<string> values)
+    private static List<ExtractedSecretCandidate> ExtractCandidatesInternal(string content)
     {
+        List<ExtractedSecretCandidate> results = [];
         string trimmedAll = content.Trim();
         if (trimmedAll.Length < MIN_KNOWN_SECRET_MATCH_LENGTH)
         {
-            return;
+            return results;
         }
+
+        string[] rawLines = content.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
 
         // 1. JSON 结构化文件：仅提取敏感键名或高熵长字符串值，避免将 "enabled": true 等普通字段行当全局密钥。
         if ((trimmedAll.StartsWith('{') && trimmedAll.EndsWith('}'))
             || (trimmedAll.StartsWith('[') && trimmedAll.EndsWith(']')))
         {
-            if (TryExtractFromJson(trimmedAll, values))
+            if (TryExtractFromJson(trimmedAll, rawLines, results))
             {
-                return;
+                return results;
             }
         }
 
-        string[] rawLines = trimmedAll.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
-        List<string> nonEmptyLines = [];
+        List<(int LineNumber, string Text)> nonEmptyLines = [];
         bool inPemBlock = false;
         bool sawPemBlock = false;
 
-        foreach (string rawLine in rawLines)
+        for (int index = 0; index < rawLines.Length; index++)
         {
-            string line = rawLine.Trim();
+            string line = rawLines[index].Trim();
+            int lineNumber = index + 1;
             if (line.Length == 0 || line.StartsWith('#') || line.StartsWith("//", StringComparison.Ordinal))
             {
                 continue;
@@ -442,58 +511,90 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
             {
                 if (line.Length >= MIN_PEM_BODY_LINE_LENGTH)
                 {
-                    values.Add(line);
+                    results.Add(new ExtractedSecretCandidate
+                    {
+                        LineNumber = lineNumber,
+                        KeyName = "PEM",
+                        Value = line,
+                        IsBareLine = false,
+                    });
                 }
 
                 continue;
             }
 
-            nonEmptyLines.Add(line);
+            nonEmptyLines.Add((lineNumber, line));
         }
 
         if (sawPemBlock && nonEmptyLines.Count == 0)
         {
-            return;
+            return results;
         }
 
-        // 2. 识别键值型文本（.env / INI / YAML）：仅采集敏感键名或高熵值右侧内容。
+        // 2. 识别键值型文本（.env / INI / YAML / 列表型键值如 "- Password: xxx"）：仅采集敏感键名或高熵值右侧内容。
         bool looksStructuredKeyValue = false;
-        foreach (string line in nonEmptyLines)
+        foreach ((int lineNumber, string line) in nonEmptyLines)
         {
             if (TrySplitKeyValueLine(line, out string key, out string val))
             {
                 looksStructuredKeyValue = true;
                 if (ShouldIndexStructuredSecretValue(key, val))
                 {
-                    values.Add(val);
+                    results.Add(new ExtractedSecretCandidate
+                    {
+                        LineNumber = lineNumber,
+                        KeyName = key,
+                        Value = val,
+                        IsBareLine = false,
+                    });
                 }
             }
         }
 
         if (looksStructuredKeyValue)
         {
-            return;
+            return results;
         }
 
-        // 3. 极短裸密钥文件（1~3 行纯 Token/密码文本）：直接采集各行作为精确比对值。
+        // 3. 裸文本密钥文件（单行或多行无键名清单）：绝不静默丢弃看似普通字符串的行，
+        // 全部纳入候选并由新增/管理流程交由开发者显式确认是否监控。
         if (nonEmptyLines.Count <= MAX_BARE_SECRET_LINES)
         {
-            foreach (string line in nonEmptyLines)
+            bool allowSpaces = nonEmptyLines.Count <= MAX_BARE_MULTI_LINE_WITH_SPACES;
+            foreach ((int lineNumber, string line) in nonEmptyLines)
             {
-                if (line.Length >= MIN_KNOWN_SECRET_MATCH_LENGTH)
+                if (line.Length < MIN_KNOWN_SECRET_MATCH_LENGTH)
                 {
-                    values.Add(line);
+                    continue;
                 }
+
+                if (!allowSpaces && line.Contains(' ', StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                results.Add(new ExtractedSecretCandidate
+                {
+                    LineNumber = lineNumber,
+                    KeyName = null,
+                    Value = line,
+                    IsBareLine = true,
+                });
             }
         }
+
+        return results;
     }
 
-    private static bool TryExtractFromJson(string json, HashSet<string> values)
+    private static bool TryExtractFromJson(
+        string json,
+        string[] rawLines,
+        List<ExtractedSecretCandidate> results)
     {
         try
         {
             using JsonDocument doc = JsonDocument.Parse(json);
-            CollectJsonSecrets(doc.RootElement, currentKey: null, values);
+            CollectJsonSecrets(doc.RootElement, currentKey: null, rawLines, results);
             return true;
         }
         catch (JsonException)
@@ -502,14 +603,18 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
         }
     }
 
-    private static void CollectJsonSecrets(JsonElement element, string? currentKey, HashSet<string> values)
+    private static void CollectJsonSecrets(
+        JsonElement element,
+        string? currentKey,
+        string[] rawLines,
+        List<ExtractedSecretCandidate> results)
     {
         switch (element.ValueKind)
         {
             case JsonValueKind.Object:
                 foreach (JsonProperty prop in element.EnumerateObject())
                 {
-                    CollectJsonSecrets(prop.Value, prop.Name, values);
+                    CollectJsonSecrets(prop.Value, prop.Name, rawLines, results);
                 }
 
                 break;
@@ -517,7 +622,7 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
             case JsonValueKind.Array:
                 foreach (JsonElement item in element.EnumerateArray())
                 {
-                    CollectJsonSecrets(item, currentKey, values);
+                    CollectJsonSecrets(item, currentKey, rawLines, results);
                 }
 
                 break;
@@ -526,11 +631,30 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
                 string? text = element.GetString()?.Trim();
                 if (!string.IsNullOrEmpty(text) && ShouldIndexStructuredSecretValue(currentKey, text))
                 {
-                    values.Add(text);
+                    results.Add(new ExtractedSecretCandidate
+                    {
+                        LineNumber = FindApproximateLineNumber(rawLines, text),
+                        KeyName = currentKey,
+                        Value = text,
+                        IsBareLine = false,
+                    });
                 }
 
                 break;
         }
+    }
+
+    private static int FindApproximateLineNumber(string[] rawLines, string value)
+    {
+        for (int index = 0; index < rawLines.Length; index++)
+        {
+            if (rawLines[index].Contains(value, StringComparison.Ordinal))
+            {
+                return index + 1;
+            }
+        }
+
+        return 1;
     }
 
     private static bool TrySplitKeyValueLine(string line, out string key, out string value)
@@ -538,33 +662,69 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
         key = string.Empty;
         value = string.Empty;
 
-        int eqIdx = line.IndexOf('=');
-        int colonIdx = line.IndexOf(':');
-        int sepIdx = eqIdx > 0 && (colonIdx < 0 || eqIdx < colonIdx) ? eqIdx : colonIdx;
-        if (sepIdx <= 0 || sepIdx + 1 >= line.Length)
+        string normalizedLine = line;
+        if (normalizedLine.StartsWith("- ", StringComparison.Ordinal)
+            || normalizedLine.StartsWith("* ", StringComparison.Ordinal))
+        {
+            normalizedLine = normalizedLine[2..].TrimStart();
+        }
+
+        int eqIdx = normalizedLine.IndexOf('=');
+        int colonIdx = normalizedLine.IndexOf(':');
+        bool useEquals = eqIdx > 0 && (colonIdx < 0 || eqIdx < colonIdx);
+        int sepIdx = useEquals ? eqIdx : colonIdx;
+        if (sepIdx <= 0 || sepIdx + 1 >= normalizedLine.Length)
         {
             return false;
         }
 
-        string candidateKey = line[..sepIdx].Trim();
+        // 冒号键值遵循 YAML/Markdown 惯例要求冒号后紧跟空白，避免把 URL（scheme://...）、Telegram Token（123:AAH...）
+        // 或 Basic Auth（user:pass）误拆成键值对。
+        if (!useEquals && !char.IsWhiteSpace(normalizedLine[sepIdx + 1]))
+        {
+            return false;
+        }
+
+        // 排除 Base64 末尾填充（如 "YWJjZA=="）被 '=' 误拆成键值对。
+        if (useEquals && normalizedLine.AsSpan(sepIdx).Trim('=').IsEmpty)
+        {
+            return false;
+        }
+
+        string candidateKey = normalizedLine[..sepIdx].Trim();
         if (candidateKey.StartsWith("export ", StringComparison.OrdinalIgnoreCase))
         {
             candidateKey = candidateKey["export ".Length..].Trim();
         }
 
-        // 排除 URL 协议前缀（如 https://...）误拆。
         if (candidateKey.Length == 0
+            || (!char.IsLetter(candidateKey[0]) && candidateKey[0] != '_')
             || candidateKey.Contains(' ', StringComparison.Ordinal)
-            || string.Equals(candidateKey, "http", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(candidateKey, "https", StringComparison.OrdinalIgnoreCase))
+            || candidateKey.Contains('/', StringComparison.Ordinal))
         {
             return false;
         }
 
-        string candidateVal = line[(sepIdx + 1)..].Trim().Trim('"', '\'');
+        string candidateVal = normalizedLine[(sepIdx + 1)..].Trim().Trim('"', '\'', '`');
+        if (candidateVal.Length == 0)
+        {
+            return false;
+        }
+
         key = candidateKey;
         value = candidateVal;
         return true;
+    }
+
+    private sealed class ExtractedSecretCandidate
+    {
+        public int LineNumber { get; init; }
+
+        public string? KeyName { get; init; }
+
+        public required string Value { get; init; }
+
+        public bool IsBareLine { get; init; }
     }
 
     private static bool ShouldIndexStructuredSecretValue(string? key, string value)

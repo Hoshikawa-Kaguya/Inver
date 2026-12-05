@@ -339,6 +339,70 @@ public sealed class SyncEngineIntegrationTests : IDisposable
         Assert.Equal(SyncOutcome.Pushed, afterDemote.Outcome);
     }
 
+    [Fact]
+    public async Task PushProject_KnownSecretSourceAttribution_And_WatchExclusionsRoundTrip()
+    {
+        (_, SyncEngine engine, _, ManagedProjectEntry project, string wtPath) =
+            await CreateSingleDeviceSyncedSetupAsync("known-secret-watch");
+
+        // 写入一份两行裸文本凭据（首行为公开账号名，次行为真实密码），两行默认都纳入监控。
+        byte[] vdk = System.Security.Cryptography.RandomNumberGenerator.GetBytes(SecretEnvelope.VDK_BYTE_LENGTH);
+        string twoLineSecret = "public_account_name\nreal_pass_x9K2\n";
+        _ = await ProjectSecretManager.AddOrUpdateAsync(
+            wtPath,
+            project.Id,
+            "sankaku-creds",
+            Encoding.UTF8.GetBytes(twoLineSecret),
+            vdk);
+
+        IReadOnlyList<SecretLeakCandidate> candidates = ProjectSecretManager.InspectSecretCandidates(twoLineSecret);
+        Assert.Equal(2, candidates.Count);
+
+        string researchDoc = Path.Combine(wtPath, ContextSpaceLayout.NOTES_DIR_NAME, "research.md");
+        await File.WriteAllTextAsync(researchDoc, "账号示例：public_account_name\n", Utf8NoBom);
+
+        SyncOperationResult blockedFirst = await engine.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Blocked, blockedFirst.Outcome);
+        Assert.Contains(
+            blockedFirst.LeakFindings,
+            f => f.RuleName == SecretLeakFinding.KNOWN_PROJECT_SECRET_RULE
+                && f.SourceSecretName == "sankaku-creds");
+
+        // 将第一行标为非敏感（排除监控）后，manifest 中只保存哈希且推送放行。
+        int excludedCount = await engine.UpdateSecretWatchExclusionsAsync(
+            project.Id,
+            "sankaku-creds",
+            [.. candidates.Select(c => c.MatchSha256)],
+            [candidates[0]]);
+        Assert.Equal(1, excludedCount);
+
+        string manifestRaw = await File.ReadAllTextAsync(Path.Combine(wtPath, ContextSpaceLayout.MANIFEST_FILE_NAME), Utf8NoBom);
+        Assert.DoesNotContain("public_account_name", manifestRaw, StringComparison.Ordinal);
+        Assert.DoesNotContain("real_pass_x9K2", manifestRaw, StringComparison.Ordinal);
+
+        SyncOperationResult pushedAfterExclude = await engine.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Pushed, pushedAfterExclude.Outcome);
+
+        // 同一份凭据的第二行真实密码若出现在文档中，依然被准确拦截并标明来源凭据。
+        await File.WriteAllTextAsync(researchDoc, "账号示例：public_account_name\n误贴密码：real_pass_x9K2\n", Utf8NoBom);
+        SyncOperationResult blockedSecondLine = await engine.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Blocked, blockedSecondLine.Outcome);
+        Assert.Single(blockedSecondLine.LeakFindings);
+        Assert.Equal("sankaku-creds", blockedSecondLine.LeakFindings[0].SourceSecretName);
+
+        // 移除第二行后重新启用第一行监控，推送应再次被拦截。
+        await File.WriteAllTextAsync(researchDoc, "账号示例：public_account_name\n", Utf8NoBom);
+        _ = await engine.UpdateSecretWatchExclusionsAsync(
+            project.Id,
+            "sankaku-creds",
+            [.. candidates.Select(c => c.MatchSha256)],
+            []);
+        SyncOperationResult blockedAfterReenable = await engine.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Blocked, blockedAfterReenable.Outcome);
+        Assert.Single(blockedAfterReenable.LeakFindings);
+        Assert.Equal("sankaku-creds", blockedAfterReenable.LeakFindings[0].SourceSecretName);
+    }
+
     public void Dispose()
     {
         ForceDeleteDirectory(_sandboxDir);
