@@ -146,11 +146,12 @@ public sealed class ExternalContextImporterTests : IDisposable
             "# Token Budget Design\nNo real secret here.\n",
             Utf8NoBom);
 
-        // 易漏检的真实凭据文件：带空格 API Key、credentials/ 目录、-key 后缀、tmp/ 下的 .pem、含真实密钥的 Markdown。
-        await File.WriteAllTextAsync(Path.Combine(sourceDir, "Gemini API Key.txt"), "placeholder-val\n", Utf8NoBom);
-        await File.WriteAllTextAsync(Path.Combine(sourceDir, "credentials", "deploy", "test-vms.txt"), "vm-a\n", Utf8NoBom);
-        await File.WriteAllTextAsync(Path.Combine(sourceDir, "credentials", "api", "danbooru-key.txt"), "123456\n", Utf8NoBom);
-        await File.WriteAllTextAsync(Path.Combine(sourceDir, "rustfs_token.txt"), "tok\n", Utf8NoBom);
+        // 普通含 token/key 词元但不含真实密钥的普通文本文件（如配置或笔记）不应按文件名一刀切误拦。
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "token-budget-config.json"), "{\"maxTokens\": 4096}\n", Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "credentials", "deploy", "readme-notes.txt"), "vm-a\n", Utf8NoBom);
+
+        // 真实凭据拦截校验：.env* / .pem 硬密钥后缀与内容扫描命中的文档。
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, ".env.prod"), "SECRET=abc\n", Utf8NoBom);
         await File.WriteAllTextAsync(Path.Combine(sourceDir, "tmp", "id_rsa.pem"), "pem-placeholder\n", Utf8NoBom);
         await File.WriteAllTextAsync(
             Path.Combine(sourceDir, "design", "token-budget-leaked.md"),
@@ -169,23 +170,64 @@ public sealed class ExternalContextImporterTests : IDisposable
         Assert.Equal(ImportCategory.Scratch, plan.Items.Single(i => i.SourceRelativePath.EndsWith("UserSecrets.dll", StringComparison.Ordinal)).Category);
         Assert.Equal(ImportCategory.Evidence, plan.Items.Single(i => i.SourceRelativePath == "password-desktop.png").Category);
         Assert.Equal(ImportCategory.Note, plan.Items.Single(i => i.SourceRelativePath == "design/token-budget-design.md").Category);
+        Assert.Equal(ImportCategory.Note, plan.Items.Single(i => i.SourceRelativePath == "token-budget-config.json").Category);
+        Assert.Equal(ImportCategory.Note, plan.Items.Single(i => i.SourceRelativePath == "credentials/deploy/readme-notes.txt").Category);
 
-        // 真实凭据零漏检校验。
+        // 硬密钥后缀与内容命中仍精确拦截，且保留详细 LeakFindings。
         string[] expectedSecrets =
         [
-            "Gemini API Key.txt",
-            "credentials/deploy/test-vms.txt",
-            "credentials/api/danbooru-key.txt",
-            "rustfs_token.txt",
+            ".env.prod",
             "tmp/id_rsa.pem",
             "design/token-budget-leaked.md",
         ];
-        List<string> actualSecrets = [.. plan.Items.Where(i => i.Category == ImportCategory.SecretCandidate).Select(i => i.SourceRelativePath)];
-        Assert.Equal(expectedSecrets.Length, actualSecrets.Count);
+        List<ImportFileItem> secretItems = [.. plan.Items.Where(i => i.Category == ImportCategory.SecretCandidate)];
+        Assert.Equal(expectedSecrets.Length, secretItems.Count);
         foreach (string expected in expectedSecrets)
         {
-            Assert.Contains(expected, actualSecrets);
+            Assert.Contains(secretItems, item => item.SourceRelativePath == expected);
         }
+
+        ImportFileItem leakedDoc = secretItems.Single(i => i.SourceRelativePath == "design/token-budget-leaked.md");
+        Assert.Single(leakedDoc.LeakFindings);
+        Assert.Equal("StubSecretMarker", leakedDoc.LeakFindings[0].RuleName);
+        Assert.Equal(1, leakedDoc.LeakFindings[0].LineNumber);
+    }
+
+    [Fact]
+    public async Task PreviewAndImport_RespectsLeakExemptionsAndLocalOnlySkips()
+    {
+        string sourceDir = Path.Combine(_sandboxDir, "three-state");
+        Directory.CreateDirectory(sourceDir);
+
+        string exemptedFile = Path.Combine(sourceDir, "example.md");
+        string localOnlyFile = Path.Combine(sourceDir, ".env.local");
+        await File.WriteAllTextAsync(exemptedFile, "SECRET_LINE_MARKER\n", Utf8NoBom);
+        await File.WriteAllTextAsync(localOnlyFile, "LOCAL_SECRET=123\n", Utf8NoBom);
+
+        StubLeakScanner leakScanner = new("SECRET_LINE_MARKER");
+        LeakExemptionEntry exemption = new()
+        {
+            Id = "ex-1",
+            Scope = LeakExemptionScope.Finding,
+            RelativePath = "notes/imported/example.md",
+            RuleName = "StubSecretMarker",
+            MatchSha256 = LeakExemptionMatcher.ComputeMatchSha256("SECRET_LINE_MARKER"),
+            ApprovedByDeviceName = "TestBox",
+            ApprovedAtUtc = DateTimeOffset.UtcNow,
+        };
+        HashSet<string> localSkips = [Path.GetFullPath(localOnlyFile)];
+
+        ImportPlan plan = await ExternalContextImporter.PreviewAsync(
+            sourceDir,
+            new InverLimits(),
+            leakScanner,
+            exemptions: [exemption],
+            localOnlySkippedSourcePaths: localSkips);
+
+        Assert.Equal(ImportCategory.Note, plan.Items.Single(i => i.SourceRelativePath == "example.md").Category);
+        ImportFileItem localSkipItem = plan.Items.Single(i => i.SourceRelativePath == ".env.local");
+        Assert.True(localSkipItem.IsPreSkippedLocalOnly);
+        Assert.Equal(ImportSecretDisposition.MarkLocalOnlySkip, localSkipItem.SecretDisposition);
     }
 
     public void Dispose()
@@ -220,6 +262,7 @@ public sealed class ExternalContextImporterTests : IDisposable
                         LineNumber = 1,
                         RuleName = "StubSecretMarker",
                         MaskedPreview = "***",
+                        MatchSha256 = LeakExemptionMatcher.ComputeMatchSha256(_marker),
                     },
                 ];
             }

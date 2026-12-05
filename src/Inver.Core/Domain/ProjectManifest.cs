@@ -46,6 +46,11 @@ public sealed class ProjectManifest
     public List<SyncAlert> SyncAlerts { get; set; } = [];
 
     /// <summary>
+    /// 经开发者审阅确认并非敏感信息而批准的防泄漏豁免台账（仅存路径、规则与摘要哈希，绝不存明文）。
+    /// </summary>
+    public List<LeakExemptionEntry> LeakExemptions { get; set; } = [];
+
+    /// <summary>
     /// 计算归属已关闭或已归档阶段、尚未清理或降级的过期活跃证据数量。
     /// </summary>
     /// <returns>待处置的过期活跃证据条目数。</returns>
@@ -274,4 +279,71 @@ public enum SyncAlertKind
     /// 源设备在存在未提交改动的状态下强制推送了上下文。
     /// </summary>
     DirtyAnchor,
+}
+
+/// <summary>
+/// 泄漏豁免（Leak Exemption）的生效粒度。
+/// </summary>
+public enum LeakExemptionScope
+{
+    /// <summary>
+    /// 仅放行指定路径中命中特定规则且匹配片段哈希一致的单条记录（行号偏移仍有效，新粘贴真实密钥仍拦截）。
+    /// </summary>
+    Finding,
+
+    /// <summary>
+    /// 放行指定文件的全部常规正则规则命中（高危已知真实加密凭据匹配仍需单独强确认）。
+    /// </summary>
+    WholeFile,
+}
+
+/// <summary>
+/// 单条跨设备同步的泄漏豁免记录（仅保存路径、规则名与匹配片段 SHA-256 哈希，绝不记录明文）。
+/// </summary>
+public sealed class LeakExemptionEntry
+{
+    /// <summary>
+    /// 豁免记录唯一标识。
+    /// </summary>
+    public string Id { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 豁免生效粒度。
+    /// </summary>
+    public LeakExemptionScope Scope { get; set; } = LeakExemptionScope.Finding;
+
+    /// <summary>
+    /// 相对工程上下文根目录的规范化 POSIX 文件路径。
+    /// </summary>
+    public string RelativePath { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 命中的扫描规则名称；<see cref="LeakExemptionScope.WholeFile"/> 模式下为空。
+    /// </summary>
+    public string? RuleName { get; set; }
+
+    /// <summary>
+    /// 匹配片段 UTF-8 字节的 SHA-256 小写十六进制指纹；<see cref="LeakExemptionScope.WholeFile"/> 模式下为空。
+    /// </summary>
+    public string? MatchSha256 { get; set; }
+
+    /// <summary>
+    /// 便于人工审阅的打码预览片段（绝不含完整明文）。
+    /// </summary>
+    public string? MaskedPreview { get; set; }
+
+    /// <summary>
+    /// 可选的开发者审批说明。
+    /// </summary>
+    public string? Reason { get; set; }
+
+    /// <summary>
+    /// 批准该豁免的设备名称。
+    /// </summary>
+    public string ApprovedByDeviceName { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 批准该豁免的 UTC 时间。
+    /// </summary>
+    public DateTimeOffset ApprovedAtUtc { get; set; }
 }

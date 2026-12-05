@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Inver.Core.Configuration;
+using Inver.Core.Localization;
 
 namespace Inver.Security;
 
@@ -21,6 +22,7 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
 
     private readonly IKeyStoreBackend _primaryBackend;
     private readonly FallbackFileBackend? _fallbackBackend;
+    private readonly ILocalizationService _loc;
 
     /// <summary>
     /// 初始化跨平台密钥存储。
@@ -28,23 +30,26 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
     /// <param name="vaultRoot">本机基准库根目录（用于无头降级文件定位）。</param>
     /// <param name="allowHeadlessFileFallback">当操作系统密钥链不可用时是否允许使用受限权限本地密钥文件退路。</param>
     /// <param name="forceFileFallback">是否强制仅使用本地文件退路（主要用于隔离测试或受限无头服务器）。</param>
+    /// <param name="localization">可选语言服务。</param>
     public CrossPlatformKeyStore(
         string vaultRoot,
         bool allowHeadlessFileFallback = true,
-        bool forceFileFallback = false)
+        bool forceFileFallback = false,
+        ILocalizationService? localization = null)
     {
         if (string.IsNullOrWhiteSpace(vaultRoot))
         {
             throw new ArgumentException("基准库根目录不能为空。", nameof(vaultRoot));
         }
 
+        _loc = localization ?? LocalizationService.Default;
         string normalizedVaultRoot = Path.GetFullPath(vaultRoot);
         FallbackFileBackend? fileBackend = allowHeadlessFileFallback || forceFileFallback
-            ? new FallbackFileBackend(normalizedVaultRoot)
+            ? new FallbackFileBackend(normalizedVaultRoot, _loc)
             : null;
 
-        IKeyStoreBackend? osBackend = forceFileFallback ? null : TryCreateOsKeyringBackend();
-        _primaryBackend = osBackend ?? (IKeyStoreBackend?)fileBackend ?? new UnavailableKeyringBackend();
+        IKeyStoreBackend? osBackend = forceFileFallback ? null : TryCreateOsKeyringBackend(_loc);
+        _primaryBackend = osBackend ?? (IKeyStoreBackend?)fileBackend ?? new UnavailableKeyringBackend(_loc);
         _fallbackBackend = osBackend is not null ? fileBackend : null;
     }
 
@@ -90,21 +95,21 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
         }
     }
 
-    private static IKeyStoreBackend? TryCreateOsKeyringBackend()
+    private static IKeyStoreBackend? TryCreateOsKeyringBackend(ILocalizationService loc)
     {
         if (OperatingSystem.IsWindows())
         {
-            return new WindowsKeyringBackend();
+            return new WindowsKeyringBackend(loc);
         }
 
         if (OperatingSystem.IsMacOS())
         {
-            return new MacKeychainBackend();
+            return new MacKeychainBackend(loc);
         }
 
         if (OperatingSystem.IsLinux() && IsLinuxSecretToolAvailable())
         {
-            return new LinuxSecretToolBackend();
+            return new LinuxSecretToolBackend(loc);
         }
 
         return null;
@@ -220,12 +225,19 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
 
     private sealed class WindowsKeyringBackend : IKeyStoreBackend
     {
-        public KeyStoreStatus Status { get; } = new()
+        private readonly ILocalizationService _loc;
+
+        public WindowsKeyringBackend(ILocalizationService loc)
+        {
+            _loc = loc;
+        }
+
+        public KeyStoreStatus Status => new()
         {
             BackendName = "Windows Credential Manager",
             IsOsKeyring = true,
             IsAvailable = true,
-            SecurityNote = "原生系统凭据管理器托管（当前用户加密保护）",
+            SecurityNote = _loc.GetString("secret.keystore.windows.note"),
         };
 
         public Task<byte[]?> TryLoadAsync(string vaultId, CancellationToken cancellationToken)
@@ -248,12 +260,19 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
 
     private sealed class MacKeychainBackend : IKeyStoreBackend
     {
-        public KeyStoreStatus Status { get; } = new()
+        private readonly ILocalizationService _loc;
+
+        public MacKeychainBackend(ILocalizationService loc)
+        {
+            _loc = loc;
+        }
+
+        public KeyStoreStatus Status => new()
         {
             BackendName = "macOS Keychain",
             IsOsKeyring = true,
             IsAvailable = true,
-            SecurityNote = "原生系统钥匙串托管",
+            SecurityNote = _loc.GetString("secret.keystore.macos.note"),
         };
 
         public async Task<byte[]?> TryLoadAsync(string vaultId, CancellationToken cancellationToken)
@@ -294,12 +313,19 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
 
     private sealed class LinuxSecretToolBackend : IKeyStoreBackend
     {
-        public KeyStoreStatus Status { get; } = new()
+        private readonly ILocalizationService _loc;
+
+        public LinuxSecretToolBackend(ILocalizationService loc)
+        {
+            _loc = loc;
+        }
+
+        public KeyStoreStatus Status => new()
         {
             BackendName = "Linux Secret Service (libsecret)",
             IsOsKeyring = true,
             IsAvailable = true,
-            SecurityNote = "桌面密钥环托管",
+            SecurityNote = _loc.GetString("secret.keystore.linux.note"),
         };
 
         public async Task<byte[]?> TryLoadAsync(string vaultId, CancellationToken cancellationToken)
@@ -338,18 +364,20 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
     private sealed class FallbackFileBackend : IKeyStoreBackend
     {
         private readonly string _vaultRoot;
+        private readonly ILocalizationService _loc;
 
-        public FallbackFileBackend(string vaultRoot)
+        public FallbackFileBackend(string vaultRoot, ILocalizationService loc)
         {
             _vaultRoot = vaultRoot;
+            _loc = loc;
         }
 
-        public KeyStoreStatus Status { get; } = new()
+        public KeyStoreStatus Status => new()
         {
-            BackendName = "本地受限密钥文件降级",
+            BackendName = _loc.GetString("secret.keystore.fallback.name"),
             IsOsKeyring = false,
             IsAvailable = true,
-            SecurityNote = "无桌面密钥链降级模式：仅当前用户可读权限文件（也可通过 INVER_PASSPHRASE 环境变量解锁）",
+            SecurityNote = _loc.GetString("secret.keystore.fallback.note"),
         };
 
         public async Task<byte[]?> TryLoadAsync(string vaultId, CancellationToken cancellationToken)
@@ -425,12 +453,19 @@ public sealed class CrossPlatformKeyStore : IVaultKeyStore
 
     private sealed class UnavailableKeyringBackend : IKeyStoreBackend
     {
-        public KeyStoreStatus Status { get; } = new()
+        private readonly ILocalizationService _loc;
+
+        public UnavailableKeyringBackend(ILocalizationService loc)
         {
-            BackendName = "未启用持久化密钥托管",
+            _loc = loc;
+        }
+
+        public KeyStoreStatus Status => new()
+        {
+            BackendName = _loc.GetString("secret.keystore.unavailable.name"),
             IsOsKeyring = false,
             IsAvailable = false,
-            SecurityNote = "请通过 INVER_PASSPHRASE 环境变量或交互输入主口令解锁",
+            SecurityNote = _loc.GetString("secret.keystore.unavailable.note"),
         };
 
         public Task<byte[]?> TryLoadAsync(string vaultId, CancellationToken cancellationToken) =>

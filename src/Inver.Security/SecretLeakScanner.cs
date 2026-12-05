@@ -18,6 +18,34 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
     private const int MIN_KNOWN_SECRET_LENGTH = 8;
     private const int MASK_PREFIX_LENGTH = 4;
     private const int MASK_SUFFIX_LENGTH = 2;
+    private const double MIN_GENERIC_ENTROPY = 2.8;
+    private const double MIN_LONG_GENERIC_ENTROPY = 2.5;
+    private const int LONG_GENERIC_LENGTH = 32;
+
+    private static readonly string[] PlaceholderKeywords =
+    [
+        "placeholder",
+        "example",
+        "sample",
+        "dummy",
+        "fake",
+        "mock",
+        "changeme",
+        "replace_me",
+        "replaceme",
+        "your_",
+        "your-",
+        "insert_",
+        "redacted",
+        "todo",
+        "invalid_",
+        "test_key",
+        "test-key",
+        "test_token",
+        "test-token",
+        "test_secret",
+        "test-secret",
+    ];
 
     private static readonly string[] ScannedSubDirectories =
     [
@@ -216,8 +244,9 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
                     {
                         RelativePath = relativePath,
                         LineNumber = lineNumber,
-                        RuleName = "KnownProjectSecretMatch",
+                        RuleName = SecretLeakFinding.KNOWN_PROJECT_SECRET_RULE,
                         MaskedPreview = MaskSecret(knownValue),
+                        MatchSha256 = LeakExemptionMatcher.ComputeMatchSha256(knownValue),
                     });
                 }
             }
@@ -235,14 +264,174 @@ public sealed partial class SecretLeakScanner : ISecretLeakScanner
                 ? match.Groups[1].Value
                 : match.Value;
 
+            if (IsLikelyPlaceholderOrLowEntropy(ruleName, matchedToken))
+            {
+                continue;
+            }
+
             findings.Add(new SecretLeakFinding
             {
                 RelativePath = relativePath,
                 LineNumber = lineNumber,
                 RuleName = ruleName,
                 MaskedPreview = MaskSecret(matchedToken),
+                MatchSha256 = LeakExemptionMatcher.ComputeMatchSha256(matchedToken),
             });
         }
+    }
+
+    private static bool IsLikelyPlaceholderOrLowEntropy(string ruleName, string candidate)
+    {
+        if (string.Equals(ruleName, "PrivateKeyPemBlock", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(candidate))
+        {
+            return true;
+        }
+
+        if (candidate.Contains("${", StringComparison.Ordinal)
+            || candidate.Contains("{{", StringComparison.Ordinal)
+            || candidate.Contains("}}", StringComparison.Ordinal)
+            || candidate.Contains('<', StringComparison.Ordinal)
+            || candidate.Contains('>', StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        foreach (string keyword in PlaceholderKeywords)
+        {
+            if (candidate.Contains(keyword, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        string payload = StripKnownPrefix(candidate);
+        if (IsRepeatedMaskPayload(payload))
+        {
+            return true;
+        }
+
+        bool isGenericRule = string.Equals(ruleName, "GenericSecretAssignment", StringComparison.Ordinal)
+            || string.Equals(ruleName, "BearerTokenHeader", StringComparison.Ordinal);
+        if (!isGenericRule)
+        {
+            return false;
+        }
+
+        if (candidate.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || candidate.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            || candidate.StartsWith('/')
+            || candidate.StartsWith("./", StringComparison.Ordinal)
+            || candidate.StartsWith("../", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        double entropy = ComputeShannonEntropy(payload);
+        int charClasses = CountCharacterClasses(payload);
+        if (charClasses <= 1 && entropy < MIN_GENERIC_ENTROPY)
+        {
+            return true;
+        }
+
+        double threshold = payload.Length >= LONG_GENERIC_LENGTH ? MIN_LONG_GENERIC_ENTROPY : MIN_GENERIC_ENTROPY;
+        return entropy < threshold;
+    }
+
+    private static string StripKnownPrefix(string token)
+    {
+        string[] prefixes = ["sk-proj-", "sk-live-", "sk-test-", "sk-ant-", "sk-", "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "AIza", "AKIA", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"];
+        foreach (string prefix in prefixes)
+        {
+            if (token.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return token[prefix.Length..];
+            }
+        }
+
+        return token;
+    }
+
+    private static bool IsRepeatedMaskPayload(string payload)
+    {
+        if (payload.Length == 0)
+        {
+            return true;
+        }
+
+        int maskCharCount = 0;
+        foreach (char ch in payload)
+        {
+            if (ch is 'x' or 'X' or '*' or '0' or '_' or '-')
+            {
+                maskCharCount++;
+            }
+        }
+
+        return maskCharCount * 10 >= payload.Length * 8;
+    }
+
+    private static int CountCharacterClasses(string value)
+    {
+        bool hasLower = false;
+        bool hasUpper = false;
+        bool hasDigit = false;
+        bool hasSymbol = false;
+
+        foreach (char ch in value)
+        {
+            if (char.IsAsciiLetterLower(ch))
+            {
+                hasLower = true;
+            }
+            else if (char.IsAsciiLetterUpper(ch))
+            {
+                hasUpper = true;
+            }
+            else if (char.IsAsciiDigit(ch))
+            {
+                hasDigit = true;
+            }
+            else
+            {
+                hasSymbol = true;
+            }
+        }
+
+        return (hasLower ? 1 : 0) + (hasUpper ? 1 : 0) + (hasDigit ? 1 : 0) + (hasSymbol ? 1 : 0);
+    }
+
+    /// <summary>
+    /// 计算字符串的香农信息熵（bits/char），供防泄漏启发式过滤与已知凭据值提取复用。
+    /// </summary>
+    /// <param name="value">待计算文本。</param>
+    /// <returns>每字符信息熵。</returns>
+    internal static double ComputeShannonEntropy(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return 0.0;
+        }
+
+        Dictionary<char, int> counts = [];
+        foreach (char ch in value)
+        {
+            counts[ch] = counts.TryGetValue(ch, out int current) ? current + 1 : 1;
+        }
+
+        double length = value.Length;
+        double entropy = 0.0;
+        foreach (int count in counts.Values)
+        {
+            double probability = count / length;
+            entropy -= probability * Math.Log2(probability);
+        }
+
+        return entropy;
     }
 
     private static async Task<bool> IsLikelyBinaryStreamAsync(FileStream stream, CancellationToken cancellationToken)

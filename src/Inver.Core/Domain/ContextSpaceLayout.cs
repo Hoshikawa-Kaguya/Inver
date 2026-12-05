@@ -59,6 +59,11 @@ public static class ContextSpaceLayout
     /// </summary>
     public const string SECRETS_PLAIN_DIR_NAME = "secrets-plain";
 
+    /// <summary>
+    /// 本机独占的本地跳过机密隔离目录名（永久不入库、绝不上云）。
+    /// </summary>
+    public const string SECRETS_LOCAL_DIR_NAME = "secrets-local";
+
     private const string GITKEEP_FILE_NAME = ".gitkeep";
 
     private static readonly string[] TrackedSubDirectories =
@@ -74,12 +79,14 @@ public static class ContextSpaceLayout
     [
         SCRATCH_DIR_NAME,
         SECRETS_PLAIN_DIR_NAME,
+        SECRETS_LOCAL_DIR_NAME,
     ];
 
     private const string DEFAULT_GITIGNORE_CONTENT =
-        "# 纯本地临时区与本机解密凭据目录永久不纳入版本同步\n" +
+        "# 纯本地临时区、本机解密凭据与本地跳过机密目录永久不纳入版本同步\n" +
         "scratch/\n" +
-        "secrets-plain/\n";
+        "secrets-plain/\n" +
+        "secrets-local/\n";
 
     /// <summary>
     /// 在指定工作树目录中幂等创建规范化的工程上下文骨架、忽略规则、入口文件与清单。
@@ -145,7 +152,50 @@ public static class ContextSpaceLayout
         }
 
         string json = await File.ReadAllTextAsync(manifestPath, InverFileStore.Utf8NoBom, cancellationToken);
-        return JsonSerializer.Deserialize<ProjectManifest>(json, InverJsonOptions.Default);
+        ProjectManifest? manifest = JsonSerializer.Deserialize<ProjectManifest>(json, InverJsonOptions.Default);
+        if (manifest is not null)
+        {
+            manifest.Phases ??= [];
+            manifest.Evidence ??= [];
+            manifest.SyncAlerts ??= [];
+            manifest.LeakExemptions ??= [];
+        }
+
+        return manifest;
+    }
+
+    /// <summary>
+    /// 确保已有工程上下文工作树的 <c>.gitignore</c> 包含 <c>secrets-local/</c>，防止本地跳过机密意外入库。
+    /// </summary>
+    /// <param name="worktreePath">工程上下文工作树根目录。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    public static async Task EnsureGitIgnoreContainsLocalSecretsAsync(
+        string worktreePath,
+        CancellationToken cancellationToken = default)
+    {
+        string gitignorePath = Path.Combine(worktreePath, GITIGNORE_FILE_NAME);
+        if (!File.Exists(gitignorePath))
+        {
+            await File.WriteAllTextAsync(gitignorePath, DEFAULT_GITIGNORE_CONTENT, InverFileStore.Utf8NoBom, cancellationToken);
+            return;
+        }
+
+        string existing = await File.ReadAllTextAsync(gitignorePath, InverFileStore.Utf8NoBom, cancellationToken);
+        string[] lines = existing.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        bool hasEntry = lines.Any(line =>
+            string.Equals(line.Trim(), $"{SECRETS_LOCAL_DIR_NAME}/", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(line.Trim(), SECRETS_LOCAL_DIR_NAME, StringComparison.OrdinalIgnoreCase));
+        if (hasEntry)
+        {
+            return;
+        }
+
+        string prefix = existing.EndsWith('\n') || existing.Length == 0 ? existing : existing + "\n";
+        await File.WriteAllTextAsync(
+            gitignorePath,
+            $"{prefix}{SECRETS_LOCAL_DIR_NAME}/\n",
+            InverFileStore.Utf8NoBom,
+            cancellationToken);
     }
 
     /// <summary>
@@ -173,6 +223,43 @@ public static class ContextSpaceLayout
     public static string ResolveSafePath(string worktreePath, string relativeFilePath)
     {
         return RelativePathNormalizer.ResolveLocalPath(worktreePath, relativeFilePath);
+    }
+
+    /// <summary>
+    /// 创建纯本地敏感隔离目录并收紧操作系统权限（Unix 0700 / Windows 关闭内容索引）。
+    /// </summary>
+    /// <param name="directoryPath">目录绝对路径。</param>
+    public static void EnsureRestrictedLocalDirectory(string directoryPath)
+    {
+        Directory.CreateDirectory(directoryPath);
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            File.SetUnixFileMode(
+                directoryPath,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        else if (OperatingSystem.IsWindows())
+        {
+            FileAttributes current = File.GetAttributes(directoryPath);
+            File.SetAttributes(directoryPath, current | FileAttributes.NotContentIndexed);
+        }
+    }
+
+    /// <summary>
+    /// 收紧单个纯本地敏感文件的操作系统权限（Unix 0600 / Windows 关闭内容索引）。
+    /// </summary>
+    /// <param name="filePath">文件绝对路径。</param>
+    public static void RestrictLocalFilePermissions(string filePath)
+    {
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            File.SetUnixFileMode(filePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        else if (OperatingSystem.IsWindows())
+        {
+            FileAttributes current = File.GetAttributes(filePath);
+            File.SetAttributes(filePath, current | FileAttributes.NotContentIndexed);
+        }
     }
 
     private static string BuildBlankStateMarkdown(string displayName, string relPath)

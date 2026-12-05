@@ -459,10 +459,12 @@ public sealed class SyncEngine
             && mergedContent is not null
             && _leakScanner is not null)
         {
+            ProjectManifest? manifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken);
             IReadOnlyList<string> knownPlaintexts = _secretSyncHook is not null
                 ? await _secretSyncHook.LoadKnownPlaintextValuesAsync(worktreePath, cancellationToken)
                 : [];
-            IReadOnlyList<SecretLeakFinding> leaks = _leakScanner.ScanContent(normalizedPath, mergedContent, knownPlaintexts);
+            IReadOnlyList<SecretLeakFinding> rawLeaks = _leakScanner.ScanContent(normalizedPath, mergedContent, knownPlaintexts);
+            IReadOnlyList<SecretLeakFinding> leaks = LeakExemptionMatcher.FilterFindings(rawLeaks, manifest?.LeakExemptions);
             if (leaks.Count > 0)
             {
                 return new SyncOperationResult
@@ -510,6 +512,249 @@ public sealed class SyncEngine
             Message = "全部上下文合并冲突已解决并提交，可执行 inver push 推送合并结果。",
             SecretHookResult = secretResult,
         };
+    }
+
+    /// <summary>
+    /// 在工程锁保护下将开发者显式批准的泄漏豁免（Leak Exemption）写入 <c>manifest.json</c>（跨设备同步，绝不存明文）。
+    /// </summary>
+    /// <param name="projectIdOrRelPath">受管工程 ID 或相对路径。</param>
+    /// <param name="entries">待写入的豁免条目列表。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>实际新增的豁免条目数。</returns>
+    public async Task<int> ApproveLeakExemptionsAsync(
+        string projectIdOrRelPath,
+        IReadOnlyList<LeakExemptionEntry> entries,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        if (entries.Count == 0)
+        {
+            return 0;
+        }
+
+        ManagedProjectEntry project = await _vault.ResolveRegisteredProjectAsync(projectIdOrRelPath, cancellationToken);
+        string worktreePath = await _vault.EnsureProjectWorktreeAsync(project, cancellationToken);
+
+        await using ProjectLock projectLock = await ProjectLock.AcquireAsync(
+            _vault.Paths.VaultRoot,
+            project.Id,
+            cancellationToken: cancellationToken);
+
+        ProjectManifest manifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken)
+            ?? new ProjectManifest
+            {
+                ProjectId = project.Id,
+                RelPath = project.RelPath,
+            };
+
+        int added = 0;
+        foreach (LeakExemptionEntry entry in entries)
+        {
+            if (LeakExemptionMatcher.AddOrUpdate(manifest.LeakExemptions, entry))
+            {
+                added++;
+            }
+        }
+
+        if (added > 0)
+        {
+            await ContextSpaceLayout.SaveManifestAsync(worktreePath, manifest, cancellationToken);
+        }
+
+        return added;
+    }
+
+    /// <summary>
+    /// 在工程锁保护下撤销 <c>manifest.json</c> 中指定的泄漏豁免条目。
+    /// </summary>
+    /// <param name="projectIdOrRelPath">受管工程 ID 或相对路径。</param>
+    /// <param name="idOrRelativePath">豁免记录 ID 或文件路径。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>实际移除的条目数。</returns>
+    public async Task<int> RevokeLeakExemptionAsync(
+        string projectIdOrRelPath,
+        string idOrRelativePath,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(idOrRelativePath))
+        {
+            return 0;
+        }
+
+        string needle = idOrRelativePath.Trim();
+        ManagedProjectEntry project = await _vault.ResolveRegisteredProjectAsync(projectIdOrRelPath, cancellationToken);
+        string worktreePath = await _vault.EnsureProjectWorktreeAsync(project, cancellationToken);
+
+        await using ProjectLock projectLock = await ProjectLock.AcquireAsync(
+            _vault.Paths.VaultRoot,
+            project.Id,
+            cancellationToken: cancellationToken);
+
+        ProjectManifest? manifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken);
+        if (manifest is null || manifest.LeakExemptions.Count == 0)
+        {
+            return 0;
+        }
+
+        int removed = manifest.LeakExemptions.RemoveAll(entry =>
+            string.Equals(entry.Id, needle, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(entry.RelativePath, needle.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase));
+
+        if (removed > 0)
+        {
+            await ContextSpaceLayout.SaveManifestAsync(worktreePath, manifest, cancellationToken);
+        }
+
+        return removed;
+    }
+
+    /// <summary>
+    /// 将上下文工作树内已存在的文件标记为“本地跳过机密（Local-Only Skip）”：迁至受 <c>.gitignore</c> 排除且收紧权限的
+    /// <c>secrets-local/</c> 目录、移出 Git 跟踪索引并记录至本机台账，物理杜绝被推送上云。
+    /// </summary>
+    /// <param name="projectIdOrRelPath">受管工程 ID 或相对路径。</param>
+    /// <param name="relativeFilePath">原位于跟踪区内的上下文相对路径。</param>
+    /// <param name="reason">可选备注说明。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>新登记的本机跳过记录。</returns>
+    public async Task<LocalOnlySkipEntry> QuarantineFileAsLocalOnlySkipAsync(
+        string projectIdOrRelPath,
+        string relativeFilePath,
+        string? reason = null,
+        CancellationToken cancellationToken = default)
+    {
+        ManagedProjectEntry project = await _vault.ResolveRegisteredProjectAsync(projectIdOrRelPath, cancellationToken);
+        string worktreePath = await _vault.EnsureProjectWorktreeAsync(project, cancellationToken);
+        string normalizedRel = RelativePathNormalizer.NormalizeRelativePath(relativeFilePath);
+
+        await using ProjectLock projectLock = await ProjectLock.AcquireAsync(
+            _vault.Paths.VaultRoot,
+            project.Id,
+            cancellationToken: cancellationToken);
+
+        await ContextSpaceLayout.EnsureGitIgnoreContainsLocalSecretsAsync(worktreePath, cancellationToken);
+
+        string sourceFullPath = ContextSpaceLayout.ResolveSafePath(worktreePath, normalizedRel);
+        string localSecretRel = $"{ContextSpaceLayout.SECRETS_LOCAL_DIR_NAME}/{normalizedRel}";
+        string destFullPath = ContextSpaceLayout.ResolveSafePath(worktreePath, localSecretRel);
+
+        string localRoot = Path.Combine(worktreePath, ContextSpaceLayout.SECRETS_LOCAL_DIR_NAME);
+        ContextSpaceLayout.EnsureRestrictedLocalDirectory(localRoot);
+
+        string? destParent = Path.GetDirectoryName(destFullPath);
+        if (!string.IsNullOrEmpty(destParent))
+        {
+            ContextSpaceLayout.EnsureRestrictedLocalDirectory(destParent);
+        }
+
+        if (File.Exists(sourceFullPath))
+        {
+            File.Move(sourceFullPath, destFullPath, overwrite: true);
+            ContextSpaceLayout.RestrictLocalFilePermissions(destFullPath);
+        }
+
+        // 若该文件此前已被 Git 暂存或跟踪，必须从索引移除，防止后续提交保留历史引用或报错。
+        _ = await _git.RunAsync(
+            ["-C", worktreePath, "rm", "--cached", "--ignore-unmatch", "--", normalizedRel],
+            cancellationToken: cancellationToken);
+
+        // 若该文件曾登记在活跃证据台账中，同步清理台账引用。
+        ProjectManifest? manifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken);
+        if (manifest is not null)
+        {
+            int removedEvidence = manifest.Evidence.RemoveAll(e =>
+                string.Equals(e.Path, normalizedRel, StringComparison.OrdinalIgnoreCase));
+            if (removedEvidence > 0)
+            {
+                await ContextSpaceLayout.SaveManifestAsync(worktreePath, manifest, cancellationToken);
+            }
+        }
+
+        LocalOnlySkipStore skipStore = new(_vault.Paths.VaultRoot);
+        return await skipStore.AddOrUpdateAsync(
+            new LocalOnlySkipEntry
+            {
+                ProjectId = project.Id,
+                Kind = LocalOnlySkipKind.WorktreeQuarantined,
+                OriginalPath = normalizedRel,
+                LocalFilePath = destFullPath,
+                Reason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim(),
+                MarkedAtUtc = DateTimeOffset.UtcNow,
+            },
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// 将指定工程全部归属已关闭/已归档阶段的过期活跃证据一键降级移入本机 <c>scratch/</c> 并更新台账。
+    /// </summary>
+    /// <param name="projectIdOrRelPath">受管工程 ID 或相对路径。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>成功降级的文件数量。</returns>
+    public async Task<int> DemoteAllStaleEvidenceAsync(
+        string projectIdOrRelPath,
+        CancellationToken cancellationToken = default)
+    {
+        ManagedProjectEntry project = await _vault.ResolveRegisteredProjectAsync(projectIdOrRelPath, cancellationToken);
+        string worktreePath = await _vault.EnsureProjectWorktreeAsync(project, cancellationToken);
+
+        await using ProjectLock projectLock = await ProjectLock.AcquireAsync(
+            _vault.Paths.VaultRoot,
+            project.Id,
+            cancellationToken: cancellationToken);
+
+        ProjectManifest? manifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken);
+        if (manifest is null)
+        {
+            return 0;
+        }
+
+        HashSet<string> closedPhaseIds = manifest.Phases
+            .Where(phase => phase.Status is PhaseStatus.Completed or PhaseStatus.Archived)
+            .Select(phase => phase.Id)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        if (closedPhaseIds.Count == 0)
+        {
+            return 0;
+        }
+
+        List<EvidenceEntry> staleEntries = [.. manifest.Evidence.Where(e => closedPhaseIds.Contains(e.PhaseId))];
+        if (staleEntries.Count == 0)
+        {
+            return 0;
+        }
+
+        int demoted = 0;
+        foreach (EvidenceEntry entry in staleEntries)
+        {
+            string normalizedRel = RelativePathNormalizer.NormalizeRelativePath(entry.Path);
+            string sourcePath = ContextSpaceLayout.ResolveSafePath(worktreePath, normalizedRel);
+            string subPath = normalizedRel.StartsWith(ContextSpaceLayout.EVIDENCE_DIR_NAME + "/", StringComparison.OrdinalIgnoreCase)
+                ? normalizedRel[(ContextSpaceLayout.EVIDENCE_DIR_NAME.Length + 1)..]
+                : normalizedRel;
+            string destPath = ContextSpaceLayout.ResolveSafePath(worktreePath, $"{ContextSpaceLayout.SCRATCH_DIR_NAME}/{subPath}");
+
+            if (File.Exists(sourcePath))
+            {
+                string? destDir = Path.GetDirectoryName(destPath);
+                if (!string.IsNullOrEmpty(destDir))
+                {
+                    Directory.CreateDirectory(destDir);
+                }
+
+                File.Move(sourcePath, destPath, overwrite: true);
+            }
+
+            _ = await _git.RunAsync(
+                ["-C", worktreePath, "rm", "--cached", "--ignore-unmatch", "--", normalizedRel],
+                cancellationToken: cancellationToken);
+
+            manifest.Evidence.Remove(entry);
+            demoted++;
+        }
+
+        await ContextSpaceLayout.SaveManifestAsync(worktreePath, manifest, cancellationToken);
+        return demoted;
     }
 
     private async Task<SyncOperationResult> SyncBothChangedAsync(
@@ -696,10 +941,11 @@ public sealed class SyncEngine
         IReadOnlyList<string> knownPlaintexts = _secretSyncHook is not null
             ? await _secretSyncHook.LoadKnownPlaintextValuesAsync(worktreePath, cancellationToken)
             : [];
-        IReadOnlyList<SecretLeakFinding> leaks = await _leakScanner.ScanWorktreeAsync(
+        IReadOnlyList<SecretLeakFinding> rawLeaks = await _leakScanner.ScanWorktreeAsync(
             worktreePath,
             knownPlaintexts,
             cancellationToken);
+        IReadOnlyList<SecretLeakFinding> leaks = LeakExemptionMatcher.FilterFindings(rawLeaks, manifest.LeakExemptions);
 
         if (leaks.Count == 0)
         {

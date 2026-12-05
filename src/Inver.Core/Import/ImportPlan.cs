@@ -1,4 +1,32 @@
+using Inver.Core.Security;
+
 namespace Inver.Core.Import;
+
+/// <summary>
+/// 外部导入预分类命中疑似凭据文件时的开发者处置方式。
+/// </summary>
+public enum ImportSecretDisposition
+{
+    /// <summary>
+    /// 保持默认安全跳过（不复制到跟踪区，也不记录永久跳过）。
+    /// </summary>
+    Skip,
+
+    /// <summary>
+    /// 经开发者确认转为加密凭据（Sealed Secret）加密保存。
+    /// </summary>
+    ConvertToSealedSecret,
+
+    /// <summary>
+    /// 经开发者确认并非真实机密，添加泄漏豁免后按常规文档导入。
+    /// </summary>
+    AllowWithExemption,
+
+    /// <summary>
+    /// 经开发者标记为仅限本地的本地跳过机密（保留源位，永不上云，后续静默跳过）。
+    /// </summary>
+    MarkLocalOnlySkip,
+}
 
 /// <summary>
 /// 外部文档目录预分类目标桶。
@@ -75,6 +103,36 @@ public sealed class ImportFileItem
     /// 触发该分类规则的简明原因标识。
     /// </summary>
     public string Reason { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 若该文件因内容防泄漏扫描被归类为疑似凭据，保存全部脱敏命中详情（含行号、规则名、打码片段与哈希指纹）。
+    /// </summary>
+    public List<SecretLeakFinding> LeakFindings { get; set; } = [];
+
+    /// <summary>
+    /// 指示是否因高确定性密钥文件名/扩展名（如 <c>.env*</c>、<c>.pem</c>、<c>.key</c>）触发疑似凭据拦截。
+    /// </summary>
+    public bool IsHardSecretFilename { get; set; }
+
+    /// <summary>
+    /// 指示该源文件已在本地跳过机密台账中登记（本次预览自动静默跳过）。
+    /// </summary>
+    public bool IsPreSkippedLocalOnly { get; set; }
+
+    /// <summary>
+    /// 若开发者选择批准豁免放行，该文件将归入的常规目标分类。
+    /// </summary>
+    public ImportCategory? FallbackCategory { get; set; }
+
+    /// <summary>
+    /// 若开发者选择批准豁免放行，该文件对应的常规目标相对路径。
+    /// </summary>
+    public string? FallbackTargetRelativePath { get; set; }
+
+    /// <summary>
+    /// 开发者对疑似凭据候选文件的最终处置方式（默认安全跳过）。
+    /// </summary>
+    public ImportSecretDisposition SecretDisposition { get; set; } = ImportSecretDisposition.Skip;
 }
 
 /// <summary>
@@ -138,9 +196,24 @@ public sealed class ImportExecutionResult
     public List<string> ImportedScratchFiles { get; set; } = [];
 
     /// <summary>
-    /// 因检测到疑似敏感凭据而被硬拦截跳过的源文件相对路径。
+    /// 因检测到疑似敏感凭据而被跳过的文件列表。
     /// </summary>
     public List<ImportFileItem> SkippedSecretCandidates { get; set; } = [];
+
+    /// <summary>
+    /// 已标记为本地跳过机密（绝不上云）而跳过的源文件列表。
+    /// </summary>
+    public List<ImportFileItem> SkippedLocalOnlyFiles { get; set; } = [];
+
+    /// <summary>
+    /// 经开发者批准泄漏豁免后按常规文档成功导入的条目列表。
+    /// </summary>
+    public List<ImportFileItem> ApprovedExemptedItems { get; set; } = [];
+
+    /// <summary>
+    /// 经开发者选择转为加密凭据导入的候选条目列表（由上层加密保存）。
+    /// </summary>
+    public List<ImportFileItem> PendingSealedSecretConversions { get; set; } = [];
 
     /// <summary>
     /// 因体积超限或未绑定活跃阶段而安全降级至本地 <c>scratch/</c> 的原证据文件数。

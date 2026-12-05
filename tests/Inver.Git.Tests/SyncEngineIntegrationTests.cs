@@ -1,6 +1,7 @@
 using System.Text;
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
+using Inver.Core.Security;
 using Inver.Core.Sync;
 using Inver.Git;
 using Inver.Security;
@@ -263,6 +264,79 @@ public sealed class SyncEngineIntegrationTests : IDisposable
 
         SyncOperationResult pushMerged = await engineB.PushProjectAsync(project.Id);
         Assert.Equal(SyncOutcome.Pushed, pushMerged.Outcome);
+    }
+
+    [Fact]
+    public async Task Push_LeakExemptionAndLocalOnlyQuarantineAndDemoteStaleEvidence_WorkEndToEnd()
+    {
+        (VaultRepository vault, SyncEngine engine, _, ManagedProjectEntry project, string wtPath) =
+            await CreateSingleDeviceSyncedSetupAsync("leak-gov");
+
+        string docPath = Path.Combine(wtPath, ContextSpaceLayout.NOTES_DIR_NAME, "oauth-sample.md");
+        string localOnlyPath = Path.Combine(wtPath, ContextSpaceLayout.NOTES_DIR_NAME, "local-root.txt");
+        await File.WriteAllTextAsync(docPath, "api_key = \"a9F2kL8mQp3Rz7Vx1Yb4Nw6C\"\n", Utf8NoBom);
+        await File.WriteAllTextAsync(localOnlyPath, "access_token = \"z8M1nB4vC7xK2jL9pQ5wR3tY\"\n", Utf8NoBom);
+
+        // 1. 初次推送应拦截并附带两个具体文件的明细与指纹。
+        SyncOperationResult blocked = await engine.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Blocked, blocked.Outcome);
+        Assert.Equal(2, blocked.LeakFindings.Count);
+
+        SecretLeakFinding docFinding = blocked.LeakFindings.Single(f => f.RelativePath == "notes/oauth-sample.md");
+        int approvedCount = await engine.ApproveLeakExemptionsAsync(
+            project.Id,
+            [LeakExemptionMatcher.CreateFindingExemption(docFinding, "Desktop-A", "测试文档示例")]);
+        Assert.Equal(1, approvedCount);
+
+        // 2. 将另一个真机密标记为本地跳过机密：自动迁至 secrets-local/ 且移出跟踪区。
+        LocalOnlySkipEntry skipEntry = await engine.QuarantineFileAsLocalOnlySkipAsync(
+            project.Id,
+            "notes/local-root.txt",
+            "仅限本机存放");
+        Assert.False(File.Exists(localOnlyPath));
+        Assert.True(File.Exists(skipEntry.LocalFilePath));
+        Assert.Contains(ContextSpaceLayout.SECRETS_LOCAL_DIR_NAME, skipEntry.LocalFilePath, StringComparison.OrdinalIgnoreCase);
+
+        // 3. 再次推送应顺利成功，且远端分支绝不含 local-root.txt，但包含跨机同步的 LeakExemption。
+        SyncOperationResult pushed = await engine.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Pushed, pushed.Outcome);
+
+        GitCommandResult lsTree = await _git.RunAsync(["--git-dir", vault.Paths.BareRepoPath, "ls-tree", "-r", "--name-only", project.Branch]);
+        Assert.True(lsTree.IsSuccess);
+        Assert.Contains("notes/oauth-sample.md", lsTree.StandardOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("local-root.txt", lsTree.StandardOutput, StringComparison.Ordinal);
+
+        // 4. 校验过期证据一键降级。
+        ProjectManifest? manifest = await ContextSpaceLayout.LoadManifestAsync(wtPath);
+        Assert.NotNull(manifest);
+        Assert.Single(manifest.LeakExemptions);
+        manifest.Phases.Add(new PhaseEntry
+        {
+            Id = "phase-done",
+            Title = "Done",
+            Status = PhaseStatus.Completed,
+        });
+        string staleEvidenceFile = Path.Combine(wtPath, ContextSpaceLayout.EVIDENCE_DIR_NAME, "old-log.txt");
+        await File.WriteAllTextAsync(staleEvidenceFile, "ok\n", Utf8NoBom);
+        manifest.Evidence.Add(new EvidenceEntry
+        {
+            Path = "evidence/old-log.txt",
+            PhaseId = "phase-done",
+            Purpose = "old check",
+            AddedAtUtc = DateTimeOffset.UtcNow,
+        });
+        await ContextSpaceLayout.SaveManifestAsync(wtPath, manifest);
+
+        SyncOperationResult staleBlocked = await engine.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Blocked, staleBlocked.Outcome);
+
+        int demoted = await engine.DemoteAllStaleEvidenceAsync(project.Id);
+        Assert.Equal(1, demoted);
+        Assert.False(File.Exists(staleEvidenceFile));
+        Assert.True(File.Exists(Path.Combine(wtPath, ContextSpaceLayout.SCRATCH_DIR_NAME, "old-log.txt")));
+
+        SyncOperationResult afterDemote = await engine.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Pushed, afterDemote.Outcome);
     }
 
     public void Dispose()

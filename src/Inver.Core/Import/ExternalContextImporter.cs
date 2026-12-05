@@ -59,45 +59,6 @@ public static class ExternalContextImporter
         ".ppk",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
-    private static readonly FrozenSet<string> SecretDirNames = new[]
-    {
-        "secret",
-        "secrets",
-        "credential",
-        "credentials",
-    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
-
-    private static readonly FrozenSet<string> SecretNameTokens = new[]
-    {
-        "secret",
-        "secrets",
-        "credential",
-        "credentials",
-        "password",
-        "passwd",
-        "apikey",
-        "token",
-        "tokens",
-    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
-
-    private static readonly FrozenSet<string> SecretNamePhrases = new[]
-    {
-        "api key",
-        "private key",
-        "secret key",
-        "access token",
-        "refresh token",
-        "auth token",
-    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
-
-    private static readonly FrozenSet<string> MarkdownDocExtensions = new[]
-    {
-        ".md",
-        ".markdown",
-        ".rst",
-        ".adoc",
-    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
-
     private static readonly FrozenSet<string> ImageExtensions = new[]
     {
         ".png",
@@ -256,12 +217,15 @@ public static class ExternalContextImporter
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// 只读扫描任意外部目录并生成预分类计划（含疑似明文凭据检测与大文件降级标记）。
+    /// 只读扫描任意外部目录并生成预分类计划（含疑似明文凭据检测、已批准泄漏豁免过滤、本地跳过机密识别与大文件降级标记）。
     /// </summary>
     /// <param name="sourceDirectory">待导入的外部目录路径。</param>
     /// <param name="limits">可选体积与行数护栏配置。</param>
     /// <param name="leakScanner">可选明文凭据防泄漏扫描器。</param>
     /// <param name="localization">可选语言服务。</param>
+    /// <param name="exemptions">可选的当前工程已批准泄漏豁免列表。</param>
+    /// <param name="localOnlySkippedSourcePaths">可选的本机已标记永久跳过的源绝对路径集合。</param>
+    /// <param name="knownSecretValues">可选的当前工程已知明文凭据值列表。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <returns>完整的预分类计划。</returns>
     public static async Task<ImportPlan> PreviewAsync(
@@ -269,6 +233,9 @@ public static class ExternalContextImporter
         InverLimits? limits = null,
         ISecretLeakScanner? leakScanner = null,
         ILocalizationService? localization = null,
+        IReadOnlyList<LeakExemptionEntry>? exemptions = null,
+        IReadOnlySet<string>? localOnlySkippedSourcePaths = null,
+        IReadOnlyList<string>? knownSecretValues = null,
         CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(sourceDirectory) || !Directory.Exists(sourceDirectory))
@@ -300,6 +267,9 @@ public static class ExternalContextImporter
                 effectiveLimits,
                 leakScanner,
                 loc,
+                exemptions,
+                localOnlySkippedSourcePaths,
+                knownSecretValues,
                 cancellationToken);
             plan.Items.Add(item);
         }
@@ -347,13 +317,35 @@ public static class ExternalContextImporter
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            ImportCategory effectiveCategory = item.Category;
+            string? effectiveTarget = item.PlannedTargetRelativePath;
+
             if (item.Category == ImportCategory.SecretCandidate)
             {
-                result.SkippedSecretCandidates.Add(item);
-                continue;
+                switch (item.SecretDisposition)
+                {
+                    case ImportSecretDisposition.MarkLocalOnlySkip:
+                        result.SkippedLocalOnlyFiles.Add(item);
+                        continue;
+
+                    case ImportSecretDisposition.ConvertToSealedSecret:
+                        result.PendingSealedSecretConversions.Add(item);
+                        continue;
+
+                    case ImportSecretDisposition.AllowWithExemption:
+                        effectiveCategory = item.FallbackCategory ?? ImportCategory.Note;
+                        effectiveTarget = item.FallbackTargetRelativePath
+                            ?? BuildTargetPath(ContextSpaceLayout.NOTES_DIR_NAME, item.SourceRelativePath);
+                        result.ApprovedExemptedItems.Add(item);
+                        break;
+
+                    default:
+                        result.SkippedSecretCandidates.Add(item);
+                        continue;
+                }
             }
 
-            if (item.Category == ImportCategory.Scratch)
+            if (effectiveCategory == ImportCategory.Scratch)
             {
                 string scratchRel = BuildTargetPath(ContextSpaceLayout.SCRATCH_DIR_NAME, item.SourceRelativePath);
                 CopyFileSafely(item.SourceFullPath, ContextSpaceLayout.ResolveSafePath(worktreePath, scratchRel));
@@ -361,7 +353,7 @@ public static class ExternalContextImporter
                 continue;
             }
 
-            if (item.Category == ImportCategory.Evidence)
+            if (effectiveCategory == ImportCategory.Evidence)
             {
                 bool canStoreAsActiveEvidence = hasValidActivePhase
                     && item.SizeBytes <= effectiveLimits.MaxEvidenceFileBytes
@@ -392,12 +384,12 @@ public static class ExternalContextImporter
                 continue;
             }
 
-            string targetRel = item.PlannedTargetRelativePath
+            string targetRel = effectiveTarget
                 ?? BuildTargetPath(ContextSpaceLayout.NOTES_DIR_NAME, item.SourceRelativePath);
             CopyFileSafely(item.SourceFullPath, ContextSpaceLayout.ResolveSafePath(worktreePath, targetRel));
             result.ImportedTrackedFiles.Add(targetRel);
 
-            if (item.Category == ImportCategory.StateEntry)
+            if (effectiveCategory == ImportCategory.StateEntry)
             {
                 importedStateNotePaths.Add(targetRel);
             }
@@ -498,6 +490,9 @@ public static class ExternalContextImporter
         InverLimits limits,
         ISecretLeakScanner? leakScanner,
         ILocalizationService loc,
+        IReadOnlyList<LeakExemptionEntry>? exemptions,
+        IReadOnlySet<string>? localOnlySkippedSourcePaths,
+        IReadOnlyList<string>? knownSecretValues,
         CancellationToken cancellationToken)
     {
         string fileName = Path.GetFileName(fullPath);
@@ -505,19 +500,58 @@ public static class ExternalContextImporter
         string[] segments = relPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
         bool isRootFile = segments.Length == 1;
 
-        // 1. 硬密钥扩展名与 .env 系列无论位于何种目录均优先拦截，避免明文凭据外泄。
-        if (IsHardSecretFile(fileName, ext))
+        // 0. 已由开发者在本机标记为“本地跳过机密”的源文件直接静默跳过，不再重复弹窗拦截。
+        string normalizedFullPath = Path.GetFullPath(fullPath);
+        if (localOnlySkippedSourcePaths is not null && localOnlySkippedSourcePaths.Contains(normalizedFullPath))
         {
-            return CreateItem(
+            ImportFileItem skippedItem = CreateItem(
                 relPath,
                 fullPath,
                 sizeBytes,
                 ImportCategory.SecretCandidate,
                 null,
-                loc.GetString("import.reason.secret_filename"));
+                loc.GetString("import.reason.local_only_skip"));
+            skippedItem.IsPreSkippedLocalOnly = true;
+            skippedItem.SecretDisposition = ImportSecretDisposition.MarkLocalOnlySkip;
+            return skippedItem;
         }
 
-        // 2. 临时/构建输出目录及二进制构建产物直接归入纯本地 scratch/，避免将依赖库 DLL 或构建 JSON 误判为机密或笔记。
+        // 先计算常规非凭据落点，以便开发者批准豁免放行时能落盘到正确目录，并用于比对已有路径级豁免。
+        bool isLikelyBinary = ImageExtensions.Contains(ext) || IsLikelyBinaryFile(fullPath);
+        (ImportCategory fallbackCategory, string fallbackTarget, string fallbackReason) = ClassifyRegularBucket(
+            relPath,
+            fileName,
+            ext,
+            segments,
+            isRootFile,
+            sizeBytes,
+            isLikelyBinary,
+            limits,
+            loc);
+
+        // 1. 高确定性硬密钥扩展名与 .env 系列无论位于何种目录均优先拦截（若目标路径已被整文件豁免则放行）。
+        if (IsHardSecretFile(fileName, ext))
+        {
+            bool fileExempted = IsWholeFileExempted(fallbackTarget, relPath, exemptions);
+            if (!fileExempted)
+            {
+                ImportFileItem hardSecretItem = CreateItem(
+                    relPath,
+                    fullPath,
+                    sizeBytes,
+                    ImportCategory.SecretCandidate,
+                    null,
+                    loc.GetString("import.reason.secret_filename"));
+                hardSecretItem.IsHardSecretFilename = true;
+                hardSecretItem.FallbackCategory = fallbackCategory == ImportCategory.Scratch ? ImportCategory.Note : fallbackCategory;
+                hardSecretItem.FallbackTargetRelativePath = fallbackCategory == ImportCategory.Scratch
+                    ? BuildTargetPath(ContextSpaceLayout.NOTES_DIR_NAME, relPath)
+                    : fallbackTarget;
+                return hardSecretItem;
+            }
+        }
+
+        // 2. 临时/构建输出目录及二进制构建产物直接归入纯本地 scratch/，避免将依赖库 DLL 或构建 JSON 误判为凭据或笔记。
         if (HasScratchDirectorySegment(segments) || ScratchBinaryExtensions.Contains(ext))
         {
             return CreateItem(
@@ -529,116 +563,127 @@ public static class ExternalContextImporter
                 loc.GetString("import.reason.temp_or_binary"));
         }
 
-        // 3. 针对非二进制且非图片的文本文件执行凭据目录/词元边界文件名拦截与内容防泄漏扫描。
-        bool isLikelyBinary = ImageExtensions.Contains(ext) || IsLikelyBinaryFile(fullPath);
-        if (!isLikelyBinary && IsSecretTextPath(segments, fileName, ext))
-        {
-            return CreateItem(
-                relPath,
-                fullPath,
-                sizeBytes,
-                ImportCategory.SecretCandidate,
-                null,
-                loc.GetString("import.reason.secret_filename"));
-        }
-
+        // 3. 普通文本文件不再仅凭文件名含 token/secret/key 一刀切拦截，统一交由内容防泄漏扫描器把关。
         if (!isLikelyBinary && leakScanner is not null && sizeBytes <= limits.MaxEvidenceFileBytes)
         {
-            IReadOnlyList<SecretLeakFinding> leaks = await leakScanner.ScanFileAsync(
+            IReadOnlyList<SecretLeakFinding> rawLeaks = await leakScanner.ScanFileAsync(
                 fullPath,
-                relPath,
-                cancellationToken: cancellationToken);
-            if (leaks.Count > 0)
+                fallbackTarget,
+                knownSecretValues,
+                cancellationToken);
+            IReadOnlyList<SecretLeakFinding> activeLeaks = LeakExemptionMatcher.FilterFindings(rawLeaks, exemptions);
+            if (activeLeaks.Count > 0)
             {
-                return CreateItem(
+                ImportFileItem contentSecretItem = CreateItem(
                     relPath,
                     fullPath,
                     sizeBytes,
                     ImportCategory.SecretCandidate,
                     null,
-                    loc.Format("import.reason.secret_content", leaks.Count));
+                    loc.Format("import.reason.secret_content", activeLeaks.Count));
+                contentSecretItem.LeakFindings.AddRange(activeLeaks);
+                contentSecretItem.FallbackCategory = fallbackCategory;
+                contentSecretItem.FallbackTargetRelativePath = fallbackTarget;
+                return contentSecretItem;
             }
-        }
-
-        // 4. 超过单文件体积上限的文件保守落盘至本地 scratch/。
-        if (sizeBytes > limits.MaxEvidenceFileBytes)
-        {
-            return CreateItem(
-                relPath,
-                fullPath,
-                sizeBytes,
-                ImportCategory.Scratch,
-                BuildTargetPath(ContextSpaceLayout.SCRATCH_DIR_NAME, relPath),
-                loc.GetString("import.reason.oversized"));
-        }
-
-        // 3. 已归档目录文档归入 archive/。
-        if (!isLikelyBinary && HasMatchingDirectorySegment(segments, ArchiveDirKeywords))
-        {
-            return CreateItem(
-                relPath,
-                fullPath,
-                sizeBytes,
-                ImportCategory.Archive,
-                BuildTargetPath(ContextSpaceLayout.ARCHIVE_DIR_NAME, relPath),
-                loc.GetString("import.reason.archive"));
-        }
-
-        // 4. 根级状态/进度/索引入口文档先归入 notes/imported/ 并标记为入口候选。
-        if (!isLikelyBinary && isRootFile && StateEntryFileNames.Contains(fileName))
-        {
-            return CreateItem(
-                relPath,
-                fullPath,
-                sizeBytes,
-                ImportCategory.StateEntry,
-                BuildTargetPath(ContextSpaceLayout.NOTES_DIR_NAME, relPath),
-                loc.GetString("import.reason.state_entry"));
-        }
-
-        // 5. 计划/路线图/任务文档归入 plans/。
-        if (!isLikelyBinary && (HasMatchingDirectorySegment(segments, PlanKeywords) || FileNameMatchesKeyword(fileName, PlanKeywords)))
-        {
-            return CreateItem(
-                relPath,
-                fullPath,
-                sizeBytes,
-                ImportCategory.Plan,
-                BuildTargetPath(ContextSpaceLayout.PLANS_DIR_NAME, relPath),
-                loc.GetString("import.reason.plan"));
-        }
-
-        // 6. 验证产物/截图/脚本在体积范围内归入 Evidence 候选。
-        if (HasMatchingDirectorySegment(segments, EvidenceDirKeywords) || EvidenceArtifactExtensions.Contains(ext))
-        {
-            return CreateItem(
-                relPath,
-                fullPath,
-                sizeBytes,
-                ImportCategory.Evidence,
-                BuildTargetPath(ContextSpaceLayout.EVIDENCE_DIR_NAME, relPath),
-                loc.GetString("import.reason.evidence"));
-        }
-
-        // 7. 其余文本文档归入 notes/；未知二进制文件保守落入本地 scratch/。
-        if (!isLikelyBinary || TextDocumentExtensions.Contains(ext))
-        {
-            return CreateItem(
-                relPath,
-                fullPath,
-                sizeBytes,
-                ImportCategory.Note,
-                BuildTargetPath(ContextSpaceLayout.NOTES_DIR_NAME, relPath),
-                loc.GetString("import.reason.note"));
         }
 
         return CreateItem(
             relPath,
             fullPath,
             sizeBytes,
+            fallbackCategory,
+            fallbackTarget,
+            fallbackReason);
+    }
+
+    private static (ImportCategory Category, string TargetRelPath, string Reason) ClassifyRegularBucket(
+        string relPath,
+        string fileName,
+        string ext,
+        string[] segments,
+        bool isRootFile,
+        long sizeBytes,
+        bool isLikelyBinary,
+        InverLimits limits,
+        ILocalizationService loc)
+    {
+        if (HasScratchDirectorySegment(segments) || ScratchBinaryExtensions.Contains(ext))
+        {
+            return (
+                ImportCategory.Scratch,
+                BuildTargetPath(ContextSpaceLayout.SCRATCH_DIR_NAME, relPath),
+                loc.GetString("import.reason.temp_or_binary"));
+        }
+
+        if (sizeBytes > limits.MaxEvidenceFileBytes)
+        {
+            return (
+                ImportCategory.Scratch,
+                BuildTargetPath(ContextSpaceLayout.SCRATCH_DIR_NAME, relPath),
+                loc.GetString("import.reason.oversized"));
+        }
+
+        if (!isLikelyBinary && HasMatchingDirectorySegment(segments, ArchiveDirKeywords))
+        {
+            return (
+                ImportCategory.Archive,
+                BuildTargetPath(ContextSpaceLayout.ARCHIVE_DIR_NAME, relPath),
+                loc.GetString("import.reason.archive"));
+        }
+
+        if (!isLikelyBinary && isRootFile && StateEntryFileNames.Contains(fileName))
+        {
+            return (
+                ImportCategory.StateEntry,
+                BuildTargetPath(ContextSpaceLayout.NOTES_DIR_NAME, relPath),
+                loc.GetString("import.reason.state_entry"));
+        }
+
+        if (!isLikelyBinary && (HasMatchingDirectorySegment(segments, PlanKeywords) || FileNameMatchesKeyword(fileName, PlanKeywords)))
+        {
+            return (
+                ImportCategory.Plan,
+                BuildTargetPath(ContextSpaceLayout.PLANS_DIR_NAME, relPath),
+                loc.GetString("import.reason.plan"));
+        }
+
+        if (HasMatchingDirectorySegment(segments, EvidenceDirKeywords) || EvidenceArtifactExtensions.Contains(ext))
+        {
+            return (
+                ImportCategory.Evidence,
+                BuildTargetPath(ContextSpaceLayout.EVIDENCE_DIR_NAME, relPath),
+                loc.GetString("import.reason.evidence"));
+        }
+
+        if (!isLikelyBinary || TextDocumentExtensions.Contains(ext))
+        {
+            return (
+                ImportCategory.Note,
+                BuildTargetPath(ContextSpaceLayout.NOTES_DIR_NAME, relPath),
+                loc.GetString("import.reason.note"));
+        }
+
+        return (
             ImportCategory.Scratch,
             BuildTargetPath(ContextSpaceLayout.SCRATCH_DIR_NAME, relPath),
             loc.GetString("import.reason.temp_or_binary"));
+    }
+
+    private static bool IsWholeFileExempted(
+        string targetRelPath,
+        string sourceRelPath,
+        IReadOnlyList<LeakExemptionEntry>? exemptions)
+    {
+        if (exemptions is null || exemptions.Count == 0)
+        {
+            return false;
+        }
+
+        return exemptions.Any(entry =>
+            entry.Scope == LeakExemptionScope.WholeFile
+            && (string.Equals(entry.RelativePath, targetRelPath, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(entry.RelativePath, sourceRelPath, StringComparison.OrdinalIgnoreCase)));
     }
 
     private static ImportFileItem CreateItem(
@@ -664,51 +709,6 @@ public static class ExternalContextImporter
         fileName.Equals(".env", StringComparison.OrdinalIgnoreCase)
         || fileName.StartsWith(".env.", StringComparison.OrdinalIgnoreCase)
         || SecretExtensions.Contains(extension);
-
-    private static bool IsSecretTextPath(string[] segments, string fileName, string extension)
-    {
-        if (HasMatchingDirectorySegment(segments, SecretDirNames))
-        {
-            return true;
-        }
-
-        // Markdown/文档型文件可能仅讨论 token/secret 设计方案，交由内容扫描器把关，不按标题词一刀切拦截。
-        if (MarkdownDocExtensions.Contains(extension))
-        {
-            return false;
-        }
-
-        string stem = Path.GetFileNameWithoutExtension(fileName);
-        string[] tokens = stem.Split([' ', '-', '_', '.'], StringSplitOptions.RemoveEmptyEntries);
-        if (tokens.Length == 0)
-        {
-            return false;
-        }
-
-        foreach (string token in tokens)
-        {
-            if (SecretNameTokens.Contains(token))
-            {
-                return true;
-            }
-        }
-
-        if (tokens.Length >= 2 && string.Equals(tokens[^1], "key", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        string normalizedPhrase = string.Join(' ', tokens);
-        foreach (string phrase in SecretNamePhrases)
-        {
-            if (normalizedPhrase.Contains(phrase, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
 
     private static bool HasScratchDirectorySegment(string[] segments)
     {

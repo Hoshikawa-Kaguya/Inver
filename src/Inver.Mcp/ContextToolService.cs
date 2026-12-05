@@ -41,6 +41,7 @@ public sealed class ContextToolService
     {
         ContextSpaceLayout.SECRETS_DIR_NAME,
         ContextSpaceLayout.SECRETS_PLAIN_DIR_NAME,
+        ContextSpaceLayout.SECRETS_LOCAL_DIR_NAME,
     };
 
     private readonly LocalConfig _config;
@@ -308,8 +309,10 @@ public sealed class ContextToolService
                 $"inver_write 仅允许写入 {ContextSpaceLayout.STATE_FILE_NAME}、{ContextSpaceLayout.PLANS_DIR_NAME}/* 或 {ContextSpaceLayout.NOTES_DIR_NAME}/*；活跃证据请用 inver_evidence_register。");
         }
 
+        ProjectManifest? existingManifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken);
         IReadOnlyList<string> knownPlaintexts = await _secretHook.LoadKnownPlaintextValuesAsync(worktreePath, cancellationToken);
-        IReadOnlyList<SecretLeakFinding> leaks = _leakScanner.ScanContent(normalized, content, knownPlaintexts);
+        IReadOnlyList<SecretLeakFinding> rawLeaks = _leakScanner.ScanContent(normalized, content, knownPlaintexts);
+        IReadOnlyList<SecretLeakFinding> leaks = LeakExemptionMatcher.FilterFindings(rawLeaks, existingManifest?.LeakExemptions);
         if (leaks.Count > 0)
         {
             return McpToolResult.Fail(new
@@ -630,16 +633,18 @@ public sealed class ContextToolService
 
         if (!ContainsNullByte(payloadBytes))
         {
+            ProjectManifest? existingManifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken);
             IReadOnlyList<string> knownPlaintexts = await _secretHook.LoadKnownPlaintextValuesAsync(worktreePath, cancellationToken);
-            IReadOnlyList<SecretLeakFinding> leaks = _leakScanner.ScanContent(
+            IReadOnlyList<SecretLeakFinding> rawLeaks = _leakScanner.ScanContent(
                 normalizedRel,
                 InverFileStore.Utf8NoBom.GetString(payloadBytes),
                 knownPlaintexts);
+            IReadOnlyList<SecretLeakFinding> leaks = LeakExemptionMatcher.FilterFindings(rawLeaks, existingManifest?.LeakExemptions);
             if (leaks.Count > 0)
             {
                 return McpToolResult.Fail(new
                 {
-                    error = "活跃证据写入已拦截：检测到疑似明文密钥或已知凭据值。",
+                    error = _loc.GetString("mcp.evidence_leak_blocked"),
                     findings = leaks,
                 });
             }

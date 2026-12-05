@@ -1,7 +1,9 @@
 using System.Buffers;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Inver.Core.Domain;
+using Inver.Core.Localization;
 using Inver.Core.Paths;
 using Inver.Core.Security;
 
@@ -13,23 +15,54 @@ namespace Inver.Security;
 public sealed class ProjectSecretManager : IProjectSecretSyncHook
 {
     private const int MIN_KNOWN_SECRET_MATCH_LENGTH = 8;
+    private const int MIN_HIGH_ENTROPY_VALUE_LENGTH = 16;
+    private const int MIN_PEM_BODY_LINE_LENGTH = 24;
+    private const int MAX_BARE_SECRET_LINES = 3;
+    private const double MIN_HIGH_ENTROPY_BITS = 3.4;
+    private const int BINARY_PROBE_BYTES = 2048;
     private const long MAX_KNOWN_SECRET_TEXT_BYTES = 256L * 1024L;
+
+    private static readonly string[] SensitiveFieldKeywords =
+    [
+        "key",
+        "secret",
+        "token",
+        "pass",
+        "pwd",
+        "auth",
+        "cred",
+        "private",
+        "jwt",
+        "bearer",
+        "cookie",
+        "cert",
+        "sig",
+        "salt",
+        "dsn",
+        "conn",
+    ];
 
     private readonly Func<CancellationToken, Task<VaultMeta>> _metaLoader;
     private readonly IVaultKeyStore _keyStore;
+    private readonly ILocalizationService _loc;
 
     /// <summary>
     /// 使用基准库元信息加载器与密钥存储初始化工程凭据管理器。
     /// </summary>
     /// <param name="metaLoader">异步读取当前 <c>vault.meta.json</c> 的委托。</param>
     /// <param name="keyStore">跨平台 VDK 密钥存储。</param>
-    public ProjectSecretManager(Func<CancellationToken, Task<VaultMeta>> metaLoader, IVaultKeyStore keyStore)
+    /// <param name="localization">可选语言服务。</param>
+    public ProjectSecretManager(
+        Func<CancellationToken, Task<VaultMeta>> metaLoader,
+        IVaultKeyStore keyStore,
+        ILocalizationService? localization = null)
     {
         ArgumentNullException.ThrowIfNull(metaLoader);
         ArgumentNullException.ThrowIfNull(keyStore);
 
         _metaLoader = metaLoader;
         _keyStore = keyStore;
+        _loc = localization ?? LocalizationService.Default;
     }
 
     /// <summary>
@@ -285,7 +318,7 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
             {
                 Executed = false,
                 Locked = true,
-                Message = "存在密文凭据，但基准库元信息未标记加密启用。",
+                Message = _loc.GetString("secret.hook.encryption_disabled"),
             };
         }
 
@@ -296,7 +329,7 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
             {
                 Executed = false,
                 Locked = true,
-                Message = $"存在 {descriptors.Count} 份加密凭据，本机尚未解锁主密钥，请运行 `inver secret unlock`。",
+                Message = _loc.Format("secret.hook.locked", descriptors.Count),
             };
         }
 
@@ -308,7 +341,7 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
                 Executed = true,
                 Locked = false,
                 MaterializedCount = count,
-                Message = $"已静默解密 {count} 份凭据至本机隔离区。",
+                Message = _loc.Format("secret.hook.materialized", count),
             };
         }
         finally
@@ -337,32 +370,252 @@ public sealed class ProjectSecretManager : IProjectSecretSyncHook
                 continue;
             }
 
-            await using FileStream stream = new(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-            using StreamReader reader = new(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-
-            while (await reader.ReadLineAsync(cancellationToken) is string rawLine)
+            if (await IsLikelyBinaryFileAsync(filePath, cancellationToken))
             {
-                string line = rawLine.Trim();
-                if (line.Length < MIN_KNOWN_SECRET_MATCH_LENGTH || line.StartsWith('#'))
+                continue;
+            }
+
+            string text = await File.ReadAllTextAsync(filePath, Encoding.UTF8, cancellationToken);
+            ExtractKnownSecretValues(text, values);
+        }
+
+        return [.. values];
+    }
+
+    /// <summary>
+    /// 创建并收紧纯本地机密目录权限（供 <c>secrets-plain/</c> 与 <c>secrets-local/</c> 复用）。
+    /// </summary>
+    /// <param name="directoryPath">目录绝对路径。</param>
+    public static void EnsureRestrictedLocalDirectory(string directoryPath) => EnsureDirectoryRestricted(directoryPath);
+
+    /// <summary>
+    /// 收紧单个本机明文或本地跳过机密文件的访问权限。
+    /// </summary>
+    /// <param name="filePath">文件绝对路径。</param>
+    public static void RestrictLocalFilePermissions(string filePath) => RestrictPlainFilePermissions(filePath);
+
+    private static void ExtractKnownSecretValues(string content, HashSet<string> values)
+    {
+        string trimmedAll = content.Trim();
+        if (trimmedAll.Length < MIN_KNOWN_SECRET_MATCH_LENGTH)
+        {
+            return;
+        }
+
+        // 1. JSON 结构化文件：仅提取敏感键名或高熵长字符串值，避免将 "enabled": true 等普通字段行当全局密钥。
+        if ((trimmedAll.StartsWith('{') && trimmedAll.EndsWith('}'))
+            || (trimmedAll.StartsWith('[') && trimmedAll.EndsWith(']')))
+        {
+            if (TryExtractFromJson(trimmedAll, values))
+            {
+                return;
+            }
+        }
+
+        string[] rawLines = trimmedAll.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        List<string> nonEmptyLines = [];
+        bool inPemBlock = false;
+        bool sawPemBlock = false;
+
+        foreach (string rawLine in rawLines)
+        {
+            string line = rawLine.Trim();
+            if (line.Length == 0 || line.StartsWith('#') || line.StartsWith("//", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (line.StartsWith("-----BEGIN ", StringComparison.Ordinal) && line.Contains("PRIVATE KEY", StringComparison.Ordinal))
+            {
+                inPemBlock = true;
+                sawPemBlock = true;
+                continue;
+            }
+
+            if (line.StartsWith("-----END ", StringComparison.Ordinal))
+            {
+                inPemBlock = false;
+                continue;
+            }
+
+            if (inPemBlock)
+            {
+                if (line.Length >= MIN_PEM_BODY_LINE_LENGTH)
                 {
-                    continue;
+                    values.Add(line);
                 }
 
-                values.Add(line);
+                continue;
+            }
 
-                int eqIndex = line.IndexOf('=');
-                if (eqIndex > 0 && eqIndex + 1 < line.Length)
+            nonEmptyLines.Add(line);
+        }
+
+        if (sawPemBlock && nonEmptyLines.Count == 0)
+        {
+            return;
+        }
+
+        // 2. 识别键值型文本（.env / INI / YAML）：仅采集敏感键名或高熵值右侧内容。
+        bool looksStructuredKeyValue = false;
+        foreach (string line in nonEmptyLines)
+        {
+            if (TrySplitKeyValueLine(line, out string key, out string val))
+            {
+                looksStructuredKeyValue = true;
+                if (ShouldIndexStructuredSecretValue(key, val))
                 {
-                    string rhs = line[(eqIndex + 1)..].Trim().Trim('"', '\'');
-                    if (rhs.Length >= MIN_KNOWN_SECRET_MATCH_LENGTH)
-                    {
-                        values.Add(rhs);
-                    }
+                    values.Add(val);
                 }
             }
         }
 
-        return [.. values];
+        if (looksStructuredKeyValue)
+        {
+            return;
+        }
+
+        // 3. 极短裸密钥文件（1~3 行纯 Token/密码文本）：直接采集各行作为精确比对值。
+        if (nonEmptyLines.Count <= MAX_BARE_SECRET_LINES)
+        {
+            foreach (string line in nonEmptyLines)
+            {
+                if (line.Length >= MIN_KNOWN_SECRET_MATCH_LENGTH)
+                {
+                    values.Add(line);
+                }
+            }
+        }
+    }
+
+    private static bool TryExtractFromJson(string json, HashSet<string> values)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            CollectJsonSecrets(doc.RootElement, currentKey: null, values);
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static void CollectJsonSecrets(JsonElement element, string? currentKey, HashSet<string> values)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (JsonProperty prop in element.EnumerateObject())
+                {
+                    CollectJsonSecrets(prop.Value, prop.Name, values);
+                }
+
+                break;
+
+            case JsonValueKind.Array:
+                foreach (JsonElement item in element.EnumerateArray())
+                {
+                    CollectJsonSecrets(item, currentKey, values);
+                }
+
+                break;
+
+            case JsonValueKind.String:
+                string? text = element.GetString()?.Trim();
+                if (!string.IsNullOrEmpty(text) && ShouldIndexStructuredSecretValue(currentKey, text))
+                {
+                    values.Add(text);
+                }
+
+                break;
+        }
+    }
+
+    private static bool TrySplitKeyValueLine(string line, out string key, out string value)
+    {
+        key = string.Empty;
+        value = string.Empty;
+
+        int eqIdx = line.IndexOf('=');
+        int colonIdx = line.IndexOf(':');
+        int sepIdx = eqIdx > 0 && (colonIdx < 0 || eqIdx < colonIdx) ? eqIdx : colonIdx;
+        if (sepIdx <= 0 || sepIdx + 1 >= line.Length)
+        {
+            return false;
+        }
+
+        string candidateKey = line[..sepIdx].Trim();
+        if (candidateKey.StartsWith("export ", StringComparison.OrdinalIgnoreCase))
+        {
+            candidateKey = candidateKey["export ".Length..].Trim();
+        }
+
+        // 排除 URL 协议前缀（如 https://...）误拆。
+        if (candidateKey.Length == 0
+            || candidateKey.Contains(' ', StringComparison.Ordinal)
+            || string.Equals(candidateKey, "http", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(candidateKey, "https", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string candidateVal = line[(sepIdx + 1)..].Trim().Trim('"', '\'');
+        key = candidateKey;
+        value = candidateVal;
+        return true;
+    }
+
+    private static bool ShouldIndexStructuredSecretValue(string? key, string value)
+    {
+        if (value.Length < MIN_KNOWN_SECRET_MATCH_LENGTH)
+        {
+            return false;
+        }
+
+        if (value.StartsWith("http://localhost", StringComparison.OrdinalIgnoreCase)
+            || value.StartsWith("https://localhost", StringComparison.OrdinalIgnoreCase)
+            || value.StartsWith("127.0.0.1", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(key))
+        {
+            foreach (string keyword in SensitiveFieldKeywords)
+            {
+                if (key.Contains(keyword, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return value.Length >= MIN_HIGH_ENTROPY_VALUE_LENGTH
+            && !value.Contains(' ', StringComparison.Ordinal)
+            && SecretLeakScanner.ComputeShannonEntropy(value) >= MIN_HIGH_ENTROPY_BITS;
+    }
+
+    private static async Task<bool> IsLikelyBinaryFileAsync(string filePath, CancellationToken cancellationToken)
+    {
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(BINARY_PROBE_BYTES);
+        try
+        {
+            await using FileStream stream = new(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                bufferSize: BINARY_PROBE_BYTES,
+                useAsync: true);
+            int read = await stream.ReadAsync(buffer.AsMemory(0, BINARY_PROBE_BYTES), cancellationToken);
+            return buffer.AsSpan(0, read).IndexOf((byte)0) >= 0;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: false);
+        }
     }
 
     private static async Task WriteMemoryToFileAsync(

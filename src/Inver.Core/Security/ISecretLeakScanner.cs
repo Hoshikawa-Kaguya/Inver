@@ -1,3 +1,8 @@
+using System.Security.Cryptography;
+using System.Text;
+using Inver.Core.Domain;
+using Inver.Core.Paths;
+
 namespace Inver.Core.Security;
 
 /// <summary>
@@ -45,10 +50,15 @@ public interface ISecretLeakScanner
 }
 
 /// <summary>
-/// 单条明文密钥疑似泄漏命中记录（仅保留打码片段，绝不暴露完整明文）。
+/// 单条明文密钥疑似泄漏命中记录（仅保留打码片段与哈希指纹，绝不暴露完整明文）。
 /// </summary>
 public sealed class SecretLeakFinding
 {
+    /// <summary>
+    /// 命中当前工程已知加密凭据明文的规则名称常量。
+    /// </summary>
+    public const string KNOWN_PROJECT_SECRET_RULE = "KnownProjectSecretMatch";
+
     /// <summary>
     /// 命中文件相对工程上下文根目录的路径。
     /// </summary>
@@ -68,6 +78,224 @@ public sealed class SecretLeakFinding
     /// 脱敏打码后的摘要片段，便于人工定位而不泄露原值。
     /// </summary>
     public string MaskedPreview { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 匹配片段 UTF-8 字节的 SHA-256 小写十六进制指纹，用于行号无关的泄漏豁免匹配。
+    /// </summary>
+    public string MatchSha256 { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 指示该命中是否精确匹配了本工程已登记的真实加密凭据值。
+    /// </summary>
+    public bool IsKnownProjectSecret =>
+        string.Equals(RuleName, KNOWN_PROJECT_SECRET_RULE, StringComparison.Ordinal);
+}
+
+/// <summary>
+/// 泄漏豁免指纹计算、匹配过滤与条目构造工具。
+/// </summary>
+public static class LeakExemptionMatcher
+{
+    /// <summary>
+    /// 计算匹配片段的 SHA-256 小写十六进制指纹（仅用于豁免比对，绝不落盘明文）。
+    /// </summary>
+    /// <param name="matchedToken">原始匹配片段。</param>
+    /// <returns>64 位小写十六进制哈希字符串。</returns>
+    public static string ComputeMatchSha256(string matchedToken)
+    {
+        byte[] utf8Bytes = Encoding.UTF8.GetBytes(matchedToken ?? string.Empty);
+        try
+        {
+            Span<byte> hash = stackalloc byte[32];
+            _ = SHA256.HashData(utf8Bytes, hash);
+            return Convert.ToHexStringLower(hash);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(utf8Bytes);
+        }
+    }
+
+    /// <summary>
+    /// 判断单条命中记录是否已被指定豁免集合覆盖。
+    /// </summary>
+    /// <param name="finding">待判断的扫描命中记录。</param>
+    /// <param name="exemptions">工程已批准的泄漏豁免列表。</param>
+    /// <returns>若命中豁免则返回 <c>true</c>。</returns>
+    public static bool IsExempted(
+        SecretLeakFinding finding,
+        IReadOnlyList<LeakExemptionEntry>? exemptions)
+    {
+        ArgumentNullException.ThrowIfNull(finding);
+        if (exemptions is null || exemptions.Count == 0)
+        {
+            return false;
+        }
+
+        string findingPath = NormalizePathSafe(finding.RelativePath);
+        foreach (LeakExemptionEntry entry in exemptions)
+        {
+            string entryPath = NormalizePathSafe(entry.RelativePath);
+            if (!string.Equals(findingPath, entryPath, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (entry.Scope == LeakExemptionScope.WholeFile)
+            {
+                // 整文件豁免仅放行常规正则误报；若文件内出现本工程真实已知加密凭据仍强制拦截。
+                if (!finding.IsKnownProjectSecret)
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (string.Equals(finding.RuleName, entry.RuleName, StringComparison.Ordinal)
+                && !string.IsNullOrEmpty(finding.MatchSha256)
+                && string.Equals(finding.MatchSha256, entry.MatchSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 过滤掉已被批准豁免的扫描命中，仅保留仍需拦截的记录。
+    /// </summary>
+    /// <param name="findings">原始扫描命中列表。</param>
+    /// <param name="exemptions">已批准豁免列表。</param>
+    /// <returns>未豁免的剩余命中列表。</returns>
+    public static IReadOnlyList<SecretLeakFinding> FilterFindings(
+        IReadOnlyList<SecretLeakFinding> findings,
+        IReadOnlyList<LeakExemptionEntry>? exemptions)
+    {
+        if (findings.Count == 0 || exemptions is null || exemptions.Count == 0)
+        {
+            return findings;
+        }
+
+        List<SecretLeakFinding> remaining = new(findings.Count);
+        foreach (SecretLeakFinding finding in findings)
+        {
+            if (!IsExempted(finding, exemptions))
+            {
+                remaining.Add(finding);
+            }
+        }
+
+        return remaining;
+    }
+
+    /// <summary>
+    /// 为单条命中构造指纹级泄漏豁免条目。
+    /// </summary>
+    /// <param name="finding">扫描命中记录。</param>
+    /// <param name="deviceName">批准设备名。</param>
+    /// <param name="reason">可选说明。</param>
+    /// <returns>新建的豁免条目。</returns>
+    public static LeakExemptionEntry CreateFindingExemption(
+        SecretLeakFinding finding,
+        string deviceName,
+        string? reason = null)
+    {
+        ArgumentNullException.ThrowIfNull(finding);
+        string normalizedPath = NormalizePathSafe(finding.RelativePath);
+        string shortHash = finding.MatchSha256.Length >= 8
+            ? finding.MatchSha256[..8]
+            : Guid.NewGuid().ToString("N")[..8];
+
+        return new LeakExemptionEntry
+        {
+            Id = $"ex-{shortHash}-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}",
+            Scope = LeakExemptionScope.Finding,
+            RelativePath = normalizedPath,
+            RuleName = finding.RuleName,
+            MatchSha256 = finding.MatchSha256,
+            MaskedPreview = finding.MaskedPreview,
+            Reason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim(),
+            ApprovedByDeviceName = deviceName,
+            ApprovedAtUtc = DateTimeOffset.UtcNow,
+        };
+    }
+
+    /// <summary>
+    /// 为指定路径构造整文件级泄漏豁免条目。
+    /// </summary>
+    /// <param name="relativePath">相对路径。</param>
+    /// <param name="deviceName">批准设备名。</param>
+    /// <param name="reason">可选说明。</param>
+    /// <returns>新建的整文件豁免条目。</returns>
+    public static LeakExemptionEntry CreateWholeFileExemption(
+        string relativePath,
+        string deviceName,
+        string? reason = null)
+    {
+        string normalizedPath = NormalizePathSafe(relativePath);
+        string pathHash = ComputeMatchSha256(normalizedPath.ToLowerInvariant())[..8];
+
+        return new LeakExemptionEntry
+        {
+            Id = $"ex-file-{pathHash}",
+            Scope = LeakExemptionScope.WholeFile,
+            RelativePath = normalizedPath,
+            RuleName = null,
+            MatchSha256 = null,
+            MaskedPreview = null,
+            Reason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim(),
+            ApprovedByDeviceName = deviceName,
+            ApprovedAtUtc = DateTimeOffset.UtcNow,
+        };
+    }
+
+    /// <summary>
+    /// 将新豁免条目幂等并入清单（去重同路径/同粒度/同指纹）。
+    /// </summary>
+    /// <param name="exemptions">目标豁免集合。</param>
+    /// <param name="entry">待加入的豁免条目。</param>
+    /// <returns>若新增了条目返回 <c>true</c>，若已存在等价条目返回 <c>false</c>。</returns>
+    public static bool AddOrUpdate(List<LeakExemptionEntry> exemptions, LeakExemptionEntry entry)
+    {
+        ArgumentNullException.ThrowIfNull(exemptions);
+        ArgumentNullException.ThrowIfNull(entry);
+
+        string normalizedPath = NormalizePathSafe(entry.RelativePath);
+        entry.RelativePath = normalizedPath;
+
+        bool exists = exemptions.Any(existing =>
+            existing.Scope == entry.Scope
+            && string.Equals(NormalizePathSafe(existing.RelativePath), normalizedPath, StringComparison.OrdinalIgnoreCase)
+            && (entry.Scope == LeakExemptionScope.WholeFile
+                || (string.Equals(existing.RuleName, entry.RuleName, StringComparison.Ordinal)
+                    && string.Equals(existing.MatchSha256, entry.MatchSha256, StringComparison.OrdinalIgnoreCase))));
+        if (exists)
+        {
+            return false;
+        }
+
+        exemptions.Add(entry);
+        return true;
+    }
+
+    private static string NormalizePathSafe(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            return RelativePathNormalizer.NormalizeRelativePath(path);
+        }
+        catch (ArgumentException)
+        {
+            return path.Trim().Replace('\\', '/');
+        }
+    }
 }
 
 /// <summary>

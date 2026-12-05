@@ -114,6 +114,80 @@ public sealed class ProjectSecretManagerAndLeakScannerTests : IDisposable
         Assert.Contains(largeFindings, f => f.RuleName == "GitHubToken" && f.LineNumber == 2301);
     }
 
+    [Fact]
+    public async Task SecretLeakScanner_FiltersPlaceholders_StructuredWholeFileSecrets_And_MatchesFingerprintExemptions()
+    {
+        string worktree = Path.Combine(_tempDir, "wt-smart");
+        ProjectManifest manifest = new()
+        {
+            ProjectId = "demo-03",
+            RelPath = "Projects/Smart",
+        };
+        await ContextSpaceLayout.EnsureSkeletonAsync(worktree, manifest, "Smart");
+
+        // 1. 整文件 JSON 加密凭据中仅提取敏感字段/高熵值，普通样板字段不引发全局误报。
+        byte[] vdk = RandomNumberGenerator.GetBytes(SecretEnvelope.VDK_BYTE_LENGTH);
+        string wholeConfigJson = """
+            {
+              "enabled": true,
+              "endpoint": "http://localhost:5432/api",
+              "api_key": "r9Kp2Lm8Qx4Vz7Wb1Nc6Df3Hj"
+            }
+            """;
+        _ = await ProjectSecretManager.AddOrUpdateAsync(
+            worktree,
+            "demo-03",
+            "service.json",
+            Encoding.UTF8.GetBytes(wholeConfigJson),
+            vdk);
+
+        CrossPlatformKeyStore keyStore = new(Path.Combine(_tempDir, "vault-stub"), forceFileFallback: true);
+        ProjectSecretManager manager = new(_ => Task.FromResult(new VaultMeta()), keyStore);
+        IReadOnlyList<string> knownValues = await manager.LoadKnownPlaintextValuesAsync(worktree);
+
+        Assert.Contains("r9Kp2Lm8Qx4Vz7Wb1Nc6Df3Hj", knownValues);
+        Assert.DoesNotContain("\"enabled\": true,", knownValues);
+        Assert.DoesNotContain("http://localhost:5432/api", knownValues);
+
+        // 2. 文档中的占位符与低熵示例被过滤，而真实高熵密钥被捕获且附带 SHA-256 指纹。
+        SecretLeakScanner scanner = new();
+        string docWithPlaceholders =
+            "api_key = \"your_openai_api_key_placeholder_here\"\n" +
+            "Authorization: Bearer <your-token-value-here>\n" +
+            "token_sample: sk-xxxxxxxxxxxxxxxxxxxxxxxx\n" +
+            "endpoint: http://localhost:5432/api\n";
+        Assert.Empty(scanner.ScanContent("notes/docs.md", docWithPlaceholders, knownValues));
+
+        string realKey = "a9F2kL8mQp3Rz7Vx1Yb4Nw6C";
+        IReadOnlyList<SecretLeakFinding> realFindings = scanner.ScanContent(
+            "notes/docs.md",
+            $"api_key = \"{realKey}\"\n",
+            knownValues);
+        Assert.Single(realFindings);
+        Assert.Equal(64, realFindings[0].MatchSha256.Length);
+
+        // 3. 指纹级豁免耐受行号偏移，但新粘贴不同密钥仍会拦截；整文件豁免不放行已知真实加密凭据。
+        LeakExemptionEntry findingExemption = LeakExemptionMatcher.CreateFindingExemption(realFindings[0], "DevBox");
+        IReadOnlyList<SecretLeakFinding> shiftedFindings = scanner.ScanContent(
+            "notes/docs.md",
+            $"\n\n\napi_key = \"{realKey}\"\n",
+            knownValues);
+        Assert.Empty(LeakExemptionMatcher.FilterFindings(shiftedFindings, [findingExemption]));
+
+        IReadOnlyList<SecretLeakFinding> newSecretFindings = scanner.ScanContent(
+            "notes/docs.md",
+            "api_key = \"z8M1nB4vC7xK2jL9pQ5wR3tY\"\n",
+            knownValues);
+        Assert.Single(LeakExemptionMatcher.FilterFindings(newSecretFindings, [findingExemption]));
+
+        LeakExemptionEntry wholeFileExemption = LeakExemptionMatcher.CreateWholeFileExemption("notes/docs.md", "DevBox");
+        IReadOnlyList<SecretLeakFinding> knownLeak = scanner.ScanContent(
+            "notes/docs.md",
+            "leaked: r9Kp2Lm8Qx4Vz7Wb1Nc6Df3Hj\n",
+            knownValues);
+        Assert.Single(LeakExemptionMatcher.FilterFindings(knownLeak, [wholeFileExemption]));
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_tempDir))
