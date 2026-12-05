@@ -30,9 +30,11 @@ public sealed class CliDispatcher
     private readonly RepoInspector _repoInspector;
     private readonly SyncCommands _syncCommands;
     private readonly SecretCommands _secretCommands;
+    private readonly LeakCommands _leakCommands;
     private readonly McpCommand _mcpCommand;
     private readonly InitCommand _initCommand;
     private readonly ImportCommand _importCommand;
+    private readonly ConfigCommands _configCommands;
     private readonly ILocalizationService _loc;
 
     /// <summary>
@@ -45,10 +47,12 @@ public sealed class CliDispatcher
         _git = new GitCommandRunner();
         _repoInspector = new RepoInspector(_git);
         _syncCommands = new SyncCommands(_git, _repoInspector, _loc);
-        _secretCommands = new SecretCommands(_git, _repoInspector);
+        _secretCommands = new SecretCommands(_git, _repoInspector, _loc);
+        _leakCommands = new LeakCommands(_git, _repoInspector, _loc);
         _mcpCommand = new McpCommand(_git, _repoInspector, _loc);
         _initCommand = new InitCommand(_git, _repoInspector, _loc);
         _importCommand = new ImportCommand(_git, _repoInspector, _loc);
+        _configCommands = new ConfigCommands(_loc);
     }
 
     /// <summary>
@@ -81,6 +85,7 @@ public sealed class CliDispatcher
                 "tui" => await LaunchTuiExplicitlyAsync(focusProject, rest, cancellationToken),
                 "doctor" => await RunDoctorAsync(cancellationToken),
                 "setup" => await RunSetupAsync(rest, cancellationToken),
+                "config" => await _configCommands.RunAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
                 "scan" => await RunScanAsync(rest, cancellationToken),
                 "project" => await RunProjectAsync(rest, cancellationToken),
                 "init" => await _initCommand.RunAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
@@ -92,6 +97,7 @@ public sealed class CliDispatcher
                 "alert" => await _syncCommands.RunAlertAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
                 "conflict" => await _syncCommands.RunConflictAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
                 "secret" => await _secretCommands.RunAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
+                "leak" => await _leakCommands.RunAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
                 "rules" => await RulesCommands.RunAsync(rest, cancellationToken, _loc),
                 "mcp" => await _mcpCommand.RunAsync(await LoadRequiredConfigAsync(cancellationToken), cancellationToken),
                 _ => PrintUnknownCommand(commandArgs[0]),
@@ -229,6 +235,7 @@ public sealed class CliDispatcher
         Console.WriteLine();
         Console.WriteLine(_loc.GetString("cli.usage.commands"));
         Console.WriteLine(_loc.GetString("cli.usage.setup"));
+        Console.WriteLine(_loc.GetString("cli.usage.config"));
         Console.WriteLine(_loc.GetString("cli.usage.doctor"));
         Console.WriteLine(_loc.GetString("cli.usage.scan"));
         Console.WriteLine(_loc.GetString("cli.usage.project.add"));
@@ -243,6 +250,7 @@ public sealed class CliDispatcher
         Console.WriteLine(_loc.GetString("cli.usage.alert"));
         Console.WriteLine(_loc.GetString("cli.usage.conflict"));
         Console.WriteLine(_loc.GetString("cli.usage.secret"));
+        Console.WriteLine(_loc.GetString("cli.usage.leak"));
         Console.WriteLine(_loc.GetString("cli.usage.rules"));
         Console.WriteLine(_loc.GetString("cli.usage.mcp"));
         Console.WriteLine(_loc.GetString("cli.usage.version"));
@@ -327,7 +335,7 @@ public sealed class CliDispatcher
         Console.WriteLine(loc.Format("doctor.devroot", config.DevRoot, devRootState));
         Console.WriteLine(loc.Format("doctor.vault", config.VaultPath, bareRepoState));
 
-        KeyStoreStatus keyStatus = new CrossPlatformKeyStore(config.VaultPath).GetStatus();
+        KeyStoreStatus keyStatus = new CrossPlatformKeyStore(config.VaultPath, localization: loc).GetStatus();
         string keyState = keyStatus.IsAvailable ? loc.GetString("doctor.state.ok") : loc.GetString("doctor.state.warn");
         Console.WriteLine(loc.Format("doctor.keystore", keyState, keyStatus.BackendName, keyStatus.SecurityNote));
         return false;

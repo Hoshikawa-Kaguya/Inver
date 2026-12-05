@@ -51,7 +51,7 @@ public sealed class SyncCommands
     /// <returns>退出码。</returns>
     public async Task<int> RunPullAsync(LocalConfig config, string[] args, CancellationToken cancellationToken)
     {
-        bool skipCodePull = false;
+        bool skipCodePull = !config.Sync.AutoPullCode;
         string? target = null;
 
         foreach (string arg in args)
@@ -108,7 +108,11 @@ public sealed class SyncCommands
     /// <returns>退出码。</returns>
     public async Task<int> RunPushAsync(LocalConfig config, string[] args, CancellationToken cancellationToken)
     {
-        PushOptions options = new();
+        PushOptions options = new()
+        {
+            PushCodeRepo = config.Sync.AssistedRepoPush == AssistedRepoPushPolicy.Auto,
+            IgnoreStaleEvidence = config.Sync.StaleEvidence == StaleEvidencePolicy.Ignore,
+        };
         string? target = null;
 
         for (int index = 0; index < args.Length; index++)
@@ -177,7 +181,18 @@ public sealed class SyncCommands
     /// <returns>退出码。</returns>
     public async Task<int> RunSyncAsync(LocalConfig config, string[] args, CancellationToken cancellationToken)
     {
-        SyncOptions options = new();
+        SyncOptions options = new()
+        {
+            Push = new PushOptions
+            {
+                PushCodeRepo = config.Sync.AssistedRepoPush == AssistedRepoPushPolicy.Auto,
+                IgnoreStaleEvidence = config.Sync.StaleEvidence == StaleEvidencePolicy.Ignore,
+            },
+            Pull = new PullOptions
+            {
+                SkipCodePull = !config.Sync.AutoPullCode,
+            },
+        };
         string? target = null;
 
         foreach (string arg in args)
@@ -454,8 +469,8 @@ public sealed class SyncCommands
         VaultRepository vault = new(config, _git, _repoInspector, _loc);
         await vault.InitializeVaultAsync(cancellationToken);
 
-        CrossPlatformKeyStore keyStore = new(config.VaultPath);
-        ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore);
+        CrossPlatformKeyStore keyStore = new(config.VaultPath, localization: _loc);
+        ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, _loc);
         SecretLeakScanner leakScanner = new();
 
         SyncEngine engine = new(config, _git, vault, _repoInspector, leakScanner, secretHook, _loc);

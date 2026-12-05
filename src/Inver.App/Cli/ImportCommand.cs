@@ -5,6 +5,7 @@ using Inver.Core.Domain;
 using Inver.Core.Import;
 using Inver.Core.Localization;
 using Inver.Core.Paths;
+using Inver.Core.Security;
 using Inver.Git;
 using Inver.Security;
 
@@ -68,12 +69,41 @@ public sealed class ImportCommand
             return EXIT_USAGE;
         }
 
+        VaultRepository vault = new(config, _git, _repoInspector, _loc);
+        await vault.InitializeVaultAsync(cancellationToken);
+
+        VaultRegistry registry = await vault.LoadRegistryAsync(cancellationToken);
+        ManagedProjectEntry? existingProject = registry.FindById(options.Target)
+            ?? registry.FindByRelativePath(RelativePathNormalizer.ToRelativePath(config.DevRoot, options.Target));
+
+        IReadOnlyList<LeakExemptionEntry>? existingExemptions = null;
+        IReadOnlySet<string>? localSkips = null;
+        IReadOnlyList<string>? knownSecrets = null;
+        if (existingProject is not null)
+        {
+            string existingWorktree = vault.Paths.GetProjectWorktreePath(existingProject.Id);
+            if (Directory.Exists(existingWorktree))
+            {
+                ProjectManifest? existingManifest = await ContextSpaceLayout.LoadManifestAsync(existingWorktree, cancellationToken);
+                existingExemptions = existingManifest?.LeakExemptions;
+                CrossPlatformKeyStore keyStore = new(config.VaultPath, localization: _loc);
+                ProjectSecretManager secretManager = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, _loc);
+                knownSecrets = await secretManager.LoadKnownPlaintextValuesAsync(existingWorktree, cancellationToken);
+            }
+
+            LocalOnlySkipStore skipStore = new(vault.Paths.VaultRoot);
+            localSkips = await skipStore.GetSkippedImportSourcePathsAsync(existingProject.Id, cancellationToken);
+        }
+
         SecretLeakScanner leakScanner = new();
         ImportPlan plan = await ExternalContextImporter.PreviewAsync(
             options.SourceDirectory,
             config.Limits,
             leakScanner,
             _loc,
+            existingExemptions,
+            localSkips,
+            knownSecrets,
             cancellationToken);
 
         PrintPreview(plan);
@@ -96,12 +126,7 @@ public sealed class ImportCommand
             }
         }
 
-        VaultRepository vault = new(config, _git, _repoInspector, _loc);
-        await vault.InitializeVaultAsync(cancellationToken);
-
-        VaultRegistry registry = await vault.LoadRegistryAsync(cancellationToken);
-        ManagedProjectEntry project = registry.FindById(options.Target)
-            ?? registry.FindByRelativePath(RelativePathNormalizer.ToRelativePath(config.DevRoot, options.Target))
+        ManagedProjectEntry project = existingProject
             ?? await vault.RegisterProjectAsync(options.Target, cancellationToken: cancellationToken);
 
         string worktreePath;
@@ -178,14 +203,28 @@ public sealed class ImportCommand
             plan.CountByCategory(ImportCategory.Scratch),
             plan.CountByCategory(ImportCategory.SecretCandidate)));
 
-        List<ImportFileItem> secretCandidates = [.. plan.Items.Where(i => i.Category == ImportCategory.SecretCandidate)];
+        List<ImportFileItem> secretCandidates =
+        [
+            .. plan.Items.Where(i => i.Category == ImportCategory.SecretCandidate && !i.IsPreSkippedLocalOnly),
+        ];
+        int localSkipCount = plan.Items.Count(i => i.Category == ImportCategory.SecretCandidate && i.IsPreSkippedLocalOnly);
+
         if (secretCandidates.Count > 0)
         {
             Console.WriteLine(_loc.Format("import.preview.secret_warning", secretCandidates.Count));
             foreach (ImportFileItem candidate in secretCandidates)
             {
                 Console.WriteLine($"    - {candidate.SourceRelativePath} ({candidate.Reason})");
+                foreach (SecretLeakFinding finding in candidate.LeakFindings)
+                {
+                    Console.WriteLine($"        L{finding.LineNumber} [{finding.RuleName}] -> {finding.MaskedPreview}");
+                }
             }
+        }
+
+        if (localSkipCount > 0)
+        {
+            Console.WriteLine(_loc.Format("import.preview.local_skip_summary", localSkipCount));
         }
     }
 

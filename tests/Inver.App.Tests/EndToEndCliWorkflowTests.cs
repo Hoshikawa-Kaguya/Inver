@@ -76,6 +76,16 @@ public sealed class EndToEndCliWorkflowTests : IDisposable
             Assert.Equal("aligned", statusArr[0]!["health"]!.GetValue<string>());
             Assert.Contains("aligned", statusArr[0]!["summary"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
 
+            // 3.5 验证独立 `inver config`、`inver secret status` 与 `inver leak list` CLI 命令。
+            Assert.Equal(0, await cli.ExecuteAsync(["config", "set", "sync.assistedRepoPush", "auto"]));
+            (int cfgCode, string cfgOut) = await CaptureStdoutAsync(() =>
+                cli.ExecuteAsync(["config", "get", "sync.assistedRepoPush"]));
+            Assert.Equal(0, cfgCode);
+            Assert.Equal("auto", cfgOut.Trim());
+            Assert.Equal(0, await cli.ExecuteAsync(["config", "reset", "sync.assistedRepoPush"]));
+            Assert.Equal(0, await cli.ExecuteAsync(["secret", "status", "Projects/AppDemo"]));
+            Assert.Equal(0, await cli.ExecuteAsync(["leak", "list", "Projects/AppDemo"]));
+
             // 4. 模拟断网（移除远端裸仓目录）：所有本地只读命令必须离线正常运行不崩溃！
             ForceDeleteDirectory(remoteVaultBare);
             Assert.Equal(0, await cli.ExecuteAsync(["status", "Projects/AppDemo"]));

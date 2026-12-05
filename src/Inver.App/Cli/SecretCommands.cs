@@ -3,13 +3,15 @@ using System.Text;
 using Inver.Core.Concurrency;
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
+using Inver.Core.Localization;
+using Inver.Core.Security;
 using Inver.Git;
 using Inver.Security;
 
 namespace Inver.App.Cli;
 
 /// <summary>
-/// 加密凭据（Sealed Secret）CLI 子命令处理器。
+/// 加密凭据（Sealed Secret）CLI 子命令处理器（支持 <c>status</c>/<c>init</c>/<c>unlock</c>/<c>passwd</c>/<c>list</c>/<c>add</c>/<c>rm</c>/<c>materialize</c>）。
 /// </summary>
 public sealed class SecretCommands
 {
@@ -19,19 +21,25 @@ public sealed class SecretCommands
 
     private readonly GitCommandRunner _git;
     private readonly RepoInspector _repoInspector;
+    private readonly ILocalizationService _loc;
 
     /// <summary>
     /// 初始化凭据子命令处理器。
     /// </summary>
     /// <param name="git">Git 命令执行器。</param>
     /// <param name="repoInspector">代码仓探测器。</param>
-    public SecretCommands(GitCommandRunner git, RepoInspector repoInspector)
+    /// <param name="localization">可选语言服务。</param>
+    public SecretCommands(
+        GitCommandRunner git,
+        RepoInspector repoInspector,
+        ILocalizationService? localization = null)
     {
         ArgumentNullException.ThrowIfNull(git);
         ArgumentNullException.ThrowIfNull(repoInspector);
 
         _git = git;
         _repoInspector = repoInspector;
+        _loc = localization ?? LocalizationService.Default;
     }
 
     /// <summary>
@@ -52,53 +60,100 @@ public sealed class SecretCommands
         string sub = args[0].Trim().ToLowerInvariant();
         string[] rest = args.Length > 1 ? args[1..] : [];
 
-        VaultRepository vault = new(config, _git, _repoInspector);
+        VaultRepository vault = new(config, _git, _repoInspector, _loc);
         await vault.InitializeVaultAsync(cancellationToken);
-        CrossPlatformKeyStore keyStore = new(config.VaultPath);
+        CrossPlatformKeyStore keyStore = new(config.VaultPath, localization: _loc);
 
         return sub switch
         {
+            "status" => await RunStatusAsync(vault, keyStore, rest, cancellationToken),
             "init" => await RunInitEncryptionAsync(vault, keyStore, rest, cancellationToken),
             "unlock" => await RunUnlockAsync(vault, keyStore, rest, cancellationToken),
             "passwd" => await RunRotatePassphraseAsync(vault, keyStore, rest, cancellationToken),
-            "list" => await RunListAsync(vault, rest, cancellationToken),
+            "list" or "ls" => await RunListAsync(vault, rest, cancellationToken),
             "add" => await RunAddAsync(vault, keyStore, rest, cancellationToken),
-            "rm" => await RunRemoveAsync(vault, rest, cancellationToken),
+            "rm" or "remove" => await RunRemoveAsync(vault, rest, cancellationToken),
+            "materialize" or "decrypt" => await RunMaterializeAsync(vault, keyStore, rest, cancellationToken),
+            "--help" or "-h" or "help" => PrintUsageAndReturnOk(),
             _ => PrintUnknownSecretSubcommand(sub),
         };
     }
 
-    private static int PrintUnknownSecretSubcommand(string sub)
+    private int PrintUsageAndReturnOk()
     {
-        Console.Error.WriteLine($"[Inver] 未知 secret 子命令: {sub}");
+        PrintSecretUsage();
+        return EXIT_OK;
+    }
+
+    private int PrintUnknownSecretSubcommand(string sub)
+    {
+        Console.Error.WriteLine(_loc.Format("secret.cli.unknown_sub", sub));
         PrintSecretUsage();
         return EXIT_USAGE;
     }
 
-    private static void PrintSecretUsage()
+    private void PrintSecretUsage()
     {
-        Console.WriteLine("用法: inver secret <subcommand> [options]");
-        Console.WriteLine("  init [--passphrase <pwd>]                               为基准库启用 E2EE 凭据加密并生成应急恢复密钥");
-        Console.WriteLine("  unlock [--passphrase <pwd> | --recovery <key>]          在本机解锁主密钥并托管至系统密钥链");
-        Console.WriteLine("  passwd [--new-passphrase <pwd>]                         轮换主口令（仅重加密 VDK，不改历史密文）");
-        Console.WriteLine("  list <project>                                          列出受管工程的凭据索引与本地路径（不输出明文）");
-        Console.WriteLine("  add <project> <name> (--file <path> | --value <text>)   加密并添加/更新单份工程凭据");
-        Console.WriteLine("  rm <project> <name>                                     移除指定凭据的密文与本机明文");
+        Console.WriteLine(_loc.GetString("secret.cli.usage"));
     }
 
-    private static async Task<int> RunInitEncryptionAsync(
+    private async Task<int> RunStatusAsync(
+        VaultRepository vault,
+        CrossPlatformKeyStore keyStore,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        VaultMeta meta = await vault.LoadVaultMetaAsync(cancellationToken);
+        KeyStoreStatus storeStatus = keyStore.GetStatus();
+        ProjectSecretManager manager = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, _loc);
+
+        bool unlocked = false;
+        if (meta.EncryptionEnabled)
+        {
+            byte[]? vdk = await manager.TryResolveUnlockedVdkAsync(meta, cancellationToken);
+            if (vdk is not null)
+            {
+                unlocked = true;
+                CryptographicOperations.ZeroMemory(vdk);
+            }
+        }
+
+        string encLabel = meta.EncryptionEnabled
+            ? _loc.GetString("secret.state.enabled")
+            : _loc.GetString("secret.state.disabled");
+        string lockLabel = !meta.EncryptionEnabled
+            ? _loc.GetString("secret.state.not_applicable")
+            : (unlocked ? _loc.GetString("secret.state.unlocked") : _loc.GetString("secret.state.locked"));
+
+        Console.WriteLine(_loc.GetString("secret.cli.status_header"));
+        Console.WriteLine(_loc.Format("secret.cli.status_backend", storeStatus.BackendName, storeStatus.SecurityNote));
+        Console.WriteLine(_loc.Format("secret.cli.status_vault", encLabel, lockLabel));
+
+        if (args.Length >= 1)
+        {
+            ManagedProjectEntry project = await vault.ResolveRegisteredProjectAsync(args[0], cancellationToken);
+            string wt = vault.Paths.GetProjectWorktreePath(project.Id);
+            IReadOnlyList<SecretDescriptor> list = ProjectSecretManager.ListSecrets(wt);
+            int materializedCount = list.Count(item => item.IsMaterializedLocally);
+            Console.WriteLine(_loc.Format("secret.cli.status_project", project.RelPath, list.Count, materializedCount));
+        }
+
+        return EXIT_OK;
+    }
+
+    private async Task<int> RunInitEncryptionAsync(
         VaultRepository vault,
         CrossPlatformKeyStore keyStore,
         string[] args,
         CancellationToken cancellationToken)
     {
         string? passphrase = ReadOptionValue(args, "--passphrase");
-        passphrase ??= ReadPassphraseFromConsole("请输入新的基准库主口令");
+        passphrase ??= ReadPassphraseFromConsole(_loc.GetString("secret.cli.prompt_new_passphrase"));
 
         VaultMeta currentMeta = await vault.LoadVaultMetaAsync(cancellationToken);
         if (currentMeta.EncryptionEnabled)
         {
-            throw new InvalidOperationException("当前基准库已启用加密；如需修改口令请使用 `inver secret passwd`。");
+            throw new InvalidOperationException(_loc.GetString("secret.cli.already_enabled"));
         }
 
         VaultKeyCreationResult created = VaultKeyService.InitializeEncryption(currentMeta, passphrase);
@@ -107,15 +162,15 @@ public sealed class SecretCommands
             await keyStore.SaveVdkAsync(created.UpdatedMeta.VaultId, created.RawVdk, cancellationToken);
             await vault.SaveVaultMetaAsync(
                 created.UpdatedMeta,
-                "inver: 启用基准库 E2EE 凭据加密",
+                "inver: enable Vault E2EE secret encryption",
                 pushMetaIfSynced: true,
                 cancellationToken: cancellationToken);
 
             KeyStoreStatus storeStatus = keyStore.GetStatus();
-            Console.WriteLine("[Inver] 基准库 E2EE 凭据加密已启用:");
-            Console.WriteLine($"  密钥托管后端 : {storeStatus.BackendName}");
-            Console.WriteLine($"  应急恢复密钥 : {created.RecoveryKey}");
-            Console.WriteLine("  请妥善离线备份上方应急恢复密钥（仅展示这一次，用于遗忘主口令时恢复）。");
+            Console.WriteLine(_loc.GetString("secret.cli.init_done"));
+            Console.WriteLine(_loc.Format("secret.cli.init_backend", storeStatus.BackendName));
+            Console.WriteLine(_loc.Format("secret.cli.init_recovery", created.RecoveryKey));
+            Console.WriteLine(_loc.GetString("secret.cli.init_recovery_warning"));
             return EXIT_OK;
         }
         finally
@@ -124,7 +179,7 @@ public sealed class SecretCommands
         }
     }
 
-    private static async Task<int> RunUnlockAsync(
+    private async Task<int> RunUnlockAsync(
         VaultRepository vault,
         CrossPlatformKeyStore keyStore,
         string[] args,
@@ -133,7 +188,7 @@ public sealed class SecretCommands
         VaultMeta meta = await vault.LoadVaultMetaAsync(cancellationToken);
         if (!meta.EncryptionEnabled)
         {
-            Console.WriteLine("[Inver] 当前基准库尚未启用凭据加密。");
+            Console.WriteLine(_loc.GetString("secret.cli.not_enabled"));
             return EXIT_OK;
         }
 
@@ -148,7 +203,7 @@ public sealed class SecretCommands
         else
         {
             passphrase ??= Environment.GetEnvironmentVariable(CrossPlatformKeyStore.PASSPHRASE_ENV_VAR);
-            passphrase ??= ReadPassphraseFromConsole("请输入基准库主口令");
+            passphrase ??= ReadPassphraseFromConsole(_loc.GetString("secret.cli.prompt_passphrase"));
             vdk = VaultKeyService.UnlockWithPassphrase(meta, passphrase);
         }
 
@@ -156,7 +211,7 @@ public sealed class SecretCommands
         {
             await keyStore.SaveVdkAsync(meta.VaultId, vdk, cancellationToken);
             KeyStoreStatus status = keyStore.GetStatus();
-            Console.WriteLine($"[Inver] 主密钥已解锁并托管至: {status.BackendName}");
+            Console.WriteLine(_loc.Format("secret.cli.unlock_done", status.BackendName));
             return EXIT_OK;
         }
         finally
@@ -165,32 +220,32 @@ public sealed class SecretCommands
         }
     }
 
-    private static async Task<int> RunRotatePassphraseAsync(
+    private async Task<int> RunRotatePassphraseAsync(
         VaultRepository vault,
         CrossPlatformKeyStore keyStore,
         string[] args,
         CancellationToken cancellationToken)
     {
         VaultMeta meta = await vault.LoadVaultMetaAsync(cancellationToken);
-        ProjectSecretManager manager = new(ct => vault.LoadVaultMetaAsync(ct), keyStore);
+        ProjectSecretManager manager = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, _loc);
         byte[]? vdk = await manager.TryResolveUnlockedVdkAsync(meta, cancellationToken);
         if (vdk is null)
         {
-            throw new InvalidOperationException("本机尚未解锁主密钥，请先运行 `inver secret unlock`。");
+            throw new InvalidOperationException(_loc.GetString("secret.cli.unlock_required"));
         }
 
         string? newPassphrase = ReadOptionValue(args, "--new-passphrase")
-            ?? ReadPassphraseFromConsole("请输入新的主口令");
+            ?? ReadPassphraseFromConsole(_loc.GetString("secret.cli.prompt_rotate_passphrase"));
 
         try
         {
             VaultMeta rotated = VaultKeyService.RotatePassphrase(meta, vdk, newPassphrase);
             await vault.SaveVaultMetaAsync(
                 rotated,
-                "inver: 轮换基准库主口令",
+                "inver: rotate Vault master passphrase",
                 pushMetaIfSynced: true,
                 cancellationToken: cancellationToken);
-            Console.WriteLine("[Inver] 主口令已更新（所有历史凭据密文无需重写）。");
+            Console.WriteLine(_loc.GetString("secret.cli.passwd_done"));
             return EXIT_OK;
         }
         finally
@@ -199,14 +254,14 @@ public sealed class SecretCommands
         }
     }
 
-    private static async Task<int> RunListAsync(
+    private async Task<int> RunListAsync(
         VaultRepository vault,
         string[] args,
         CancellationToken cancellationToken)
     {
         if (args.Length < 1)
         {
-            Console.Error.WriteLine("用法: inver secret list <project>");
+            Console.Error.WriteLine(_loc.GetString("secret.cli.list_usage"));
             return EXIT_USAGE;
         }
 
@@ -216,21 +271,23 @@ public sealed class SecretCommands
 
         if (list.Count == 0)
         {
-            Console.WriteLine($"工程 {project.RelPath} 尚无登记的加密凭据。");
+            Console.WriteLine(_loc.Format("secret.cli.list_empty", project.RelPath));
             return EXIT_OK;
         }
 
-        Console.WriteLine($"工程 {project.RelPath} 共登记 {list.Count} 份加密凭据（仅展示索引，不显示明文）:");
+        Console.WriteLine(_loc.Format("secret.cli.list_header", project.RelPath, list.Count));
         foreach (SecretDescriptor item in list)
         {
-            string localState = item.IsMaterializedLocally ? "已解密" : "未解密";
+            string localState = item.IsMaterializedLocally
+                ? _loc.GetString("secret.state.materialized")
+                : _loc.GetString("secret.state.not_materialized");
             Console.WriteLine($"  - {item.Name} ({item.CipherSizeBytes} B, {localState}) -> {item.LocalPlaintextPath}");
         }
 
         return EXIT_OK;
     }
 
-    private static async Task<int> RunAddAsync(
+    private async Task<int> RunAddAsync(
         VaultRepository vault,
         CrossPlatformKeyStore keyStore,
         string[] args,
@@ -238,7 +295,7 @@ public sealed class SecretCommands
     {
         if (args.Length < 2)
         {
-            Console.Error.WriteLine("用法: inver secret add <project> <name> (--file <path> | --value <text>)");
+            Console.Error.WriteLine(_loc.GetString("secret.cli.add_usage"));
             return EXIT_USAGE;
         }
 
@@ -249,22 +306,28 @@ public sealed class SecretCommands
 
         if (string.IsNullOrWhiteSpace(filePath) && inlineValue is null)
         {
-            throw new ArgumentException("必须指定 --file <路径> 或 --value <明文值>。");
+            throw new ArgumentException(_loc.GetString("secret.cli.add_missing_source"));
         }
 
         ManagedProjectEntry project = await vault.ResolveRegisteredProjectAsync(projectTarget, cancellationToken);
         string worktreePath = await vault.EnsureProjectWorktreeAsync(project, cancellationToken);
 
         VaultMeta meta = await vault.LoadVaultMetaAsync(cancellationToken);
-        ProjectSecretManager manager = new(ct => vault.LoadVaultMetaAsync(ct), keyStore);
+        ProjectSecretManager manager = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, _loc);
         byte[]? vdk = await manager.TryResolveUnlockedVdkAsync(meta, cancellationToken);
         if (vdk is null)
         {
-            throw new InvalidOperationException("基准库未启用加密或本机尚未解锁主密钥（请先执行 `inver secret init` 或 `inver secret unlock`）。");
+            throw new InvalidOperationException(_loc.GetString("secret.cli.init_or_unlock_required"));
         }
 
-        byte[] plaintext = !string.IsNullOrWhiteSpace(filePath)
-            ? await File.ReadAllBytesAsync(filePath, cancellationToken)
+        bool isFromFile = !string.IsNullOrWhiteSpace(filePath);
+        if (isFromFile)
+        {
+            Console.WriteLine(_loc.Format("secret.cli.add_whole_file_notice", Path.GetFullPath(filePath!))); // SAFE: isFromFile 已确保非空。
+        }
+
+        byte[] plaintext = isFromFile
+            ? await File.ReadAllBytesAsync(filePath!, cancellationToken) // SAFE: isFromFile 已确保非空。
             : Encoding.UTF8.GetBytes(inlineValue!); // SAFE: 上方已排除 filePath 与 inlineValue 同时为空。
 
         try
@@ -281,10 +344,10 @@ public sealed class SecretCommands
                 plaintext,
                 vdk,
                 cancellationToken);
-            Console.WriteLine($"[Inver] 已加密保存凭据: {descriptor.Name}");
-            Console.WriteLine($"  入库密文 : {descriptor.CipherRelativePath}");
-            Console.WriteLine($"  本机路径 : {descriptor.LocalPlaintextPath}");
-            Console.WriteLine("提示: 请在确认无误后执行 `inver push` 将密文同步至基准远端。");
+            Console.WriteLine(_loc.Format("secret.cli.add_done", descriptor.Name));
+            Console.WriteLine(_loc.Format("secret.cli.add_cipher_path", descriptor.CipherRelativePath));
+            Console.WriteLine(_loc.Format("secret.cli.add_plain_path", descriptor.LocalPlaintextPath));
+            Console.WriteLine(_loc.GetString("secret.cli.add_push_hint"));
             return EXIT_OK;
         }
         finally
@@ -294,14 +357,14 @@ public sealed class SecretCommands
         }
     }
 
-    private static async Task<int> RunRemoveAsync(
+    private async Task<int> RunRemoveAsync(
         VaultRepository vault,
         string[] args,
         CancellationToken cancellationToken)
     {
         if (args.Length < 2)
         {
-            Console.Error.WriteLine("用法: inver secret rm <project> <name>");
+            Console.Error.WriteLine(_loc.GetString("secret.cli.rm_usage"));
             return EXIT_USAGE;
         }
 
@@ -315,10 +378,64 @@ public sealed class SecretCommands
         {
             removed = ProjectSecretManager.Remove(worktreePath, args[1]);
         }
+
         Console.WriteLine(removed
-            ? $"[Inver] 已移除凭据 {args[1]} 的密文与本机副本。"
-            : $"[Inver] 未找到凭据: {args[1]}");
+            ? _loc.Format("secret.cli.rm_done", args[1])
+            : _loc.Format("secret.cli.rm_not_found", args[1]));
         return removed ? EXIT_OK : EXIT_ERROR;
+    }
+
+    private async Task<int> RunMaterializeAsync(
+        VaultRepository vault,
+        CrossPlatformKeyStore keyStore,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        ProjectSecretManager manager = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, _loc);
+        List<ManagedProjectEntry> targets = [];
+
+        if (args.Length >= 1)
+        {
+            targets.Add(await vault.ResolveRegisteredProjectAsync(args[0], cancellationToken));
+        }
+        else
+        {
+            VaultRegistry registry = await vault.LoadRegistryAsync(cancellationToken);
+            targets.AddRange(registry.Projects.Where(p => !p.Archived && p.Initialized));
+        }
+
+        if (targets.Count == 0)
+        {
+            Console.WriteLine(_loc.GetString("secret.cli.materialize_no_projects"));
+            return EXIT_OK;
+        }
+
+        bool anyLocked = false;
+        foreach (ManagedProjectEntry project in targets)
+        {
+            string worktreePath = vault.Paths.GetProjectWorktreePath(project.Id);
+            if (!Directory.Exists(worktreePath))
+            {
+                continue;
+            }
+
+            SecretSyncHookResult hookResult = await manager.MaterializeSecretsAsync(worktreePath, project.Id, cancellationToken);
+            if (hookResult.Locked)
+            {
+                anyLocked = true;
+                Console.Error.WriteLine($"[{project.RelPath}] {hookResult.Message}");
+            }
+            else if (hookResult.Executed)
+            {
+                Console.WriteLine($"[{project.RelPath}] {hookResult.Message}");
+            }
+            else
+            {
+                Console.WriteLine(_loc.Format("secret.cli.materialize_none", project.RelPath));
+            }
+        }
+
+        return anyLocked ? EXIT_ERROR : EXIT_OK;
     }
 
     private static string? ReadOptionValue(string[] args, string optionName)
@@ -334,14 +451,14 @@ public sealed class SecretCommands
         return null;
     }
 
-    private static string ReadPassphraseFromConsole(string prompt)
+    private string ReadPassphraseFromConsole(string prompt)
     {
         if (Console.IsInputRedirected)
         {
             string? piped = Console.ReadLine();
             if (string.IsNullOrEmpty(piped))
             {
-                throw new InvalidOperationException("非交互模式下请通过 --passphrase 或 INVER_PASSPHRASE 提供主口令。");
+                throw new InvalidOperationException(_loc.GetString("secret.cli.noninteractive_passphrase_required"));
             }
 
             return piped;

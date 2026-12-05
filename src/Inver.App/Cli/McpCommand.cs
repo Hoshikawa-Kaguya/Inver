@@ -49,8 +49,8 @@ public sealed class McpCommand
         VaultRepository vault = new(config, _git, _repoInspector, _localization);
         await vault.InitializeVaultAsync(cancellationToken);
 
-        CrossPlatformKeyStore keyStore = new(config.VaultPath);
-        ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore);
+        CrossPlatformKeyStore keyStore = new(config.VaultPath, localization: _localization);
+        ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, _localization);
         SecretLeakScanner leakScanner = new();
         TuiIpcCoordinator tuiCoordinator = new(config.VaultPath);
         string executablePath = CliDispatcher.ResolveCurrentExecutable();
