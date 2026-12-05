@@ -185,6 +185,18 @@ public sealed class InverTuiHost
             Height = Dim.Fill(2),
         };
 
+        // 将主窗口快捷键与状态栏动作统一推迟至当轮主循环定时器阶段执行，
+        // 避免模态弹窗在 AnsiResponseParser 持锁解析键盘/鼠标事件栈内重入，同时防止快速连击叠加弹窗。
+        Action Defer(Action action) => () => app.AddTimeout(TimeSpan.Zero, () =>
+        {
+            if (ReferenceEquals(app.TopRunnable, window))
+            {
+                action();
+            }
+
+            return false;
+        });
+
 #pragma warning disable CS0618
         // 使用自动换行只读 TextView 替代单行 ListView，确保长路径、状态摘要与报错信息绝不横向截断。
         TextView detailView = new()
@@ -192,12 +204,27 @@ public sealed class InverTuiHost
             X = 0,
             Y = 0,
             Width = Dim.Fill(),
-            Height = Dim.Fill(ACTIVITY_LOG_HEIGHT),
+            Height = Dim.Fill(ACTIVITY_LOG_HEIGHT + 2),
             ReadOnly = true,
             Multiline = true,
             WordWrap = true,
             ViewportSettings = ViewportSettingsFlags.HasVerticalScrollBar,
             Text = _loc.GetString("tui.status.loading"),
+        };
+
+        Button openContextButton = new()
+        {
+            X = 0,
+            Y = Pos.AnchorEnd(ACTIVITY_LOG_HEIGHT + 2),
+            Text = _loc.GetString("tui.detail.btn.open_context"),
+            Enabled = false,
+            ShadowStyle = ShadowStyles.None,
+            HotKeySpecifier = (Rune)0xffff,
+        };
+        openContextButton.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            Defer(TriggerOpenContextDirectory)();
         };
 
         TextView activityView = new()
@@ -213,19 +240,7 @@ public sealed class InverTuiHost
         };
 #pragma warning restore CS0618
 
-        detailFrame.Add(detailView, activityView);
-
-        // 将主窗口快捷键与状态栏动作统一推迟至当轮主循环定时器阶段执行，
-        // 避免模态弹窗在 AnsiResponseParser 持锁解析键盘/鼠标事件栈内重入，同时防止快速连击叠加弹窗。
-        Action Defer(Action action) => () => app.AddTimeout(TimeSpan.Zero, () =>
-        {
-            if (ReferenceEquals(app.TopRunnable, window))
-            {
-                action();
-            }
-
-            return false;
-        });
+        detailFrame.Add(detailView, openContextButton, activityView);
 
         StatusBar statusBar = BuildStatusBar(app, window);
 
@@ -244,6 +259,7 @@ public sealed class InverTuiHost
             [KeyCode.K] = Defer(TriggerSecrets),
             [KeyCode.R] = Defer(TriggerRules),
             [KeyCode.O] = Defer(TriggerConfig),
+            [KeyCode.F] = Defer(TriggerOpenContextDirectory),
             [KeyCode.F5] = Defer(() => TriggerRefresh(null, fetchRemotes: true)),
             [KeyCode.Q] = Defer(() => app.RequestStop(window)),
         };
@@ -259,6 +275,7 @@ public sealed class InverTuiHost
             DetailFrame = detailFrame,
             ProjectListView = projectListView,
             DetailView = detailView,
+            OpenContextButton = openContextButton,
             ActivityView = activityView,
             StatusBar = statusBar,
         };
@@ -454,6 +471,7 @@ public sealed class InverTuiHost
 
         int selected = _views.ProjectListView.SelectedItem ?? -1;
         string text;
+        bool canOpenContext = false;
         if (selected < 0 || (_statuses.Count == 0 && _unregisteredRepos.Count == 0))
         {
             text = _loc.GetString("tui.detail.empty");
@@ -470,10 +488,44 @@ public sealed class InverTuiHost
             FourWayStatus status = _statuses[selected];
             int secretCount = CountProjectSecrets(status.WorktreePath);
             text = TuiDashboardFormatter.BuildProjectDetailText(status, _keyStoreStatus, secretCount, _loc);
+            canOpenContext = status.Context.WorktreeExists
+                && !string.IsNullOrWhiteSpace(status.WorktreePath)
+                && Directory.Exists(status.WorktreePath);
         }
 
         _views.DetailView.Text = text;
         _views.DetailView.MoveHome();
+        _views.OpenContextButton.Enabled = canOpenContext;
+    }
+
+    private void TriggerOpenContextDirectory()
+    {
+        if (_app is null)
+        {
+            return;
+        }
+
+        FourWayStatus? selected = GetSelectedManagedStatus();
+        if (selected is null)
+        {
+            ShowSelectProjectNotice();
+            return;
+        }
+
+        (bool opened, string message) = SystemDirectoryOpener.TryOpenDirectory(selected.WorktreePath, _loc);
+        AppendActivity(message);
+        if (opened)
+        {
+            _views?.ProjectListView.SetFocus();
+        }
+        else
+        {
+            _ = MessageBox.Query(
+                _app,
+                _loc.GetString("tui.detail.btn.open_context"),
+                message,
+                _loc.GetString("tui.dialog.ok"));
+        }
     }
 
     private void TriggerConfig()
@@ -503,6 +555,7 @@ public sealed class InverTuiHost
         // 实时刷新主窗口标题、面板标题与底部快捷栏（语言或主题变更即刻生效，无需重启）。
         _views.MainWindow.Title = TuiDashboardFormatter.BuildHeaderTitle(_version, _config, _loc);
         _views.DetailFrame.Title = _loc.GetString("tui.pane.details");
+        _views.OpenContextButton.Text = _loc.GetString("tui.detail.btn.open_context");
         _views.MainWindow.Remove(_views.StatusBar);
         _views.StatusBar.Dispose();
         StatusBar refreshedBar = BuildStatusBar(_app, _views.MainWindow);
@@ -1852,6 +1905,8 @@ public sealed class InverTuiHost
 
 #pragma warning disable CS0618
         public required TextView DetailView { get; init; }
+
+        public required Button OpenContextButton { get; init; }
 
         public required TextView ActivityView { get; init; }
 #pragma warning restore CS0618

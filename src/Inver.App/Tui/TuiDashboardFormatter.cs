@@ -199,6 +199,18 @@ public static class TuiDashboardFormatter
             status.Context.BehindCount,
             contextWorktreeState));
 
+        string resolvedWorktreePath = string.IsNullOrWhiteSpace(status.WorktreePath)
+            ? "-"
+            : status.WorktreePath;
+        if (status.Context.WorktreeExists && !string.IsNullOrWhiteSpace(status.WorktreePath))
+        {
+            sb.AppendLine(loc.Format("tui.detail.context_path", resolvedWorktreePath));
+        }
+        else
+        {
+            sb.AppendLine(loc.Format("tui.detail.context_path_missing", resolvedWorktreePath));
+        }
+
         int totalEvidence = status.Context.Manifest?.Evidence.Count ?? 0;
         sb.AppendLine(loc.Format("tui.detail.evidence", totalEvidence, status.StaleEvidenceCount));
 

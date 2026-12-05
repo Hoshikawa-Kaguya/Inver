@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Inver.App.Tui;
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
@@ -104,6 +106,7 @@ public sealed class TuiDashboardFormatterTests
 
         string enDetails = TuiDashboardFormatter.BuildProjectDetailText(alertedStatus, keyStatus, 3, enLoc);
         Assert.Contains("Projects/Tool/ProcMaid", enDetails, StringComparison.Ordinal);
+        Assert.Contains(@"Context Path    : C:\vault\wt\proj-1", enDetails, StringComparison.Ordinal);
         Assert.Contains("9f8e7d6", enDetails, StringComparison.Ordinal);
         Assert.Contains("Windows Credential Manager", enDetails, StringComparison.Ordinal);
         Assert.Contains("missing anchor commit", enDetails, StringComparison.Ordinal);
@@ -115,10 +118,17 @@ public sealed class TuiDashboardFormatterTests
         alertedStatus.LocalRepo.UntrackedCount = 1;
         alertedStatus.Context.HasLocalChanges = true;
         string zhDetails = TuiDashboardFormatter.BuildProjectDetailText(alertedStatus, keyStatus, 3, zhLoc);
+        Assert.Contains(@"存放路径 : C:\vault\wt\proj-1", zhDetails, StringComparison.Ordinal);
         Assert.Contains("有未提交改动 (3)", zhDetails, StringComparison.Ordinal);
         Assert.Contains("有未提交改动)", zhDetails, StringComparison.Ordinal);
         Assert.DoesNotContain("脏=", zhDetails, StringComparison.Ordinal);
         Assert.DoesNotContain("True", zhDetails, StringComparison.Ordinal);
+
+        alertedStatus.Context.WorktreeExists = false;
+        string zhPendingPath = TuiDashboardFormatter.BuildProjectDetailText(alertedStatus, keyStatus, 0, zhLoc);
+        string enPendingPath = TuiDashboardFormatter.BuildProjectDetailText(alertedStatus, keyStatus, 0, enLoc);
+        Assert.Contains(@"存放路径 : 尚未创建 (C:\vault\wt\proj-1)", zhPendingPath, StringComparison.Ordinal);
+        Assert.Contains(@"Context Path    : Not created yet (C:\vault\wt\proj-1)", enPendingPath, StringComparison.Ordinal);
 
         (_, bool emptyAlerts) = TuiDashboardFormatter.BuildAlertBanner([], enLoc);
         Assert.False(emptyAlerts);
@@ -367,5 +377,41 @@ public sealed class TuiDashboardFormatterTests
             MatchSha256 = knownHash2,
         };
         Assert.False(Inver.Core.Security.LeakExemptionMatcher.IsExempted(futureSecret, approved));
+    }
+
+    [Fact]
+    public void SystemDirectoryOpener_BuildsCrossPlatformStartInfo_And_HandlesMissingDirectory()
+    {
+        ProcessStartInfo winInfo = SystemDirectoryOpener.BuildOpenDirectoryStartInfo(
+            @"C:\Users\Demo User\vault\worktrees\projects\demo\",
+            OSPlatform.Windows);
+        Assert.Equal("explorer.exe", winInfo.FileName);
+        Assert.False(winInfo.UseShellExecute);
+        Assert.Single(winInfo.ArgumentList);
+        Assert.Equal(@"C:\Users\Demo User\vault\worktrees\projects\demo", winInfo.ArgumentList[0]);
+
+        ProcessStartInfo winDriveRoot = SystemDirectoryOpener.BuildOpenDirectoryStartInfo(@"C:\", OSPlatform.Windows);
+        Assert.Equal(@"C:\", winDriveRoot.ArgumentList[0]);
+
+        ProcessStartInfo macInfo = SystemDirectoryOpener.BuildOpenDirectoryStartInfo(
+            "/Users/demo/inver vault/",
+            OSPlatform.OSX);
+        Assert.Equal("open", macInfo.FileName);
+        Assert.Equal("/Users/demo/inver vault", macInfo.ArgumentList[0]);
+
+        ProcessStartInfo linuxInfo = SystemDirectoryOpener.BuildOpenDirectoryStartInfo(
+            "/home/demo/inver vault/",
+            OSPlatform.Linux);
+        Assert.Equal("xdg-open", linuxInfo.FileName);
+        Assert.True(linuxInfo.RedirectStandardInput);
+        Assert.True(linuxInfo.RedirectStandardOutput);
+        Assert.True(linuxInfo.RedirectStandardError);
+        Assert.Equal("/home/demo/inver vault", linuxInfo.ArgumentList[0]);
+
+        LocalizationService zhLoc = new(LocalizationService.ZH_CN);
+        string missingDir = Path.Combine(Path.GetTempPath(), $"inver-missing-{Guid.NewGuid():N}");
+        (bool opened, string message) = SystemDirectoryOpener.TryOpenDirectory(missingDir, zhLoc);
+        Assert.False(opened);
+        Assert.Contains("尚未创建", message, StringComparison.Ordinal);
     }
 }
