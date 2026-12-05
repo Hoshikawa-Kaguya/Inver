@@ -14,7 +14,6 @@ namespace Inver.Core.Import;
 /// </summary>
 public static class ExternalContextImporter
 {
-    private const string IMPORTED_SUBDIR = "imported";
     private const int BINARY_SNIFF_BYTES = 512;
 
     private static readonly FrozenSet<string> IgnoredDirNames = new[]
@@ -36,6 +35,8 @@ public static class ExternalContextImporter
         ".DS_Store",
         "Thumbs.db",
         "desktop.ini",
+        ".gitkeep",
+        ".gitignore",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     private static readonly FrozenSet<string> StateEntryFileNames = new[]
@@ -310,7 +311,8 @@ public static class ExternalContextImporter
 
         long currentEvidenceBytes = ComputeDirectoryBytes(Path.Combine(worktreePath, ContextSpaceLayout.EVIDENCE_DIR_NAME));
         ImportExecutionResult result = new();
-        List<string> importedStateNotePaths = [];
+        List<string> entryNotePaths = [];
+        bool replacedRootStateFile = false;
         bool manifestDirty = false;
 
         foreach (ImportFileItem item in plan.Items)
@@ -391,7 +393,14 @@ public static class ExternalContextImporter
 
             if (effectiveCategory == ImportCategory.StateEntry)
             {
-                importedStateNotePaths.Add(targetRel);
+                if (string.Equals(targetRel, ContextSpaceLayout.STATE_FILE_NAME, StringComparison.OrdinalIgnoreCase))
+                {
+                    replacedRootStateFile = true;
+                }
+                else
+                {
+                    entryNotePaths.Add(targetRel);
+                }
             }
         }
 
@@ -400,13 +409,12 @@ public static class ExternalContextImporter
             await ContextSpaceLayout.SaveManifestAsync(worktreePath, manifest, cancellationToken);
         }
 
-        if (effectiveOptions.UpdateStateEntry && importedStateNotePaths.Count > 0)
+        // 若源目录本身未提供根 STATE.md，但包含 PROGRESS.md / README.md 等入口文档，则以无痕方式将入口链接补录至根 STATE.md。
+        if (effectiveOptions.UpdateStateEntry && !replacedRootStateFile && entryNotePaths.Count > 0)
         {
-            await AppendImportedEntrySummaryToStateAsync(
+            await AppendEntryLinksToStateAsync(
                 worktreePath,
-                plan,
-                importedStateNotePaths,
-                result,
+                entryNotePaths,
                 cancellationToken);
         }
 
@@ -634,10 +642,25 @@ public static class ExternalContextImporter
 
         if (!isLikelyBinary && isRootFile && StateEntryFileNames.Contains(fileName))
         {
+            // 源根目录自带 STATE.md 时直接成为目标工程最新的根 STATE.md，其他入口文档归入 notes/ 根目录。
+            string stateTarget = string.Equals(fileName, ContextSpaceLayout.STATE_FILE_NAME, StringComparison.OrdinalIgnoreCase)
+                ? ContextSpaceLayout.STATE_FILE_NAME
+                : BuildTargetPath(ContextSpaceLayout.NOTES_DIR_NAME, relPath);
             return (
                 ImportCategory.StateEntry,
-                BuildTargetPath(ContextSpaceLayout.NOTES_DIR_NAME, relPath),
+                stateTarget,
                 loc.GetString("import.reason.state_entry"));
+        }
+
+        // 源目录已显式归置于顶层 notes/ 下的纯文本文档直接保留在 notes/，避免因文件名含 plan/task 词元被移错桶。
+        if (!isLikelyBinary
+            && segments.Length >= 2
+            && string.Equals(segments[0], ContextSpaceLayout.NOTES_DIR_NAME, StringComparison.OrdinalIgnoreCase))
+        {
+            return (
+                ImportCategory.Note,
+                BuildTargetPath(ContextSpaceLayout.NOTES_DIR_NAME, relPath),
+                loc.GetString("import.reason.note"));
         }
 
         if (!isLikelyBinary && (HasMatchingDirectorySegment(segments, PlanKeywords) || FileNameMatchesKeyword(fileName, PlanKeywords)))
@@ -702,8 +725,20 @@ public static class ExternalContextImporter
         Reason = reason,
     };
 
-    private static string BuildTargetPath(string topDir, string sourceRelPath) =>
-        $"{topDir}/{IMPORTED_SUBDIR}/{sourceRelPath}";
+    private static string BuildTargetPath(string topDir, string sourceRelPath)
+    {
+        string normalized = sourceRelPath.Replace('\\', '/').TrimStart('/');
+        string redundantPrefix = $"{topDir}/";
+        // 若源路径已位于同名顶层语义目录（如 plans/...、notes/...、archive/...、evidence/...、scratch/...）下，
+        // 剥离重复前缀使其直接成为标准一级目录内容，绝不生成 imported/ 或 plans/plans/ 这类嵌套目录。
+        if (normalized.StartsWith(redundantPrefix, StringComparison.OrdinalIgnoreCase)
+            && normalized.Length > redundantPrefix.Length)
+        {
+            normalized = normalized[redundantPrefix.Length..];
+        }
+
+        return $"{topDir}/{normalized}";
+    }
 
     private static bool IsHardSecretFile(string fileName, string extension) =>
         fileName.Equals(".env", StringComparison.OrdinalIgnoreCase)
@@ -810,11 +845,9 @@ public static class ExternalContextImporter
         return total;
     }
 
-    private static async Task AppendImportedEntrySummaryToStateAsync(
+    private static async Task AppendEntryLinksToStateAsync(
         string worktreePath,
-        ImportPlan plan,
-        List<string> importedStateNotePaths,
-        ImportExecutionResult result,
+        List<string> entryNotePaths,
         CancellationToken cancellationToken)
     {
         string statePath = Path.Combine(worktreePath, ContextSpaceLayout.STATE_FILE_NAME);
@@ -822,19 +855,35 @@ public static class ExternalContextImporter
             ? await File.ReadAllTextAsync(statePath, InverFileStore.Utf8NoBom, cancellationToken)
             : string.Empty;
 
+        List<string> missingLinks = [];
+        foreach (string notePath in entryNotePaths)
+        {
+            string linkToken = $"`{notePath}`";
+            if (!existing.Contains(linkToken, StringComparison.OrdinalIgnoreCase))
+            {
+                missingLinks.Add(notePath);
+            }
+        }
+
+        if (missingLinks.Count == 0)
+        {
+            return;
+        }
+
         StringBuilder sb = new(existing.TrimEnd());
         if (sb.Length > 0)
         {
             sb.Append("\n\n");
         }
 
-        sb.Append("## Imported Context Index\n\n");
-        sb.Append(
-            CultureInfo.InvariantCulture,
-            $"- Source: `{Path.GetFileName(plan.SourceDirectory)}` ({result.ImportedTrackedFiles.Count} tracked, {result.ImportedScratchFiles.Count} scratch, {result.SkippedSecretCandidates.Count} secret candidates skipped)\n");
-        foreach (string notePath in importedStateNotePaths)
+        if (!existing.Contains("## Entry Documents", StringComparison.OrdinalIgnoreCase))
         {
-            sb.Append(CultureInfo.InvariantCulture, $"- Entry doc: `{notePath}`\n");
+            sb.Append("## Entry Documents\n\n");
+        }
+
+        foreach (string notePath in missingLinks)
+        {
+            sb.Append(CultureInfo.InvariantCulture, $"- `{notePath}`\n");
         }
 
         await File.WriteAllTextAsync(statePath, sb.ToString(), InverFileStore.Utf8NoBom, cancellationToken);

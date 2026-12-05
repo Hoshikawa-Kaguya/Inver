@@ -150,11 +150,11 @@ public sealed class AgentOrchestrationTests : IDisposable
 
         ImportExecutionResult importResult = new()
         {
-            ImportedTrackedFiles = ["plans/imported/p1.md"],
-            ImportedScratchFiles = ["scratch/imported/dump.bin"],
+            ImportedTrackedFiles = ["plans/p1.md"],
+            ImportedScratchFiles = ["scratch/dump.bin"],
         };
         string enReorg = enBuilder.BuildImportReorganizePrompt("Projects/Demo", @"D:\DEV\Demo", importResult);
-        Assert.Contains("plans/imported/p1.md", enReorg, StringComparison.Ordinal);
+        Assert.Contains("plans/p1.md", enReorg, StringComparison.Ordinal);
 
         List<ContextConflictFile> conflicts =
         [

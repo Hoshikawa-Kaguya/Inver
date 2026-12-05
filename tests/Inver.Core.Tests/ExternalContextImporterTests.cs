@@ -85,16 +85,30 @@ public sealed class ExternalContextImporterTests : IDisposable
                 UpdateStateEntry = true,
             });
 
-        // 确认疑似凭据被严格跳过，未写入任何目标位置。
+        // 确认疑似凭据被严格跳过，未写入任何目标位置，且不存在任何二级 imported/ 目录。
         Assert.Equal(2, fastResult.SkippedSecretCandidates.Count);
-        Assert.False(File.Exists(Path.Combine(worktree, "notes", "imported", "design", "leaked.md")));
-        Assert.False(File.Exists(Path.Combine(worktree, "notes", "imported", ".env.local")));
+        Assert.False(File.Exists(Path.Combine(worktree, "notes", "design", "leaked.md")));
+        Assert.False(File.Exists(Path.Combine(worktree, "notes", ".env.local")));
+        Assert.False(Directory.Exists(Path.Combine(worktree, "notes", "imported")));
+        Assert.False(Directory.Exists(Path.Combine(worktree, "plans", "imported")));
+        Assert.False(Directory.Exists(Path.Combine(worktree, "archive", "imported")));
+        Assert.False(Directory.Exists(Path.Combine(worktree, "scratch", "imported")));
 
-        // 无活跃阶段绑定时，证据候选应自动安全降级至本地 scratch/。
+        // 无活跃阶段绑定时，证据候选应自动安全降级至本地 scratch/；同名顶层目录不产生 plans/plans 或 archive/archive 嵌套。
         Assert.Equal(1, fastResult.DemotedEvidenceCount);
-        Assert.True(File.Exists(Path.Combine(worktree, "scratch", "imported", "screenshots", "check.log")));
-        Assert.True(File.Exists(Path.Combine(worktree, "plans", "imported", "plans", "roadmap.md")));
-        Assert.True(File.Exists(Path.Combine(worktree, "archive", "imported", "archive", "old.md")));
+        Assert.True(File.Exists(Path.Combine(worktree, "notes", "PROGRESS.md")));
+        Assert.True(File.Exists(Path.Combine(worktree, "notes", "design", "notes.md")));
+        Assert.True(File.Exists(Path.Combine(worktree, "scratch", "screenshots", "check.log")));
+        Assert.True(File.Exists(Path.Combine(worktree, "scratch", "temp", "dump.txt")));
+        Assert.True(File.Exists(Path.Combine(worktree, "plans", "roadmap.md")));
+        Assert.False(Directory.Exists(Path.Combine(worktree, "plans", "plans")));
+        Assert.True(File.Exists(Path.Combine(worktree, "archive", "old.md")));
+        Assert.False(Directory.Exists(Path.Combine(worktree, "archive", "archive")));
+
+        // 无根 STATE.md 时，应向 STATE.md 补录清晰的入口文档链接（不含 Imported Context Index 痕迹）。
+        string stateContent = await File.ReadAllTextAsync(Path.Combine(worktree, ContextSpaceLayout.STATE_FILE_NAME), Utf8NoBom);
+        Assert.Contains("`notes/PROGRESS.md`", stateContent, StringComparison.Ordinal);
+        Assert.DoesNotContain("Imported Context Index", stateContent, StringComparison.Ordinal);
 
         // 源目录文件必须保持只读无损。
         Assert.True(File.Exists(Path.Combine(sourceDir, ".env.local")));
@@ -110,7 +124,8 @@ public sealed class ExternalContextImporterTests : IDisposable
                 UpdateStateEntry = false,
             });
         Assert.Equal(0, phasedResult.DemotedEvidenceCount);
-        Assert.True(File.Exists(Path.Combine(worktree, "evidence", "imported", "screenshots", "check.log")));
+        Assert.True(File.Exists(Path.Combine(worktree, "evidence", "screenshots", "check.log")));
+        Assert.False(Directory.Exists(Path.Combine(worktree, "evidence", "imported")));
 
         ProjectManifest? updatedManifest = await ContextSpaceLayout.LoadManifestAsync(worktree);
         Assert.NotNull(updatedManifest);
@@ -209,7 +224,7 @@ public sealed class ExternalContextImporterTests : IDisposable
         {
             Id = "ex-1",
             Scope = LeakExemptionScope.Finding,
-            RelativePath = "notes/imported/example.md",
+            RelativePath = "notes/example.md",
             RuleName = "StubSecretMarker",
             MatchSha256 = LeakExemptionMatcher.ComputeMatchSha256("SECRET_LINE_MARKER"),
             ApprovedByDeviceName = "TestBox",
@@ -228,6 +243,71 @@ public sealed class ExternalContextImporterTests : IDisposable
         ImportFileItem localSkipItem = plan.Items.Single(i => i.SourceRelativePath == ".env.local");
         Assert.True(localSkipItem.IsPreSkippedLocalOnly);
         Assert.Equal(ImportSecretDisposition.MarkLocalOnlySkip, localSkipItem.SecretDisposition);
+    }
+
+    [Fact]
+    public async Task FastImport_SeamlesslyReplacesRootStateAndPreservesCanonicalDirectoryLayout()
+    {
+        string sourceDir = Path.Combine(_sandboxDir, "existing-context");
+        Directory.CreateDirectory(Path.Combine(sourceDir, "plans"));
+        Directory.CreateDirectory(Path.Combine(sourceDir, "notes"));
+        Directory.CreateDirectory(Path.Combine(sourceDir, "archive", "legacy"));
+        Directory.CreateDirectory(Path.Combine(sourceDir, "evidence"));
+        Directory.CreateDirectory(Path.Combine(sourceDir, "scratch"));
+
+        const string EXPECTED_STATE = "# Project Live State\n\n- Active milestone: M2\n";
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "STATE.md"), EXPECTED_STATE, Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "README.md"), "# Extra Readme\n", Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "plans", "m2.md"), "# M2 Plan\n", Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "notes", "task-design.md"), "# Task Design Note\n", Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "archive", "legacy", "m1.md"), "# M1 Done\n", Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "evidence", "verify.log"), "PASS\n", Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "scratch", "tmp.txt"), "scratch\n", Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, "notes", ".gitkeep"), string.Empty, Utf8NoBom);
+        await File.WriteAllTextAsync(Path.Combine(sourceDir, ".gitignore"), "scratch/\n", Utf8NoBom);
+
+        string worktree = Path.Combine(_sandboxDir, "seamless-wt");
+        ProjectManifest manifest = new()
+        {
+            ProjectId = "p-seamless",
+            RelPath = "Projects/Seamless",
+            Phases =
+            [
+                new PhaseEntry
+                {
+                    Id = "phase-m2",
+                    Title = "M2",
+                    Status = PhaseStatus.Active,
+                },
+            ],
+        };
+        await ContextSpaceLayout.EnsureSkeletonAsync(worktree, manifest, "Seamless");
+
+        ImportPlan plan = await ExternalContextImporter.PreviewAsync(sourceDir, new InverLimits());
+        ImportExecutionResult result = await ExternalContextImporter.ExecuteFastImportAsync(
+            plan,
+            worktree,
+            new InverLimits(),
+            new ImportExecutionOptions
+            {
+                ActivePhaseId = "phase-m2",
+                UpdateStateEntry = true,
+            });
+
+        // 根 STATE.md 无痕覆盖成为工程最新 STATE.md，且不追加多余索引段。
+        string actualState = await File.ReadAllTextAsync(Path.Combine(worktree, ContextSpaceLayout.STATE_FILE_NAME), Utf8NoBom);
+        Assert.Equal(EXPECTED_STATE, actualState);
+
+        // 各标准目录 1:1 无痕落位，无任何 imported/ 或重复嵌套目录。
+        Assert.True(File.Exists(Path.Combine(worktree, "notes", "README.md")));
+        Assert.True(File.Exists(Path.Combine(worktree, "plans", "m2.md")));
+        Assert.True(File.Exists(Path.Combine(worktree, "notes", "task-design.md")));
+        Assert.True(File.Exists(Path.Combine(worktree, "archive", "legacy", "m1.md")));
+        Assert.True(File.Exists(Path.Combine(worktree, "evidence", "verify.log")));
+        Assert.True(File.Exists(Path.Combine(worktree, "scratch", "tmp.txt")));
+        Assert.False(File.Exists(Path.Combine(worktree, "notes", ".gitignore")));
+        Assert.DoesNotContain(result.ImportedTrackedFiles, p => p.Contains("imported/", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(result.ImportedScratchFiles, p => p.Contains("imported/", StringComparison.OrdinalIgnoreCase));
     }
 
     public void Dispose()
