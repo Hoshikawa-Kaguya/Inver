@@ -259,10 +259,113 @@ public sealed class TuiDashboardFormatterTests
         Assert.Equal(Key.F5, refreshShortcut.Key);
         Assert.False(refreshShortcut.BindKeyToApplication);
 
+        Assert.Equal("ansi", TuiThemeManager.ResolveDriverName(TerminalDriverMode.Auto));
         Assert.Equal("ansi", TuiThemeManager.ResolveDriverName(TerminalDriverMode.Ansi));
         if (OperatingSystem.IsWindows())
         {
-            Assert.Equal("windows", TuiThemeManager.ResolveDriverName(TerminalDriverMode.Auto));
+            Assert.Equal("windows", TuiThemeManager.ResolveDriverName(TerminalDriverMode.Windows));
         }
+    }
+
+    [Fact]
+    public void TuiAsyncBridge_DoesNotDeadlockInsideMainLoopSyncContext()
+    {
+        using IApplication app = Application.Create();
+        app.Init("ansi");
+        using Window window = new();
+
+        int observedValue = 0;
+        bool syncContextPresent = false;
+        app.AddTimeout(TimeSpan.FromMilliseconds(20), () =>
+        {
+            syncContextPresent = SynchronizationContext.Current is not null;
+            observedValue = TuiAsyncBridge.RunOffUiContext(async () =>
+            {
+                await Task.Delay(25);
+                return 73;
+            });
+            app.RequestStop(window);
+            return false;
+        });
+
+        app.Run(window);
+
+        Assert.True(syncContextPresent);
+        Assert.Equal(73, observedValue);
+    }
+
+    [Fact]
+    public void LeakBlockedDialog_GroupsMultiLineFindingsByFile_And_WholeFileWithKnownSecretsClearsCurrentMatchesOnly()
+    {
+        string knownHash1 = Inver.Core.Security.LeakExemptionMatcher.ComputeMatchSha256("sample-handle-1");
+        string knownHash2 = Inver.Core.Security.LeakExemptionMatcher.ComputeMatchSha256("other-real-secret-2");
+        string regexHash = Inver.Core.Security.LeakExemptionMatcher.ComputeMatchSha256("sk-proj-fake12345678901234567890");
+
+        List<Inver.Core.Security.SecretLeakFinding> rawFindings =
+        [
+            new()
+            {
+                RelativePath = "archive/research.md",
+                LineNumber = 93,
+                RuleName = Inver.Core.Security.SecretLeakFinding.KNOWN_PROJECT_SECRET_RULE,
+                MaskedPreview = "samp***-1",
+                MatchSha256 = knownHash1,
+            },
+            new()
+            {
+                RelativePath = "notes/other.md",
+                LineNumber = 12,
+                RuleName = "OpenAiApiKey",
+                MaskedPreview = "sk-p***90",
+                MatchSha256 = regexHash,
+            },
+            new()
+            {
+                RelativePath = "archive\\research.md",
+                LineNumber = 83,
+                RuleName = Inver.Core.Security.SecretLeakFinding.KNOWN_PROJECT_SECRET_RULE,
+                MaskedPreview = "samp***-1",
+                MatchSha256 = knownHash1,
+            },
+            new()
+            {
+                RelativePath = "archive/research.md",
+                LineNumber = 85,
+                RuleName = Inver.Core.Security.SecretLeakFinding.KNOWN_PROJECT_SECRET_RULE,
+                MaskedPreview = "samp***-1",
+                MatchSha256 = knownHash1,
+            },
+        ];
+
+        List<LeakFindingFileGroup> groups = SyncBlockDialogs.GroupFindingsByFile(rawFindings);
+        Assert.Equal(2, groups.Count);
+        Assert.Equal("archive/research.md", groups[0].RelativePath);
+        Assert.Equal([83, 85, 93], [.. groups[0].Findings.Select(f => f.LineNumber)]);
+        Assert.True(groups[0].HasKnownProjectSecret);
+        Assert.Equal(3, groups[0].KnownProjectSecretCount);
+        Assert.Equal("notes/other.md", groups[1].RelativePath);
+        Assert.False(groups[1].HasKnownProjectSecret);
+
+        // 开发者经高危二次确认同意整文件放行后：生成 1 条 WholeFile + 去重后的 1 条精确已知凭据指纹豁免。
+        List<LeakExemptionEntry> approved = SyncBlockDialogs.BuildWholeFileExemptions(groups[0], "Desktop-Win", includeKnownSecrets: true);
+        Assert.Equal(2, approved.Count);
+        Assert.Contains(approved, e => e.Scope == LeakExemptionScope.WholeFile);
+        Assert.Contains(approved, e => e.Scope == LeakExemptionScope.Finding && e.MatchSha256 == knownHash1);
+
+        // 重试推送扫描：同一文件原有 3 行均放行，另一文件不受影响；且后续在该文件粘入的新真实密钥仍会被拦截。
+        IReadOnlyList<Inver.Core.Security.SecretLeakFinding> afterRetry =
+            Inver.Core.Security.LeakExemptionMatcher.FilterFindings(rawFindings, approved);
+        Assert.Single(afterRetry);
+        Assert.Equal("notes/other.md", afterRetry[0].RelativePath);
+
+        Inver.Core.Security.SecretLeakFinding futureSecret = new()
+        {
+            RelativePath = "archive/research.md",
+            LineNumber = 120,
+            RuleName = Inver.Core.Security.SecretLeakFinding.KNOWN_PROJECT_SECRET_RULE,
+            MaskedPreview = "othe***-2",
+            MatchSha256 = knownHash2,
+        };
+        Assert.False(Inver.Core.Security.LeakExemptionMatcher.IsExempted(futureSecret, approved));
     }
 }

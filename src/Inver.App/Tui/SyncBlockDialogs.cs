@@ -26,7 +26,91 @@ namespace Inver.App.Tui;
 public static class SyncBlockDialogs
 {
     /// <summary>
-    /// 展示防泄漏拦截的全部具体命中文件与行号明细，支持开发者逐项批准泄漏豁免（跨机同步）或标记本地跳过机密（迁入 <c>secrets-local/</c> 绝不上云）。
+    /// 按文件相对路径将多条防泄漏命中归组并按行号升序排列，供审阅窗口左侧文件栏与右侧命中明细栏联动展示。
+    /// </summary>
+    /// <param name="findings">待展示的未豁免命中列表。</param>
+    /// <returns>按路径排序的文件分组集合。</returns>
+    internal static List<LeakFindingFileGroup> GroupFindingsByFile(IReadOnlyList<SecretLeakFinding> findings)
+    {
+        ArgumentNullException.ThrowIfNull(findings);
+
+        Dictionary<string, List<SecretLeakFinding>> byPath = new(StringComparer.OrdinalIgnoreCase);
+        foreach (SecretLeakFinding finding in findings)
+        {
+            string key = finding.RelativePath.Replace('\\', '/');
+            if (!byPath.TryGetValue(key, out List<SecretLeakFinding>? bucket))
+            {
+                bucket = [];
+                byPath[key] = bucket;
+            }
+
+            bucket.Add(finding);
+        }
+
+        List<LeakFindingFileGroup> groups = new(byPath.Count);
+        foreach (KeyValuePair<string, List<SecretLeakFinding>> pair in byPath.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            List<SecretLeakFinding> orderedHits =
+            [
+                .. pair.Value
+                    .OrderBy(f => f.LineNumber)
+                    .ThenBy(f => f.RuleName, StringComparer.Ordinal),
+            ];
+            groups.Add(new LeakFindingFileGroup
+            {
+                RelativePath = pair.Key,
+                Findings = orderedHits,
+            });
+        }
+
+        return groups;
+    }
+
+    /// <summary>
+    /// 为「整文件放行」构造待写入的豁免条目集合：始终包含整文件豁免，
+    /// 并在开发者经高危二次确认同意时，附加该文件当前已知加密凭据命中的精确 SHA-256 指纹豁免。
+    /// </summary>
+    /// <param name="group">目标文件命中分组。</param>
+    /// <param name="deviceName">当前批准设备名称。</param>
+    /// <param name="includeKnownSecrets">是否连同当前文件已检出的已知凭据精确指纹一并放行。</param>
+    /// <returns>待持久化至 <c>manifest.json</c> 的豁免条目列表。</returns>
+    internal static List<LeakExemptionEntry> BuildWholeFileExemptions(
+        LeakFindingFileGroup group,
+        string deviceName,
+        bool includeKnownSecrets)
+    {
+        ArgumentNullException.ThrowIfNull(group);
+
+        List<LeakExemptionEntry> entries =
+        [
+            LeakExemptionMatcher.CreateWholeFileExemption(group.RelativePath, deviceName),
+        ];
+
+        if (!includeKnownSecrets)
+        {
+            return entries;
+        }
+
+        HashSet<string> seenKnownFingerprints = new(StringComparer.OrdinalIgnoreCase);
+        foreach (SecretLeakFinding finding in group.Findings)
+        {
+            if (!finding.IsKnownProjectSecret)
+            {
+                continue;
+            }
+
+            string dedupeKey = $"{finding.RuleName}|{finding.MatchSha256}";
+            if (seenKnownFingerprints.Add(dedupeKey))
+            {
+                entries.Add(LeakExemptionMatcher.CreateFindingExemption(finding, deviceName));
+            }
+        }
+
+        return entries;
+    }
+
+    /// <summary>
+    /// 按文件分组展示防泄漏拦截的全部具体命中文件与行号明细，支持开发者逐条或整文件放行（含已知凭据高危二次确认）或移入本机保留（绝不上云）。
     /// </summary>
     /// <param name="app">Terminal.Gui 应用实例。</param>
     /// <param name="config">本机配置。</param>
@@ -51,13 +135,14 @@ public static class SyncBlockDialogs
         ArgumentNullException.ThrowIfNull(loc);
 
         List<SecretLeakFinding> remaining = [.. initialFindings];
+        List<LeakFindingFileGroup> fileGroups = [];
         bool retryPush = false;
 
         using NonClosingModalDialog dialog = new()
         {
             Title = loc.Format("tui.leak.dialog_title", project.RelPath),
-            Width = Dim.Percent(92),
-            Height = Dim.Percent(84),
+            Width = Dim.Percent(94),
+            Height = Dim.Percent(86),
         };
 
 #pragma warning disable CS0618
@@ -72,26 +157,54 @@ public static class SyncBlockDialogs
             Multiline = true,
             WordWrap = true,
             CanFocus = false,
-            Text = loc.Format("tui.leak.dialog_header", remaining.Count),
         };
 
-        ListView findingList = new()
+        FrameView filesFrame = new()
         {
+            Title = loc.Format("tui.leak.pane.files", 0),
             X = 0,
             Y = 3,
+            Width = Dim.Percent(44),
+            Height = Dim.Fill(8),
+        };
+
+        ListView fileList = new()
+        {
+            X = 0,
+            Y = 0,
             Width = Dim.Fill(),
-            Height = Dim.Fill(7),
+            Height = Dim.Fill(),
             ViewportSettings = ViewportSettingsFlags.HasVerticalScrollBar,
         };
+        filesFrame.Add(fileList);
+
+        FrameView hitsFrame = new()
+        {
+            Title = loc.Format("tui.leak.pane.hits", 0),
+            X = Pos.Right(filesFrame),
+            Y = 3,
+            Width = Dim.Fill(),
+            Height = Dim.Fill(8),
+        };
+
+        ListView hitList = new()
+        {
+            X = 0,
+            Y = 0,
+            Width = Dim.Fill(),
+            Height = Dim.Fill(),
+            ViewportSettings = ViewportSettingsFlags.HasVerticalScrollBar,
+        };
+        hitsFrame.Add(hitList);
 
 #pragma warning disable CS0618
         TextView detailView = new()
 #pragma warning restore CS0618
         {
             X = 0,
-            Y = Pos.AnchorEnd(6),
+            Y = Pos.AnchorEnd(7),
             Width = Dim.Fill(),
-            Height = 3,
+            Height = 4,
             ReadOnly = true,
             Multiline = true,
             WordWrap = true,
@@ -116,6 +229,13 @@ public static class SyncBlockDialogs
             Y = Pos.AnchorEnd(3),
             Text = loc.GetString("tui.leak.btn.local_skip"),
         };
+        Button markNonSecretBtn = new()
+        {
+            X = Pos.Right(localSkipBtn) + 1,
+            Y = Pos.AnchorEnd(3),
+            Text = loc.GetString("tui.leak.btn.mark_non_secret"),
+            Enabled = false,
+        };
 
         Button retryBtn = new()
         {
@@ -126,62 +246,147 @@ public static class SyncBlockDialogs
             Text = loc.GetString("tui.dialog.cancel"),
         };
 
-        void RefreshList()
+        LeakFindingFileGroup? GetSelectedGroup()
         {
-            headerView.Text = remaining.Count > 0
-                ? loc.Format("tui.leak.dialog_header", remaining.Count)
-                : loc.GetString("tui.leak.dialog_all_handled");
+            int fileIdx = fileList.SelectedItem ?? -1;
+            return fileIdx >= 0 && fileIdx < fileGroups.Count ? fileGroups[fileIdx] : null;
+        }
 
-            ObservableCollection<string> rows = [];
-            foreach (SecretLeakFinding f in remaining)
+        SecretLeakFinding? GetSelectedFinding()
+        {
+            LeakFindingFileGroup? group = GetSelectedGroup();
+            if (group is null)
             {
-                string riskPrefix = f.IsKnownProjectSecret ? loc.GetString("tui.leak.high_risk_tag") + " " : string.Empty;
-                rows.Add($"  {riskPrefix}{f.RelativePath}:{f.LineNumber}  [{f.RuleName}] -> {f.MaskedPreview}");
+                return null;
             }
 
-            if (rows.Count == 0)
-            {
-                rows.Add("  " + loc.GetString("leak.cli.none"));
-            }
-
-            findingList.SetSource(rows);
-            findingList.SelectedItem = 0;
-
-            bool hasItems = remaining.Count > 0;
-            allowFindingBtn.Enabled = hasItems;
-            allowFileBtn.Enabled = hasItems;
-            localSkipBtn.Enabled = hasItems;
-            UpdateDetail();
+            int hitIdx = hitList.SelectedItem ?? -1;
+            return hitIdx >= 0 && hitIdx < group.Findings.Count ? group.Findings[hitIdx] : null;
         }
 
         void UpdateDetail()
         {
-            int idx = findingList.SelectedItem ?? -1;
-            if (idx < 0 || idx >= remaining.Count)
+            LeakFindingFileGroup? group = GetSelectedGroup();
+            SecretLeakFinding? f = GetSelectedFinding();
+            if (group is null || f is null)
             {
                 detailView.Text = loc.GetString("tui.leak.detail_empty");
+                markNonSecretBtn.Enabled = false;
                 return;
             }
 
-            SecretLeakFinding f = remaining[idx];
+            markNonSecretBtn.Enabled = f.IsKnownProjectSecret;
+
+            List<int> sameLines =
+            [
+                .. group.Findings
+                    .Where(item => string.Equals(item.RuleName, f.RuleName, StringComparison.Ordinal)
+                        && string.Equals(item.MatchSha256, f.MatchSha256, StringComparison.OrdinalIgnoreCase))
+                    .Select(item => item.LineNumber),
+            ];
+            string lineSummary = sameLines.Count > 1
+                ? "\n" + loc.Format(
+                    "tui.leak.same_fingerprint_lines",
+                    sameLines.Count,
+                    string.Join(", ", sameLines.Select(n => string.Create(CultureInfo.InvariantCulture, $"L{n}"))))
+                : string.Empty;
+
+            string sourceSuffix = f.IsKnownProjectSecret && !string.IsNullOrWhiteSpace(f.SourceSecretName)
+                ? " | " + loc.Format("tui.leak.source_secret_tag", f.SourceSecretName)
+                : string.Empty;
+
             string extra = f.IsKnownProjectSecret
                 ? loc.GetString("tui.leak.known_secret_warning")
                 : loc.GetString("tui.leak.finding_hint");
-            detailView.Text = $"{f.RelativePath}:{f.LineNumber} | {f.RuleName} | {f.MaskedPreview}\n{extra}";
+            detailView.Text = $"{f.RelativePath}:{f.LineNumber} | {f.RuleName}{sourceSuffix} | {f.MaskedPreview}{lineSummary}\n{extra}";
         }
 
-        findingList.ValueChanged += (_, _) => UpdateDetail();
+        void RefreshHitList(int preferredHitIndex = 0)
+        {
+            LeakFindingFileGroup? group = GetSelectedGroup();
+            ObservableCollection<string> hitRows = [];
+            if (group is null)
+            {
+                hitsFrame.Title = loc.Format("tui.leak.pane.hits", 0);
+                hitRows.Add("  " + loc.GetString("leak.cli.none"));
+                hitList.SetSource(hitRows);
+                hitList.SelectedItem = 0;
+                UpdateDetail();
+                return;
+            }
+
+            hitsFrame.Title = loc.Format("tui.leak.pane.hits", group.Findings.Count);
+            foreach (SecretLeakFinding f in group.Findings)
+            {
+                string riskPrefix = f.IsKnownProjectSecret ? loc.GetString("tui.leak.high_risk_tag") + " " : string.Empty;
+                string ruleOrSource = f.IsKnownProjectSecret && !string.IsNullOrWhiteSpace(f.SourceSecretName)
+                    ? $"{f.RuleName} ({f.SourceSecretName})"
+                    : f.RuleName;
+                hitRows.Add(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"  L{f.LineNumber,-4} {riskPrefix}[{ruleOrSource}] -> {f.MaskedPreview}"));
+            }
+
+            hitList.SetSource(hitRows);
+            hitList.SelectedItem = Math.Clamp(preferredHitIndex, 0, Math.Max(0, hitRows.Count - 1));
+            UpdateDetail();
+        }
+
+        void RefreshGroups(string? preferredPath = null)
+        {
+            fileGroups = GroupFindingsByFile(remaining);
+            headerView.Text = fileGroups.Count > 0
+                ? loc.Format("tui.leak.dialog_header", fileGroups.Count, remaining.Count)
+                : loc.GetString("tui.leak.dialog_all_handled");
+            filesFrame.Title = loc.Format("tui.leak.pane.files", fileGroups.Count);
+
+            ObservableCollection<string> fileRows = [];
+            int selectedFileIdx = 0;
+            for (int index = 0; index < fileGroups.Count; index++)
+            {
+                LeakFindingFileGroup group = fileGroups[index];
+                string riskPrefix = group.HasKnownProjectSecret ? loc.GetString("tui.leak.high_risk_tag") + " " : string.Empty;
+                string countTag = loc.Format("tui.leak.file_hit_count", group.Findings.Count);
+                fileRows.Add($"  {riskPrefix}{group.RelativePath} ({countTag})");
+                if (preferredPath is not null
+                    && string.Equals(group.RelativePath, preferredPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    selectedFileIdx = index;
+                }
+            }
+
+            if (fileRows.Count == 0)
+            {
+                fileRows.Add("  " + loc.GetString("leak.cli.none"));
+            }
+
+            fileList.SetSource(fileRows);
+            fileList.SelectedItem = Math.Clamp(selectedFileIdx, 0, Math.Max(0, fileRows.Count - 1));
+
+            bool hasItems = fileGroups.Count > 0;
+            allowFindingBtn.Enabled = hasItems;
+            allowFileBtn.Enabled = hasItems;
+            localSkipBtn.Enabled = hasItems;
+            RefreshHitList(0);
+
+            if (!hasItems)
+            {
+                retryBtn.SetFocus();
+            }
+        }
+
+        fileList.ValueChanged += (_, _) => RefreshHitList(0);
+        hitList.ValueChanged += (_, _) => UpdateDetail();
 
         allowFindingBtn.Accepting += (_, args) =>
         {
             args.Handled = true;
-            int idx = findingList.SelectedItem ?? -1;
-            if (idx < 0 || idx >= remaining.Count)
+            SecretLeakFinding? f = GetSelectedFinding();
+            if (f is null)
             {
                 return;
             }
 
-            SecretLeakFinding f = remaining[idx];
             if (f.IsKnownProjectSecret)
             {
                 int? highRiskConfirm = MessageBox.ErrorQuery(
@@ -197,52 +402,70 @@ public static class SyncBlockDialogs
             }
 
             LeakExemptionEntry exemption = LeakExemptionMatcher.CreateFindingExemption(f, config.DeviceName);
-            _ = engine.ApproveLeakExemptionsAsync(project.Id, [exemption]).GetAwaiter().GetResult();
+            _ = TuiAsyncBridge.RunOffUiContext(() => engine.ApproveLeakExemptionsAsync(project.Id, [exemption]));
             remaining.RemoveAll(item => LeakExemptionMatcher.IsExempted(item, [exemption]));
-            RefreshList();
+            RefreshGroups(f.RelativePath);
         };
 
         allowFileBtn.Accepting += (_, args) =>
         {
             args.Handled = true;
-            int idx = findingList.SelectedItem ?? -1;
-            if (idx < 0 || idx >= remaining.Count)
+            LeakFindingFileGroup? group = GetSelectedGroup();
+            if (group is null)
             {
                 return;
             }
 
-            SecretLeakFinding f = remaining[idx];
-            int? confirm = MessageBox.Query(
-                app,
-                loc.GetString("tui.leak.btn.allow_file"),
-                loc.Format("tui.leak.allow_file_confirm", f.RelativePath),
-                loc.GetString("tui.dialog.cancel"),
-                loc.GetString("tui.leak.btn.allow_file"));
-            if (confirm != 1)
+            int knownSecretCount = group.KnownProjectSecretCount;
+            bool includeKnownSecrets = false;
+            if (knownSecretCount > 0)
             {
-                return;
+                int? highRiskConfirm = MessageBox.ErrorQuery(
+                    app,
+                    loc.GetString("tui.leak.high_risk_title"),
+                    loc.Format("tui.leak.allow_file_known_secret_confirm", group.RelativePath, knownSecretCount),
+                    loc.GetString("tui.dialog.cancel"),
+                    loc.GetString("tui.leak.high_risk_proceed"));
+                if (highRiskConfirm != 1)
+                {
+                    return;
+                }
+
+                includeKnownSecrets = true;
+            }
+            else
+            {
+                int? confirm = MessageBox.Query(
+                    app,
+                    loc.GetString("tui.leak.btn.allow_file"),
+                    loc.Format("tui.leak.allow_file_confirm", group.RelativePath),
+                    loc.GetString("tui.dialog.cancel"),
+                    loc.GetString("tui.leak.btn.allow_file"));
+                if (confirm != 1)
+                {
+                    return;
+                }
             }
 
-            LeakExemptionEntry fileExemption = LeakExemptionMatcher.CreateWholeFileExemption(f.RelativePath, config.DeviceName);
-            _ = engine.ApproveLeakExemptionsAsync(project.Id, [fileExemption]).GetAwaiter().GetResult();
-            remaining.RemoveAll(item => LeakExemptionMatcher.IsExempted(item, [fileExemption]));
-            RefreshList();
+            List<LeakExemptionEntry> exemptions = BuildWholeFileExemptions(group, config.DeviceName, includeKnownSecrets);
+            _ = TuiAsyncBridge.RunOffUiContext(() => engine.ApproveLeakExemptionsAsync(project.Id, exemptions));
+            remaining.RemoveAll(item => LeakExemptionMatcher.IsExempted(item, exemptions));
+            RefreshGroups();
         };
 
         localSkipBtn.Accepting += (_, args) =>
         {
             args.Handled = true;
-            int idx = findingList.SelectedItem ?? -1;
-            if (idx < 0 || idx >= remaining.Count)
+            LeakFindingFileGroup? group = GetSelectedGroup();
+            if (group is null)
             {
                 return;
             }
 
-            SecretLeakFinding f = remaining[idx];
             int? confirm = MessageBox.Query(
                 app,
                 loc.GetString("tui.leak.btn.local_skip"),
-                loc.Format("tui.leak.local_skip_confirm", f.RelativePath),
+                loc.Format("tui.leak.local_skip_confirm", group.RelativePath),
                 loc.GetString("tui.dialog.cancel"),
                 loc.GetString("tui.leak.btn.local_skip"));
             if (confirm != 1)
@@ -250,14 +473,49 @@ public static class SyncBlockDialogs
                 return;
             }
 
-            LocalOnlySkipEntry quarantined = engine.QuarantineFileAsLocalOnlySkipAsync(project.Id, f.RelativePath).GetAwaiter().GetResult();
-            remaining.RemoveAll(item => string.Equals(item.RelativePath, f.RelativePath, StringComparison.OrdinalIgnoreCase));
+            LocalOnlySkipEntry quarantined = TuiAsyncBridge.RunOffUiContext(() =>
+                engine.QuarantineFileAsLocalOnlySkipAsync(project.Id, group.RelativePath));
+            remaining.RemoveAll(item => string.Equals(
+                item.RelativePath.Replace('\\', '/'),
+                group.RelativePath,
+                StringComparison.OrdinalIgnoreCase));
             _ = MessageBox.Query(
                 app,
                 loc.GetString("tui.leak.btn.local_skip"),
-                loc.Format("tui.leak.local_skip_moved", f.RelativePath, quarantined.LocalFilePath),
+                loc.Format("tui.leak.local_skip_moved", group.RelativePath, quarantined.LocalFilePath),
                 loc.GetString("tui.dialog.ok"));
-            RefreshList();
+            RefreshGroups();
+        };
+
+        markNonSecretBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            SecretLeakFinding? f = GetSelectedFinding();
+            if (f is null || !f.IsKnownProjectSecret)
+            {
+                return;
+            }
+
+            string sourceDisplay = string.IsNullOrWhiteSpace(f.SourceSecretName) ? "*" : f.SourceSecretName;
+            int? confirm = MessageBox.Query(
+                app,
+                loc.GetString("tui.leak.mark_non_secret_title"),
+                loc.Format("tui.leak.mark_non_secret_confirm", f.MaskedPreview, sourceDisplay),
+                loc.GetString("tui.dialog.cancel"),
+                loc.GetString("tui.leak.mark_non_secret_proceed"));
+            if (confirm != 1)
+            {
+                return;
+            }
+
+            LeakExemptionEntry valueExemption = LeakExemptionMatcher.CreateKnownSecretValueExemption(
+                sourceDisplay,
+                f.MatchSha256,
+                f.MaskedPreview,
+                config.DeviceName);
+            _ = TuiAsyncBridge.RunOffUiContext(() => engine.ApproveLeakExemptionsAsync(project.Id, [valueExemption]));
+            remaining.RemoveAll(item => LeakExemptionMatcher.IsExempted(item, [valueExemption]));
+            RefreshGroups(f.RelativePath);
         };
 
         retryBtn.Accepting += (_, args) =>
@@ -273,11 +531,11 @@ public static class SyncBlockDialogs
             app.RequestStop(dialog);
         };
 
-        dialog.Add(headerView, findingList, detailView, allowFindingBtn, allowFileBtn, localSkipBtn);
+        dialog.Add(headerView, filesFrame, hitsFrame, detailView, allowFindingBtn, allowFileBtn, localSkipBtn, markNonSecretBtn);
         dialog.AddButton(retryBtn);
         dialog.AddButton(closeBtn);
-        RefreshList();
-        findingList.SetFocus();
+        RefreshGroups();
+        fileList.SetFocus();
         app.Run(dialog);
         return retryPush;
     }
@@ -1127,10 +1385,10 @@ public static class SyncBlockDialogs
             }
 
             ContextConflictFile target = files[idx];
-            SyncOperationResult result = engine.ResolveConflictFileAsync(
+            SyncOperationResult result = TuiAsyncBridge.RunOffUiContext(() => engine.ResolveConflictFileAsync(
                 selected.Project.Id,
                 target.RelativePath,
-                strategy).GetAwaiter().GetResult();
+                strategy));
             resolvedAny = true;
 
             if (result.Outcome == SyncOutcome.Merged)
@@ -1216,4 +1474,30 @@ public static class SyncBlockDialogs
             return true;
         }
     }
+}
+
+/// <summary>
+/// 单个被拦截文件及其按行号排序的全部敏感命中分组模型，供防泄漏审阅窗口左右联动视图复用。
+/// </summary>
+internal sealed class LeakFindingFileGroup
+{
+    /// <summary>
+    /// 规范化后的工程上下文相对路径。
+    /// </summary>
+    public required string RelativePath { get; init; }
+
+    /// <summary>
+    /// 该文件内按行号升序排列的全部未豁免命中记录。
+    /// </summary>
+    public required List<SecretLeakFinding> Findings { get; init; }
+
+    /// <summary>
+    /// 该文件内精确命中本工程已知加密凭据的条数。
+    /// </summary>
+    public int KnownProjectSecretCount => Findings.Count(f => f.IsKnownProjectSecret);
+
+    /// <summary>
+    /// 指示该文件是否包含至少一条本工程已知加密凭据命中。
+    /// </summary>
+    public bool HasKnownProjectSecret => KnownProjectSecretCount > 0;
 }

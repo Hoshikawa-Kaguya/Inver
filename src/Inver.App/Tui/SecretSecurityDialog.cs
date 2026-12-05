@@ -11,6 +11,7 @@ using Inver.Core.Sync;
 using Inver.Git;
 using Inver.Security;
 using Terminal.Gui.App;
+using Terminal.Gui.Drivers;
 using Terminal.Gui.Input;
 using Terminal.Gui.ViewBase;
 using Terminal.Gui.Views;
@@ -57,7 +58,7 @@ public static class SecretSecurityDialog
         ArgumentNullException.ThrowIfNull(loc);
 
         SecurityTab activeTab = SecurityTab.Secrets;
-        VaultMeta meta = vault.LoadVaultMetaAsync().GetAwaiter().GetResult();
+        VaultMeta meta = TuiAsyncBridge.RunOffUiContext(() => vault.LoadVaultMetaAsync());
         ProjectSecretManager secretManager = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, loc);
         LocalOnlySkipStore skipStore = new(vault.Paths.VaultRoot);
 
@@ -70,7 +71,7 @@ public static class SecretSecurityDialog
 
         void ReloadState()
         {
-            meta = vault.LoadVaultMetaAsync().GetAwaiter().GetResult();
+            meta = TuiAsyncBridge.RunOffUiContext(() => vault.LoadVaultMetaAsync());
             isUnlocked = CheckUnlocked(secretManager, meta);
             secrets = [];
             exemptions = [];
@@ -81,14 +82,15 @@ public static class SecretSecurityDialog
                 if (Directory.Exists(selected.WorktreePath))
                 {
                     secrets = [.. ProjectSecretManager.ListSecrets(selected.WorktreePath)];
-                    ProjectManifest? manifest = ContextSpaceLayout.LoadManifestAsync(selected.WorktreePath).GetAwaiter().GetResult();
+                    ProjectManifest? manifest = TuiAsyncBridge.RunOffUiContext(() =>
+                        ContextSpaceLayout.LoadManifestAsync(selected.WorktreePath));
                     if (manifest is not null)
                     {
                         exemptions = [.. manifest.LeakExemptions];
                     }
                 }
 
-                localSkips = [.. skipStore.ListForProjectAsync(selected.Project.Id).GetAwaiter().GetResult()];
+                localSkips = [.. TuiAsyncBridge.RunOffUiContext(() => skipStore.ListForProjectAsync(selected.Project.Id))];
             }
         }
 
@@ -175,9 +177,15 @@ public static class SecretSecurityDialog
             X = Pos.Right(tertiaryBtn) + 1,
             Y = Pos.AnchorEnd(3),
         };
-        Button passwdBtn = new()
+        Button watchLinesBtn = new()
         {
             X = Pos.Right(quaternaryBtn) + 1,
+            Y = Pos.AnchorEnd(3),
+            Text = loc.GetString("tui.secret.btn.watch_lines"),
+        };
+        Button passwdBtn = new()
+        {
+            X = Pos.Right(watchLinesBtn) + 1,
             Y = Pos.AnchorEnd(3),
             Text = loc.GetString("tui.secret.btn.passwd"),
         };
@@ -226,9 +234,12 @@ public static class SecretSecurityDialog
             {
                 foreach (LeakExemptionEntry ex in exemptions)
                 {
-                    string scope = ex.Scope == LeakExemptionScope.WholeFile
-                        ? loc.GetString("leak.scope.whole_file")
-                        : $"{ex.RuleName} ({ex.MaskedPreview})";
+                    string scope = ex.Scope switch
+                    {
+                        LeakExemptionScope.WholeFile => loc.GetString("leak.scope.whole_file"),
+                        LeakExemptionScope.KnownSecretValue => $"{loc.GetString("leak.scope.known_secret_value")} ({ex.MaskedPreview})",
+                        _ => $"{ex.RuleName} ({ex.MaskedPreview})",
+                    };
                     rows.Add($"  [{ex.Id}] {ex.RelativePath} | {scope}");
                 }
             }
@@ -265,6 +276,7 @@ public static class SecretSecurityDialog
                     secondaryBtn.Visible = false;
                     tertiaryBtn.Visible = false;
                     quaternaryBtn.Visible = false;
+                    watchLinesBtn.Visible = false;
                     passwdBtn.Visible = false;
                 }
                 else if (!isUnlocked)
@@ -275,6 +287,7 @@ public static class SecretSecurityDialog
                     secondaryBtn.Visible = false;
                     tertiaryBtn.Visible = false;
                     quaternaryBtn.Visible = false;
+                    watchLinesBtn.Visible = false;
                     passwdBtn.Visible = false;
                 }
                 else
@@ -296,6 +309,9 @@ public static class SecretSecurityDialog
                     quaternaryBtn.Visible = true;
                     quaternaryBtn.Enabled = hasProject && secrets.Count > 0;
 
+                    watchLinesBtn.Visible = true;
+                    watchLinesBtn.Enabled = hasProject && secrets.Count > 0;
+
                     passwdBtn.Visible = true;
                     passwdBtn.Enabled = true;
                 }
@@ -308,6 +324,7 @@ public static class SecretSecurityDialog
                 secondaryBtn.Visible = false;
                 tertiaryBtn.Visible = false;
                 quaternaryBtn.Visible = false;
+                watchLinesBtn.Visible = false;
                 passwdBtn.Visible = false;
             }
             else
@@ -318,6 +335,7 @@ public static class SecretSecurityDialog
                 secondaryBtn.Visible = false;
                 tertiaryBtn.Visible = false;
                 quaternaryBtn.Visible = false;
+                watchLinesBtn.Visible = false;
                 passwdBtn.Visible = false;
             }
 
@@ -411,7 +429,7 @@ public static class SecretSecurityDialog
                     }
                     else if (selected is not null)
                     {
-                        if (RunAddNewSecretFlow(app, vault, secretManager, meta, selected, loc))
+                        if (RunAddNewSecretFlow(app, vault, engine, secretManager, meta, selected, loc))
                         {
                             ReloadState();
                             RefreshUi();
@@ -424,7 +442,7 @@ public static class SecretSecurityDialog
                     if (idx >= 0 && idx < exemptions.Count)
                     {
                         LeakExemptionEntry target = exemptions[idx];
-                        _ = engine.RevokeLeakExemptionAsync(selected.Project.Id, target.Id).GetAwaiter().GetResult();
+                        _ = TuiAsyncBridge.RunOffUiContext(() => engine.RevokeLeakExemptionAsync(selected.Project.Id, target.Id));
                         ReloadState();
                         RefreshUi();
                     }
@@ -435,7 +453,7 @@ public static class SecretSecurityDialog
                     if (idx >= 0 && idx < localSkips.Count)
                     {
                         LocalOnlySkipEntry target = localSkips[idx];
-                        _ = skipStore.RemoveAsync(selected.Project.Id, target.Id).GetAwaiter().GetResult();
+                        _ = TuiAsyncBridge.RunOffUiContext(() => skipStore.RemoveAsync(selected.Project.Id, target.Id));
                         ReloadState();
                         RefreshUi();
                     }
@@ -457,7 +475,7 @@ public static class SecretSecurityDialog
 
             try
             {
-                if (RunAddExistingFileSecretFlow(app, vault, secretManager, meta, selected, loc))
+                if (RunAddExistingFileSecretFlow(app, vault, engine, secretManager, meta, selected, loc))
                 {
                     ReloadState();
                     RefreshUi();
@@ -495,8 +513,11 @@ public static class SecretSecurityDialog
                 return;
             }
 
-            using ProjectLock projectLock = ProjectLock.AcquireAsync(vault.Paths.VaultRoot, selected.Project.Id).GetAwaiter().GetResult();
-            _ = ProjectSecretManager.Remove(selected.WorktreePath, target.Name);
+            TuiAsyncBridge.RunOffUiContext(async () =>
+            {
+                await using ProjectLock projectLock = await ProjectLock.AcquireAsync(vault.Paths.VaultRoot, selected.Project.Id);
+                _ = ProjectSecretManager.Remove(selected.WorktreePath, target.Name);
+            });
             ReloadState();
             RefreshUi();
         };
@@ -511,9 +532,8 @@ public static class SecretSecurityDialog
 
             try
             {
-                SecretSyncHookResult result = secretManager.MaterializeSecretsAsync(selected.WorktreePath, selected.Project.Id)
-                    .GetAwaiter()
-                    .GetResult();
+                SecretSyncHookResult result = TuiAsyncBridge.RunOffUiContext(() =>
+                    secretManager.MaterializeSecretsAsync(selected.WorktreePath, selected.Project.Id));
                 _ = MessageBox.Query(
                     app,
                     loc.GetString("tui.secret.btn.materialize"),
@@ -525,6 +545,80 @@ public static class SecretSecurityDialog
             catch (Exception ex) when (IsHandledException(ex))
             {
                 _ = MessageBox.ErrorQuery(app, loc.GetString("tui.dialog.secret.title"), ex.Message, loc.GetString("tui.dialog.ok"));
+            }
+        };
+
+        watchLinesBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            if (selected is null)
+            {
+                return;
+            }
+
+            int idx = itemList.SelectedItem ?? -1;
+            if (idx < 0 || idx >= secrets.Count)
+            {
+                return;
+            }
+
+            SecretDescriptor target = secrets[idx];
+            if (!target.IsMaterializedLocally || !File.Exists(target.LocalPlaintextPath))
+            {
+                _ = MessageBox.Query(
+                    app,
+                    loc.GetString("tui.secret.btn.watch_lines"),
+                    loc.GetString("tui.secret.watch.need_decrypt"),
+                    loc.GetString("tui.dialog.ok"));
+                return;
+            }
+
+            try
+            {
+                byte[] rawBytes = File.ReadAllBytes(target.LocalPlaintextPath);
+                try
+                {
+                    if (rawBytes.AsSpan().IndexOf((byte)0) >= 0)
+                    {
+                        _ = MessageBox.Query(
+                            app,
+                            loc.GetString("tui.secret.btn.watch_lines"),
+                            loc.GetString("tui.secret.watch.no_candidates"),
+                            loc.GetString("tui.dialog.ok"));
+                        return;
+                    }
+
+                    string text = Encoding.UTF8.GetString(rawBytes);
+                    IReadOnlyList<SecretLeakCandidate> candidates = ProjectSecretManager.InspectSecretCandidates(text);
+                    if (candidates.Count == 0)
+                    {
+                        _ = MessageBox.Query(
+                            app,
+                            loc.GetString("tui.secret.btn.watch_lines"),
+                            loc.GetString("tui.secret.watch.no_candidates"),
+                            loc.GetString("tui.dialog.ok"));
+                        return;
+                    }
+
+                    HashSet<string> existingExcluded = exemptions
+                        .Where(e => e.Scope == LeakExemptionScope.KnownSecretValue && !string.IsNullOrEmpty(e.MatchSha256))
+                        .Select(e => e.MatchSha256!)
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                    if (PromptWatchLinesModal(app, engine, selected.Project.Id, target.Name, candidates, existingExcluded, loc))
+                    {
+                        ReloadState();
+                        RefreshUi();
+                    }
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(rawBytes);
+                }
+            }
+            catch (Exception ex) when (IsHandledException(ex))
+            {
+                _ = MessageBox.ErrorQuery(app, loc.GetString("tui.secret.btn.watch_lines"), ex.Message, loc.GetString("tui.dialog.ok"));
             }
         };
 
@@ -569,6 +663,7 @@ public static class SecretSecurityDialog
             secondaryBtn,
             tertiaryBtn,
             quaternaryBtn,
+            watchLinesBtn,
             passwdBtn);
         dialog.AddButton(pushNowBtn);
         dialog.AddButton(closeBtn);
@@ -586,7 +681,7 @@ public static class SecretSecurityDialog
             return false;
         }
 
-        byte[]? vdk = secretManager.TryResolveUnlockedVdkAsync(meta).GetAwaiter().GetResult();
+        byte[]? vdk = TuiAsyncBridge.RunOffUiContext(() => secretManager.TryResolveUnlockedVdkAsync(meta));
         if (vdk is null)
         {
             return false;
@@ -612,15 +707,18 @@ public static class SecretSecurityDialog
             return false;
         }
 
-        VaultMeta currentMeta = vault.LoadVaultMetaAsync().GetAwaiter().GetResult();
+        VaultMeta currentMeta = TuiAsyncBridge.RunOffUiContext(() => vault.LoadVaultMetaAsync());
         VaultKeyCreationResult created = VaultKeyService.InitializeEncryption(currentMeta, passphrase);
         try
         {
-            keyStore.SaveVdkAsync(created.UpdatedMeta.VaultId, created.RawVdk).GetAwaiter().GetResult();
-            vault.SaveVaultMetaAsync(
-                created.UpdatedMeta,
-                "inver: enable Vault E2EE secret encryption",
-                pushMetaIfSynced: true).GetAwaiter().GetResult();
+            TuiAsyncBridge.RunOffUiContext(async () =>
+            {
+                await keyStore.SaveVdkAsync(created.UpdatedMeta.VaultId, created.RawVdk);
+                await vault.SaveVaultMetaAsync(
+                    created.UpdatedMeta,
+                    "inver: enable Vault E2EE secret encryption",
+                    pushMetaIfSynced: true);
+            });
 
             ShowRecoveryKeyModal(app, created.RecoveryKey, loc);
             return true;
@@ -747,11 +845,14 @@ public static class SecretSecurityDialog
                 : VaultKeyService.UnlockWithPassphrase(meta, raw);
             try
             {
-                keyStore.SaveVdkAsync(meta.VaultId, vdk).GetAwaiter().GetResult();
-                if (selected is not null && Directory.Exists(selected.WorktreePath))
+                TuiAsyncBridge.RunOffUiContext(async () =>
                 {
-                    _ = secretManager.MaterializeSecretsAsync(selected.WorktreePath, selected.Project.Id).GetAwaiter().GetResult();
-                }
+                    await keyStore.SaveVdkAsync(meta.VaultId, vdk);
+                    if (selected is not null && Directory.Exists(selected.WorktreePath))
+                    {
+                        _ = await secretManager.MaterializeSecretsAsync(selected.WorktreePath, selected.Project.Id);
+                    }
+                });
 
                 unlocked = true;
                 app.RequestStop(unlockDialog);
@@ -807,7 +908,7 @@ public static class SecretSecurityDialog
         VaultMeta meta,
         ILocalizationService loc)
     {
-        byte[]? vdk = secretManager.TryResolveUnlockedVdkAsync(meta).GetAwaiter().GetResult();
+        byte[]? vdk = TuiAsyncBridge.RunOffUiContext(() => secretManager.TryResolveUnlockedVdkAsync(meta));
         if (vdk is null)
         {
             throw new InvalidOperationException(loc.GetString("secret.cli.unlock_required"));
@@ -826,10 +927,10 @@ public static class SecretSecurityDialog
             }
 
             VaultMeta rotated = VaultKeyService.RotatePassphrase(meta, vdk, newPassphrase);
-            vault.SaveVaultMetaAsync(
+            TuiAsyncBridge.RunOffUiContext(() => vault.SaveVaultMetaAsync(
                 rotated,
                 "inver: rotate Vault master passphrase",
-                pushMetaIfSynced: true).GetAwaiter().GetResult();
+                pushMetaIfSynced: true));
             _ = MessageBox.Query(
                 app,
                 loc.GetString("tui.secret.btn.passwd"),
@@ -846,6 +947,7 @@ public static class SecretSecurityDialog
     private static bool RunAddNewSecretFlow(
         IApplication app,
         VaultRepository vault,
+        SyncEngine engine,
         ProjectSecretManager secretManager,
         VaultMeta meta,
         FourWayStatus selected,
@@ -970,7 +1072,7 @@ public static class SecretSecurityDialog
             }
 
             byte[] plaintext = Encoding.UTF8.GetBytes(rawContent);
-            byte[]? vdk = secretManager.TryResolveUnlockedVdkAsync(meta).GetAwaiter().GetResult();
+            byte[]? vdk = TuiAsyncBridge.RunOffUiContext(() => secretManager.TryResolveUnlockedVdkAsync(meta));
             try
             {
                 if (vdk is null)
@@ -978,16 +1080,25 @@ public static class SecretSecurityDialog
                     throw new InvalidOperationException(loc.GetString("secret.cli.unlock_required"));
                 }
 
-                string worktree = vault.EnsureProjectWorktreeAsync(selected.Project).GetAwaiter().GetResult();
-                using ProjectLock projectLock = ProjectLock.AcquireAsync(vault.Paths.VaultRoot, selected.Project.Id).GetAwaiter().GetResult();
-                SecretDescriptor descriptor = ProjectSecretManager.AddOrUpdateAsync(
-                    worktree,
-                    selected.Project.Id,
-                    name,
-                    plaintext,
-                    vdk).GetAwaiter().GetResult();
+                SecretDescriptor descriptor = TuiAsyncBridge.RunOffUiContext(async () =>
+                {
+                    string worktree = await vault.EnsureProjectWorktreeAsync(selected.Project);
+                    await using ProjectLock projectLock = await ProjectLock.AcquireAsync(vault.Paths.VaultRoot, selected.Project.Id);
+                    return await ProjectSecretManager.AddOrUpdateAsync(
+                        worktree,
+                        selected.Project.Id,
+                        name,
+                        plaintext,
+                        vdk);
+                });
 
                 saved = true;
+                IReadOnlyList<SecretLeakCandidate> candidates = ProjectSecretManager.InspectSecretCandidates(rawContent);
+                if (candidates.Count > 0)
+                {
+                    _ = PromptWatchLinesModal(app, engine, selected.Project.Id, descriptor.Name, candidates, null, loc);
+                }
+
                 _ = MessageBox.Query(
                     app,
                     loc.GetString("tui.secret.add_new.title"),
@@ -1026,6 +1137,7 @@ public static class SecretSecurityDialog
     private static bool RunAddExistingFileSecretFlow(
         IApplication app,
         VaultRepository vault,
+        SyncEngine engine,
         ProjectSecretManager secretManager,
         VaultMeta meta,
         FourWayStatus selected,
@@ -1152,7 +1264,7 @@ public static class SecretSecurityDialog
             }
 
             byte[] plaintext = File.ReadAllBytes(sourcePath);
-            byte[]? vdk = secretManager.TryResolveUnlockedVdkAsync(meta).GetAwaiter().GetResult();
+            byte[]? vdk = TuiAsyncBridge.RunOffUiContext(() => secretManager.TryResolveUnlockedVdkAsync(meta));
             try
             {
                 if (vdk is null)
@@ -1160,16 +1272,29 @@ public static class SecretSecurityDialog
                     throw new InvalidOperationException(loc.GetString("secret.cli.unlock_required"));
                 }
 
-                string worktree = vault.EnsureProjectWorktreeAsync(selected.Project).GetAwaiter().GetResult();
-                using ProjectLock projectLock = ProjectLock.AcquireAsync(vault.Paths.VaultRoot, selected.Project.Id).GetAwaiter().GetResult();
-                SecretDescriptor descriptor = ProjectSecretManager.AddOrUpdateAsync(
-                    worktree,
-                    selected.Project.Id,
-                    logicalName,
-                    plaintext,
-                    vdk).GetAwaiter().GetResult();
+                SecretDescriptor descriptor = TuiAsyncBridge.RunOffUiContext(async () =>
+                {
+                    string worktree = await vault.EnsureProjectWorktreeAsync(selected.Project);
+                    await using ProjectLock projectLock = await ProjectLock.AcquireAsync(vault.Paths.VaultRoot, selected.Project.Id);
+                    return await ProjectSecretManager.AddOrUpdateAsync(
+                        worktree,
+                        selected.Project.Id,
+                        logicalName,
+                        plaintext,
+                        vdk);
+                });
 
                 saved = true;
+                if (plaintext.AsSpan().IndexOf((byte)0) < 0)
+                {
+                    IReadOnlyList<SecretLeakCandidate> candidates =
+                        ProjectSecretManager.InspectSecretCandidates(Encoding.UTF8.GetString(plaintext));
+                    if (candidates.Count > 0)
+                    {
+                        _ = PromptWatchLinesModal(app, engine, selected.Project.Id, descriptor.Name, candidates, null, loc);
+                    }
+                }
+
                 _ = MessageBox.Query(
                     app,
                     loc.GetString("tui.secret.add_file.title"),
@@ -1203,6 +1328,191 @@ public static class SecretSecurityDialog
         pathField.SetFocus();
         app.Run(fileDialog);
         return saved;
+    }
+
+    private static bool PromptWatchLinesModal(
+        IApplication app,
+        SyncEngine engine,
+        string projectId,
+        string secretName,
+        IReadOnlyList<SecretLeakCandidate> candidates,
+        HashSet<string>? initiallyExcludedHashes,
+        ILocalizationService loc)
+    {
+        bool[] watched = new bool[candidates.Count];
+        for (int index = 0; index < candidates.Count; index++)
+        {
+            watched[index] = initiallyExcludedHashes is null
+                || !initiallyExcludedHashes.Contains(candidates[index].MatchSha256);
+        }
+
+        using SecurityModalDialog watchDialog = new()
+        {
+            Title = loc.Format("tui.secret.watch.title", secretName),
+            Width = Dim.Percent(84),
+            Height = Dim.Percent(72),
+        };
+
+#pragma warning disable CS0618
+        TextView headerView = new()
+#pragma warning restore CS0618
+        {
+            X = 0,
+            Y = 0,
+            Width = Dim.Fill(),
+            Height = 3,
+            ReadOnly = true,
+            Multiline = true,
+            WordWrap = true,
+            CanFocus = false,
+            Text = loc.Format("tui.secret.watch.header", secretName, candidates.Count),
+        };
+
+        ListView candidateList = new()
+        {
+            X = 0,
+            Y = 3,
+            Width = Dim.Fill(),
+            Height = Dim.Fill(5),
+            ViewportSettings = ViewportSettingsFlags.HasVerticalScrollBar,
+        };
+
+        Button toggleBtn = new()
+        {
+            X = 0,
+            Y = Pos.AnchorEnd(3),
+            Text = loc.GetString("tui.secret.watch.btn_toggle"),
+        };
+        Button allBtn = new()
+        {
+            X = Pos.Right(toggleBtn) + 1,
+            Y = Pos.AnchorEnd(3),
+            Text = loc.GetString("tui.secret.watch.btn_all"),
+        };
+        Button noneBtn = new()
+        {
+            X = Pos.Right(allBtn) + 1,
+            Y = Pos.AnchorEnd(3),
+            Text = loc.GetString("tui.secret.watch.btn_none"),
+        };
+
+        bool confirmed = false;
+        Button saveBtn = new()
+        {
+            Text = loc.GetString("tui.secret.watch.btn_confirm"),
+        };
+        Button cancelBtn = new()
+        {
+            Text = loc.GetString("tui.dialog.cancel"),
+        };
+
+        void RefreshRows(int keepIndex)
+        {
+            ObservableCollection<string> rows = [];
+            string bareTag = loc.GetString("tui.secret.watch.bare_tag");
+            for (int index = 0; index < candidates.Count; index++)
+            {
+                SecretLeakCandidate c = candidates[index];
+                string checkMark = watched[index] ? "[x]" : "[ ]";
+                string label = string.IsNullOrWhiteSpace(c.KeyName) ? bareTag : c.KeyName;
+                rows.Add(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"  {checkMark} L{c.LineNumber,-4} ({label})  {c.MaskedPreview}"));
+            }
+
+            candidateList.SetSource(rows);
+            candidateList.SelectedItem = Math.Clamp(keepIndex, 0, Math.Max(0, rows.Count - 1));
+        }
+
+        void ToggleSelected()
+        {
+            int idx = candidateList.SelectedItem ?? -1;
+            if (idx < 0 || idx >= watched.Length)
+            {
+                return;
+            }
+
+            watched[idx] = !watched[idx];
+            RefreshRows(idx);
+        }
+
+        candidateList.KeyDown += (_, key) =>
+        {
+            if (key.KeyCode == KeyCode.Space)
+            {
+                key.Handled = true;
+                ToggleSelected();
+            }
+        };
+
+        toggleBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            ToggleSelected();
+        };
+        allBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            Array.Fill(watched, true);
+            RefreshRows(candidateList.SelectedItem ?? 0);
+        };
+        noneBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            Array.Fill(watched, false);
+            RefreshRows(candidateList.SelectedItem ?? 0);
+        };
+        saveBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            try
+            {
+                List<SecretLeakCandidate> excluded = [];
+                for (int index = 0; index < candidates.Count; index++)
+                {
+                    if (!watched[index])
+                    {
+                        excluded.Add(candidates[index]);
+                    }
+                }
+
+                _ = TuiAsyncBridge.RunOffUiContext(() => engine.UpdateSecretWatchExclusionsAsync(
+                    projectId,
+                    secretName,
+                    [.. candidates.Select(c => c.MatchSha256)],
+                    excluded));
+
+                confirmed = true;
+                int watchedCount = candidates.Count - excluded.Count;
+                _ = MessageBox.Query(
+                    app,
+                    loc.Format("tui.secret.watch.title", secretName),
+                    loc.Format("tui.secret.watch.saved_notice", secretName, watchedCount, excluded.Count),
+                    loc.GetString("tui.dialog.ok"));
+                app.RequestStop(watchDialog);
+            }
+            catch (Exception ex) when (IsHandledException(ex))
+            {
+                _ = MessageBox.ErrorQuery(
+                    app,
+                    loc.Format("tui.secret.watch.title", secretName),
+                    ex.Message,
+                    loc.GetString("tui.dialog.ok"));
+            }
+        };
+        cancelBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            app.RequestStop(watchDialog);
+        };
+
+        watchDialog.Add(headerView, candidateList, toggleBtn, allBtn, noneBtn);
+        watchDialog.AddButton(saveBtn);
+        watchDialog.AddButton(cancelBtn);
+        RefreshRows(0);
+        candidateList.SetFocus();
+        app.Run(watchDialog);
+        return confirmed;
     }
 
     private static string? PromptConfirmedPassphrase(
