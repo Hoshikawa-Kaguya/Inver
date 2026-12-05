@@ -56,6 +56,7 @@ inver [全局前置选项] <command> [子命令] [参数与选项]
 |---|---|
 | `inver` / `inver tui` | 启动全屏 `Terminal.Gui v2` 交互式 TUI 主控制台 |
 | `inver setup` | 初始化或幂等更新本机配置与基准库（远端同步或纯本地模式） |
+| `inver config <list\|get\|set\|reset>` | 查看或修改本机同步授权策略、运行偏好、主题驱动与护栏阈值 |
 | `inver doctor` | 检查 `git`、本机配置、基准库、系统密钥链与各 AI Agent 挂载状态 |
 | `inver scan` | 扫描开发根目录发现 Git 仓库并标注纳管状态 |
 | `inver project <add\|blank\|clone>` | 纳管新工程、创建零 Token 空白上下文骨架或在新机克隆受管工程 |
@@ -67,7 +68,8 @@ inver [全局前置选项] <command> [子命令] [参数与选项]
 | `inver sync [project]` | 按四方同步状态机自动执行对齐、拉取、推送或无冲突双向合并 |
 | `inver alert <list\|record>` | 查看或记录跨机同步告警（Sync Alert） |
 | `inver conflict <list\|resolve\|assist>` | 查看上下文冲突、按策略解决冲突或启动无头 Agent 协助 |
-| `inver secret <init\|unlock\|passwd\|list\|add\|rm>` | 管理端到端加密凭据（E2EE）、系统密钥链解锁与主口令轮换 |
+| `inver secret <status\|init\|unlock\|passwd\|list\|add\|rm\|materialize>` | 管理端到端加密凭据（E2EE）、状态查询、密钥链解锁、物化解密与主口令轮换 |
+| `inver leak <list\|allow\|skip-local\|revoke>` | 审阅、批准或撤销跨设备**泄漏豁免**与纯本机**本地跳过机密** |
 | `inver rules <status\|inject\|eject>` | 检查、幂等注入/跨语言切换或无痕卸载多 Agent 规则块与 MCP 配置 |
 | `inver mcp` | 启动内置 stdio MCP Server（提供 13 项上下文治理工具） |
 | `inver --version` / `-v` / `version` | 输出 Inver 版本号 |
@@ -358,22 +360,56 @@ inver conflict assist <project> [--agent <alias>]
 Inver 采用端到端加密（Argon2id 密钥派生 + AES-256-GCM 认证加密，绑定工程 ID 与文件路径作为 AAD）：仅将 `.invsec` 密文写入工程上下文并跨设备同步，明文仅存在于受控的本机隔离区（不进入 Git 跟踪），主密钥（VDK）托管于操作系统密钥链。
 
 ```text
+inver secret status [project]
 inver secret init [--passphrase <pwd>]
 inver secret unlock [--passphrase <pwd> | --recovery <key>]
 inver secret passwd [--new-passphrase <pwd>]
 inver secret list <project>
 inver secret add <project> <name> (--file <path> | --value <text>)
 inver secret rm <project> <name>
+inver secret materialize [project]
 ```
 
 | 子命令 | 选项与参数 | 说明 |
 |---|---|---|
+| `status` | `[project]` | 查看基准库加密启用态、本机密钥链后端与解锁态；传入工程时同步显示该工程加密凭据总数与已解密数。 |
 | `init` | `[--passphrase <pwd>]` | 首次为基准库启用 E2EE 凭据加密：生成 256-bit VDK 托管至本机密钥链，提交并推送 `vault.meta.json`，同时**仅展示一次**应急恢复密钥（请离线妥善保存）。未传 `--passphrase` 时交互式隐式输入。 |
 | `unlock` | `[--passphrase <pwd>]`<br>`[--recovery <key>]` | 在新设备或未解锁本机上，使用主口令（亦可通过 `INVER_PASSPHRASE` 环境变量或交互输入提供）或应急恢复密钥解锁 VDK 并存入系统密钥链。 |
 | `passwd` | `[--new-passphrase <pwd>]` | 轮换基准库主口令（需先解锁本机 VDK）。仅用新口令重新包裹 VDK 并更新 `vault.meta.json`，**无需重写任何历史 `.invsec` 密文**。 |
 | `list` | `<project>` | 列出该受管工程已登记的全部加密凭据名称、密文字节大小、本机解密状态与本机隔离明文路径；**绝不输出明文内容**。 |
-| `add` | `<project> <name>`<br>`--file <path>` 或 `--value <text>` | 加密并新增/覆盖单份凭据（`--file` 与 `--value` 二选一），写入 `secrets/<name>.invsec` 并物化本机明文副本；随后执行 `inver push` 即可安全同步密文。 |
+| `add` | `<project> <name>`<br>`--file <path>` 或 `--value <text>` | 加密并新增/覆盖单份凭据（`--file` 与 `--value` 二选一），写入 `secrets/<name>.invsec` 并物化本机明文副本；使用 `--file` 时**整个文件的全部内容都会被完整加密作为一份凭据**（只读复制，不删原文件）。 |
 | `rm` | `<project> <name>` | 移除指定凭据的入库 `.invsec` 密文与本机隔离明文副本。 |
+| `materialize` | `[project]` | 使用本机已解锁主密钥，将指定工程或全部已初始化工程的 `.invsec` 密文解密物化至 `secrets-plain/`。 |
+
+### 6.1 防泄漏豁免与本地跳过机密（`inver leak`）
+
+```text
+inver leak list <project>
+inver leak allow <project> <rel-path> [--whole-file] [--allow-known-secret] [--reason <text>]
+inver leak skip-local <project> <path> [--reason <text>]
+inver leak revoke <project> <id-or-path> [--local]
+```
+
+| 子命令 | 说明 |
+|---|---|
+| `list <project>` | 列出该工程跨设备同步的**泄漏豁免（Leak Exemption）**与纯本机存放的**本地跳过机密（Local-Only Skip）**。 |
+| `allow <project> <rel-path>` | 扫描目标文档并将当前未豁免命中记录为指纹级（路径 + 规则 + SHA-256 哈希）或 `--whole-file` 泄漏豁免写入 `manifest.json`；命中本工程真实已知加密凭据时必须显式附加 `--allow-known-secret`。 |
+| `skip-local <project> <path>` | 标记仅限本机存放、绝不上云的机密文件：传入外部绝对路径时登记为导入源地跳过；传入上下文相对路径时自动移入受 `.gitignore` 排除且收紧权限的 `secrets-local/` 并移出 Git 索引。 |
+| `revoke <project> <id-or-path>` | 撤销指定的泄漏豁免或本地跳过记录（撤销本地跳过不会删除磁盘文件）。 |
+
+### 6.2 独立本机配置管理（`inver config`）
+
+```text
+inver config list
+inver config get <key>
+inver config set <key> <value>
+inver config reset <key>
+```
+
+与 TUI 底部 `Co̲nfig` 配置中心共用全部键名与校验规则，覆盖：
+- **同步与权限授权**：`sync.assistedRepoPush`（`ask`/`auto`/`off`）、`sync.dirtyWorktreePush`（`ask`/`off`）、`sync.staleEvidence`（`ask`/`ignore`/`off`）、`sync.autoPullCode`（`true`/`false`）
+- **运行与界面偏好**：`agent.default`、`tui.theme`（`dark`/`default`）、`tui.driver`（`auto`/`windows`/`ansi`）、`tui.autoLaunch`、`language`、`scan.maxDepth`
+- **护栏与体检阈值**：`limits.maxEvidenceFileBytes`、`limits.maxEvidenceTotalBytes`、`limits.maxStateLines`、`limits.lowRiskMaxLoc`、`limits.lowRiskMaxFiles`、`limits.highRiskMinLoc`、`limits.highRiskMinFiles`
 
 示例：
 
@@ -467,22 +503,25 @@ inver [--lang <code>] mcp
 
 ## 8. 交互式 TUI 快捷键速查
 
-运行 `inver` 或 `inver tui` 进入全屏控制台后，可使用底部状态栏或键盘快捷键操作当前选中的受管工程：
+运行 `inver` 或 `inver tui` 进入全屏深色交互控制台后，底部快捷栏以词内单字母下划线标注快捷键（`F5` 功能键保留键名）：
 
-| 按键 | 功能 |
-|---|---|
-| `A` | 扫描开发根目录并纳管新发现的 Git 仓库 |
-| `S` | 对当前工程执行智能同步（`sync`） |
-| `P` | 对当前工程执行拉取（`pull`） |
-| `U` | 对当前工程执行推送（`push`） |
-| `I` | 启动静态体检与无头 AI Agent 初始化（`init`） |
-| `B` | 为当前工程创建零 Token 空白上下文骨架（`project blank`） |
-| `M` | 从外部目录安全导入旧文档（`import`） |
-| `C` | 查看冲突并执行冲突处理/协助（`conflict`） |
-| `K` | 打开加密凭据与系统密钥链状态面板（`secret`） |
-| `R` | 打开 AI Agent 规则挂载与 MCP 状态面板（`rules`） |
-| `F5` | 联网刷新全部受管工程状态（执行只读 `fetch`） |
-| `Q` | 退出 TUI 主控制台 |
+| 底部显示 | 按键 | 功能 |
+|---|---|---|
+| `Sc̲an` | `A` | 扫描开发根目录并弹出勾选清单纳管选定的 Git 仓库 |
+| `S̲ync` | `S` | 对当前工程执行智能同步（遇阻断弹出交互授权、泄漏明细或克隆/告警引导） |
+| `P̲ull` | `P` | 对当前工程执行拉取（`pull`） |
+| `Pu̲sh` | `U` | 对当前工程执行推送（支持代码仓辅助推送确认、过期证据一键降级与泄漏豁免/本地跳过） |
+| `I̲nit` | `I` | 展示完整零 Token 静态体检（含语言占比与 Git 历史），支持临时选 Agent 启动无头初始化 |
+| `B̲lank` | `B` | 为当前工程创建零 Token 空白上下文骨架（`project blank`） |
+| `Im̲port` | `M` | 从外部目录预分类并导入（展示总大小、活跃阶段绑定与疑似凭据三态处置） |
+| `C̲onflict` | `C` | 查看上下文冲突文件，支持逐文件选保留本机/采用远端或启动无头 Agent 协助/诊断 |
+| `Se̲cret` | `E`（兼容 `K`） | 打开完整加密凭据管理窗（初始化/解锁/新建多行/添加现有文件/删除/物化/换口令）及泄漏豁免与本地跳过管理页 |
+| `R̲ules` | `R` | 按单个 Agent 勾选挂载/升级或无痕卸载规则与 MCP，支持切换目标规则语言 |
+| `Co̲nfig` | `O` | 打开独立配置中心（同步授权策略、运行与主题语言偏好、7 项护栏阈值，保存即生效） |
+| `F5 Refresh` | `F5` | 联网刷新全部受管工程状态（执行只读 `fetch`） |
+| `Q̲uit` | `Q` | 退出 TUI 主控制台 |
+
+> **无头 Agent 会话窗快捷键**：输出区自动换行、禁用横向滚动并采用 CJK 友好 Markdown 渲染与动态工作态图标；多行输入区按 `Enter` 发送，按 `Shift+Enter` / `Ctrl+Enter` / `Ctrl+J` 换行，输入 `/done`、`/exit`、`/quit` 或按 `Esc` 结束关闭。
 
 ---
 

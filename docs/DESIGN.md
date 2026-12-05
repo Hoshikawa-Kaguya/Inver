@@ -7,6 +7,7 @@
 - [内置 stdio MCP 作为 AI Agent 的主交互接口](./adr/0002-mcp-primary-agent-interface.md)
 - [同仓客户端信封加密凭据与系统密钥链托管](./adr/0003-client-side-e2ee-secrets.md)
 - [Zero-LLM 核心与托管本机无头 Agent 初始化编排](./adr/0004-headless-agent-orchestration.md)
+- [敏感拦截三态模型与人工独占治理边界](./adr/0005-leak-exemption-and-local-skip.md)
 
 ---
 
@@ -201,7 +202,8 @@ sequenceDiagram
 |---|---|---|---|
 | `registry.json` | 基准库 `meta` 分支 | 跨设备同步 | `schemaVersion`、`projects[]`（`id`、`relPath`、`displayName`、`repoUrl`、`branch`、`initialized`、`createdAt`、`archived`） |
 | `vault.meta.json` | 基准库 `meta` 分支 | 跨设备同步 | `schemaVersion`、`vaultId`、`encryptionEnabled`、`kdfParams`（Argon2id 参数与盐）、`wrappedVdk`、`recoveryWrappedVdk` |
-| `config.json` | Windows `%APPDATA%\inver\config.json`<br>Linux/macOS `~/.config/inver/config.json` | 仅本机 | `deviceId`、`deviceName`、`language`（`auto` / `zh-CN` / `en-US` 等）、`devRoot`、`vaultPath`、`vaultRemote`（可空）、`mode`（`synced` / `local`）、`defaultAgent`、`autoLaunchTui`（`always` / `onAttention` / `off`）、`scanMaxDepth`、`enabledProjects`（可选单机过滤）、`limits`（文件体积与体检阈值覆盖） |
+| `config.json` | Windows `%APPDATA%\inver\config.json`<br>Linux/macOS `~/.config/inver/config.json` | 仅本机 | `deviceId`、`deviceName`、`language`、`devRoot`、`vaultPath`、`vaultRemote`、`mode`、`defaultAgent`、`autoLaunchTui`、`scanMaxDepth`、`enabledProjects`、`limits`、`sync`（**代码仓辅助推送** / 脏工作区 / 过期证据 / 拉取快进代码策略）、`tui`（深色主题与终端驱动偏好） |
+| `local-skips.json` | `<VaultPath>/local-skips.json` | 仅本机 | 各工程已登记的**本地跳过机密（Local-Only Skip）**台账，绝不上云 |
 
 ---
 
@@ -220,9 +222,10 @@ sequenceDiagram
 ├── archive/               # 已完结阶段的计划与笔记归档
 ├── evidence/              # 活跃证据：绑定当前阶段的轻量验证脚本/关键日志/必要截图
 ├── secrets/               # 加密凭据密文（*.invsec），逐文件加密入库
-├── .gitignore             # 固定忽略 scratch/ 与 secrets-plain/
+├── .gitignore             # 固定忽略 scratch/、secrets-plain/ 与 secrets-local/
 ├── scratch/               # 本地临时区（不入库）：构建产物、大压缩包、原始 dump
-└── secrets-plain/         # 本机解密隔离区（不入库，权限收紧）
+├── secrets-plain/         # 本机解密隔离区（不入库，权限收紧）
+└── secrets-local/         # 本地跳过机密隔离区（不入库、绝不上云，权限收紧）
 ```
 
 ### 3.2 四层内容治理矩阵
@@ -293,7 +296,7 @@ sequenceDiagram
 | 本机代码提交状态 | 领先 `origin`（已 commit 未 push） | **阻断推送** | CLI 提示用户自行 `git push`（可传 `--push-repo` 显式授权）；TUI 提供确认按钮“先执行 `git push` 再推上下文” |
 | 基准远端上下文更新 | 基准远端分支存在本机未拉取的新提交 | **阻断推送** | 先执行 Pull/合并流程再推送 |
 | 活跃证据治理 | 存在归属已关闭阶段或超体积的 `evidence/` 文件 | **拦截提醒** | TUI 一键移入本机 `scratch/`、删除或续绑至当前活跃阶段 |
-| 明文凭据泄漏检查 | 持久上下文或活跃证据命中已知凭据值或高危密钥模式 | **硬阻断** | 定位具体文件与行号，要求脱敏或转存为**加密凭据** |
+| 明文凭据泄漏检查 | 持久上下文或活跃证据命中已知凭据值或高危密钥模式 | **硬阻断** | 全链路定位具体文件、行号、规则与打码片段；开发者可在审阅后转为**加密凭据**、批准跨设备指纹**泄漏豁免**（高危已知真实凭据需二次强确认），或标记**本地跳过机密**自动迁至 `secrets-local/` 绝不上云 |
 | 代码未变但上下文有改 | `HEAD == anchor.commitSha` 且上下文有改动 | **正常放行** | 仅推送上下文分支并刷新锚点时间（支持纯调研/规划） |
 
 ### 4.2 拉取前置检查（Pull / 切换至本机前）
@@ -360,9 +363,9 @@ Inver 通过 `inver mcp` 以标准 stdio JSON-RPC 2.0 暴露工具集，AI Agent
 3. **跨平台密钥托管与无头退路**：
    - **桌面环境默认**：将解密后的 VDK 托管至 Windows Credential Manager / macOS Keychain / Linux Secret Service（`libsecret`），实现日常拉取/推送全自动无感加解密。
    - **无头 Linux / 无密钥链退路**：自动按序支持 `INVER_PASSPHRASE` 环境变量 → 交互式终端输入口令 → 用户显式启用的 `0600` 权限本地密钥文件（并在 CLI/TUI 明确标示“文件托管降级模式”）。
-4. **防泄漏双保险**：
-   - 本机解密目录 `secrets-plain/` 位于 `.gitignore` 忽略列表中，创建时收紧文件系统权限（Linux/macOS `chmod 0700 / 0600`，Windows 仅限当前用户访问控制列表）。
-   - MCP 与 Push 前置检查共享一套凭据泄漏扫描器：一方面精确比对本工程已解密凭据的字面值，另一方面匹配常见 API Key / Private Key / Bearer Token 模式，命中即阻断写入或推送。
+4. **防泄漏三态治理**：
+   - 本机解密目录 `secrets-plain/` 与本地跳过目录 `secrets-local/` 均位于 `.gitignore` 忽略列表中，创建时收紧文件系统权限；
+   - 防泄漏扫描器结合占位符/低熵过滤与结构化整文件凭据精准值提取减少误报；开发者审阅命中明细后可按三态处置：跨设备加密同步的**加密凭据**、写入 `manifest.json` 跨机同步指纹的**泄漏豁免**，以及仅存本机绝不上云的**本地跳过机密**；MCP 仅只读尊重已有豁免，绝不暴露自助豁免或跳过接口。
 
 ---
 
@@ -462,11 +465,13 @@ Inver 通过统一驱动抽象封装本机已安装的三款主流 Agent CLI，�
 │ [+] Tool/colab-hso (未纳管)  │ ─────────────────────────────────────────────────────────────── │
 │                             │ 建议动作: 请先将 ProcMaid 代码 push 到 origin，再推送上下文        │
 ├─────────────────────────────┴─────────────────────────────────────────────────────────────────┤
-│ [A]Scan [S]ync [P]ull [U]Push [I]nit [B]lank [M]Import [C]onflict [K]Secret [R]ules [Q]uit  │
+│ Sc̲an S̲ync P̲ull Pu̲sh I̲nit B̲lank Im̲port C̲onflict Se̲cret R̲ules Co̲nfig F5 Refresh Q̲uit  │
 └─────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- 触发 **Init / Import 重构 / Conflict Agent 协助** 时，右侧面板或弹出模态视图切换为**无头 Agent 托管会话窗**：上方流式显示 Agent 探索轨迹与提出的问题，下方提供输入框与快捷操作（发送回答 / 确认 Diff / 中止进程）。
+- 全局默认启用 `Dark` 深色主题（可在 `Co̲nfig` 中切换），主界面右侧详情与操作日志支持自动换行不截断；底部快捷栏统一采用词内单字母下划线展示（`Se̲cret` 静默兼容旧键 `K`，功能键保留 `F5 Refresh`）。
+- 触发 **Init / Import 重构 / Conflict Agent 协助** 时弹出**无头 Agent 托管会话窗**：输出区基于 `Terminal.Gui` 原生 `Markdown` 控件与 `Markdig` `UseCjkFriendlyEmphasis()` 渲染（禁用横向滚动、中文精确折行、80ms 节流与智能滚底），工作期间展示动态 `SpinnerView` 图标与实时动作/耗时；下方提供 4 行可滚动多行输入区（`Enter` 发送，`Shift+Enter` / `Ctrl+Enter` / `Ctrl+J` 换行，支持 `/done`、`/exit`、`/quit` 或 `Esc` 结束）。
+- 独立 **`Co̲nfig`** 中心集中配置**代码仓辅助推送**策略（`ask`/`auto`/`off`）、脏工作区策略、过期证据策略、拉取快进代码开关、默认无头 Agent、主题、语言、自动拉起、扫描深度、终端驱动与 7 项阈值并即时生效；**`Se̲cret`** 窗口集成凭据初始化/解锁/换口令/物化/新建多行/添加现有文件（附整文件加密警示）/删除，以及**泄漏豁免**与**本地跳过机密**审阅撤销。
 - 状态徽章约定：`[✓]` 已对齐、`[↓]` 需拉取、`[↑]` 需推送、`[⚡]` 存在冲突、`[!]` 存在 Sync Alert 或阻断异常、`[○]` 已纳管待初始化、`[未克隆]` 本机缺少代码仓、`[+]` 发现未纳管工程。
 
 ### 9.2 CLI 子命令总表
@@ -477,6 +482,7 @@ Inver 通过统一驱动抽象封装本机已安装的三款主流 Agent CLI，�
 |---|---|
 | `inver [--lang <code>] [--focus <project>]` / `inver tui` | 启动 Terminal.Gui v2 交互式主界面（可选直接聚焦到指定受管工程） |
 | `inver setup` | 幂等初始化或更新本机配置与基准库（支持远端同步或 `--local` 纯本地模式，自动适配 SHA-1/SHA-256 仓库） |
+| `inver config list\|get\|set\|reset` | 与 TUI `Co̲nfig` 共用键名与校验规则，管理同步授权策略、运行偏好与阈值 |
 | `inver doctor` | 检查 `git`、本机配置、密钥链/退路状态、已装 Agent CLI 及规则挂载健康度 |
 | `inver scan [--depth <n>]` | 扫描**开发根目录**下的 Git 仓库并标示已纳管与未纳管状态 |
 | `inver project add\|blank\|clone <path-or-id>` | 纳管新工程、为零 Token 新工程创建空白骨架，或按注册表 `repoUrl` 在新设备克隆缺失工程 |
@@ -488,7 +494,8 @@ Inver 通过统一驱动抽象封装本机已安装的三款主流 Agent CLI，�
 | `inver sync [project]` | 按四方同步状态机智能判定并执行安全双向对齐 |
 | `inver alert list\|record` | 查看未决跨机同步告警，或为缺失代码锚点记录跨机告警 |
 | `inver conflict list\|resolve\|assist` | 查看上下文冲突、按 `--ours`/`--theirs` 解决冲突，或启动无头 Agent 协助 |
-| `inver secret init\|unlock\|passwd\|list\|add\|rm` | 启用 E2EE 加密、解锁本机密钥链、轮换主口令及管理加密凭据 |
+| `inver secret status\|init\|unlock\|passwd\|list\|add\|rm\|materialize` | 查看加密/解锁态、启用 E2EE、解锁密钥链、轮换主口令、管理并物化加密凭据 |
+| `inver leak list\|allow\|skip-local\|revoke` | 审阅、批准与撤销跨机**泄漏豁免**及纯本机**本地跳过机密** |
 | `inver rules status\|inject\|eject [--agent <alias\|all>] [--lang <code>]` | 管理多 Agent 全局规则标记块（支持跨语言原地切换）与 MCP 配置挂载/无痕卸载 |
 | `inver mcp` | 启动标准 stdio MCP Server（由各 AI Agent 自动拉起） |
 
