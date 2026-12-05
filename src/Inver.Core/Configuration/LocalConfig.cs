@@ -81,6 +81,153 @@ public sealed class LocalConfig
     /// 体积护栏与静态体检阈值配置。
     /// </summary>
     public InverLimits Limits { get; set; } = new();
+
+    /// <summary>
+    /// 同步护栏与权限授权策略配置。
+    /// </summary>
+    public SyncPolicyConfig Sync { get; set; } = new();
+
+    /// <summary>
+    /// 交互式 TUI 主题与终端输入驱动偏好配置。
+    /// </summary>
+    public TuiConfig Tui { get; set; } = new();
+}
+
+/// <summary>
+/// 同步前置护栏与受控授权策略配置。
+/// </summary>
+public sealed class SyncPolicyConfig
+{
+    /// <summary>
+    /// 代码仓存在已提交未推送提交时的代码仓辅助推送策略。
+    /// </summary>
+    public AssistedRepoPushPolicy AssistedRepoPush { get; set; } = AssistedRepoPushPolicy.Ask;
+
+    /// <summary>
+    /// 代码仓存在未提交改动时推送工程上下文的交互策略。
+    /// </summary>
+    public DirtyWorktreePushPolicy DirtyWorktreePush { get; set; } = DirtyWorktreePushPolicy.Ask;
+
+    /// <summary>
+    /// 存在归属已完结阶段的过期活跃证据时的处置策略。
+    /// </summary>
+    public StaleEvidencePolicy StaleEvidence { get; set; } = StaleEvidencePolicy.Ask;
+
+    /// <summary>
+    /// 拉取工程上下文时是否默认协同执行代码仓库 <c>git pull --ff-only</c>。
+    /// </summary>
+    public bool AutoPullCode { get; set; } = true;
+}
+
+/// <summary>
+/// 代码仓辅助推送（Assisted Repo Push）策略。
+/// </summary>
+public enum AssistedRepoPushPolicy
+{
+    /// <summary>
+    /// 遇到已提交未推送代码时弹窗请求开发者单次确认。
+    /// </summary>
+    Ask,
+
+    /// <summary>
+    /// 代码仓工作区干净且领先上游时自动代执行 <c>git push</c>（绝不自动 commit）。
+    /// </summary>
+    Auto,
+
+    /// <summary>
+    /// 严格阻断，要求开发者手动推送代码仓。
+    /// </summary>
+    Off,
+}
+
+/// <summary>
+/// 代码仓存在未提交改动时推送上下文的策略。
+/// </summary>
+public enum DirtyWorktreePushPolicy
+{
+    /// <summary>
+    /// 在 TUI 中弹窗二次确认是否临时允许脏工作区推送。
+    /// </summary>
+    Ask,
+
+    /// <summary>
+    /// 严格阻断，不在 TUI 中提供临时放行。
+    /// </summary>
+    Off,
+}
+
+/// <summary>
+/// 推送前检测到过期活跃证据时的处置策略。
+/// </summary>
+public enum StaleEvidencePolicy
+{
+    /// <summary>
+    /// 弹窗提示开发者一键降级至本地临时区或临时放行。
+    /// </summary>
+    Ask,
+
+    /// <summary>
+    /// 自动忽略过期活跃证据提醒并继续推送。
+    /// </summary>
+    Ignore,
+
+    /// <summary>
+    /// 严格阻断，要求先手动清理或降级过期证据。
+    /// </summary>
+    Off,
+}
+
+/// <summary>
+/// 交互式 TUI 界面与输入驱动偏好配置。
+/// </summary>
+public sealed class TuiConfig
+{
+    /// <summary>
+    /// TUI 全局配色主题。
+    /// </summary>
+    public TuiThemeMode Theme { get; set; } = TuiThemeMode.Dark;
+
+    /// <summary>
+    /// 终端输入输出驱动选择策略。
+    /// </summary>
+    public TerminalDriverMode TerminalDriver { get; set; } = TerminalDriverMode.Auto;
+}
+
+/// <summary>
+/// TUI 内置配色主题选项。
+/// </summary>
+public enum TuiThemeMode
+{
+    /// <summary>
+    /// 统一深色主题，保持主界面与弹窗一致的暗色底。
+    /// </summary>
+    Dark,
+
+    /// <summary>
+    /// Terminal.Gui 默认主题。
+    /// </summary>
+    Default,
+}
+
+/// <summary>
+/// Terminal.Gui 终端驱动选择策略。
+/// </summary>
+public enum TerminalDriverMode
+{
+    /// <summary>
+    /// 自动适配（Windows 优先原生 windows 驱动以支持 Shift+Enter / Ctrl+Enter，其他平台使用 ansi 驱动并协商 Kitty CSI-u）。
+    /// </summary>
+    Auto,
+
+    /// <summary>
+    /// 强制使用 Windows 原生控制台驱动。
+    /// </summary>
+    Windows,
+
+    /// <summary>
+    /// 强制使用跨平台 ANSI / Kitty CSI-u 驱动。
+    /// </summary>
+    Ansi,
 }
 
 /// <summary>

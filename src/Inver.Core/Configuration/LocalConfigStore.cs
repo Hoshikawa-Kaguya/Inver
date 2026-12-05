@@ -82,6 +82,10 @@ public sealed class LocalConfigStore
             throw new InvalidDataException($"配置文件反序列化结果为空: {_configPath}");
         }
 
+        config.EnabledProjects ??= [];
+        config.Limits ??= new InverLimits();
+        config.Sync ??= new SyncPolicyConfig();
+        config.Tui ??= new TuiConfig();
         return config;
     }
 
