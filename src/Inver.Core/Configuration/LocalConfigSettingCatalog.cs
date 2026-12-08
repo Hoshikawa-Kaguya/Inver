@@ -141,6 +141,18 @@ public static class LocalConfigSettingCatalog
         },
         new()
         {
+            Key = "sync.autoSyncMetaOnStartup",
+            Section = ConfigSection.Sync,
+            LabelKey = "config.key.sync.autoSyncMetaOnStartup.label",
+            DescriptionKey = "config.key.sync.autoSyncMetaOnStartup.desc",
+            AllowedValues = ["true", "false"],
+            DefaultValue = "true",
+            Getter = cfg => cfg.Sync.AutoSyncMetaOnStartup ? "true" : "false",
+            Setter = (cfg, raw, _) => cfg.Sync.AutoSyncMetaOnStartup = ParseBool(raw, "sync.autoSyncMetaOnStartup"),
+            Resetter = cfg => cfg.Sync.AutoSyncMetaOnStartup = true,
+        },
+        new()
+        {
             Key = "agent.default",
             Section = ConfigSection.Runtime,
             LabelKey = "config.key.agent.default.label",

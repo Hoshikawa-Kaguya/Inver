@@ -176,12 +176,146 @@ public sealed class VaultRepositoryIntegrationTests : IDisposable
         _ = await vaultA.RegisterProjectAsync("Projects/FromA", pushMetaIfSynced: false);
         _ = await vaultB.RegisterProjectAsync("Projects/FromB", pushMetaIfSynced: true);
 
-        // 设备 A 执行 FetchVaultAsync 应自动按工程 ID 并集自愈合并两个注册表而非在 --ff-only 处永久崩溃。
+        // 设备 A 执行 FetchVaultAsync 应自动按工程 ID 并集自愈合并两个注册表并双向补推，使设备 B 随即可拉回 FromA。
         await vaultA.FetchVaultAsync();
         VaultRegistry merged = await vaultA.LoadRegistryAsync();
         Assert.Equal(2, merged.Projects.Count);
         Assert.NotNull(merged.FindByRelativePath("Projects/FromA"));
         Assert.NotNull(merged.FindByRelativePath("Projects/FromB"));
+
+        VaultMetaSyncResult syncB = await vaultB.TrySyncMetaWithRemoteAsync(pushIfAhead: true);
+        Assert.True(syncB.IsSuccess);
+        Assert.True(syncB.MetaUpdatedFromRemote);
+        Assert.False(syncB.MetaPushedToRemote);
+
+        VaultRegistry regB = await vaultB.LoadRegistryAsync();
+        Assert.Equal(2, regB.Projects.Count);
+        Assert.NotNull(regB.FindByRelativePath("Projects/FromA"));
+        Assert.NotNull(regB.FindByRelativePath("Projects/FromB"));
+    }
+
+    [Fact]
+    public async Task TrySyncMetaWithRemoteAsync_PushesOfflineRegistration_And_DegradesGracefullyWhenOffline()
+    {
+        string remoteVaultBare = Path.Combine(_sandboxDir, "remote-vault-bidir.git");
+        await InitBareRepoAsync(remoteVaultBare);
+
+        string devRootA = Path.Combine(_sandboxDir, "devBidirA");
+        string devRootB = Path.Combine(_sandboxDir, "devBidirB");
+        await CreateLocalRepoWithInitialCommitAsync(Path.Combine(devRootA, "Projects", "OfflineA"));
+        await CreateLocalRepoWithInitialCommitAsync(Path.Combine(devRootB, "Projects", "RemoteB"));
+
+        LocalConfig configA = new()
+        {
+            DeviceId = "dev-a",
+            DeviceName = "Desktop-A",
+            DevRoot = devRootA,
+            VaultPath = Path.Combine(_sandboxDir, "vaultBidirA"),
+            VaultRemote = remoteVaultBare,
+            Mode = VaultMode.Synced,
+        };
+        LocalConfig configB = new()
+        {
+            DeviceId = "dev-b",
+            DeviceName = "Laptop-B",
+            DevRoot = devRootB,
+            VaultPath = Path.Combine(_sandboxDir, "vaultBidirB"),
+            VaultRemote = remoteVaultBare,
+            Mode = VaultMode.Synced,
+        };
+
+        VaultRepository vaultA = new(configA, _git);
+        await vaultA.InitializeVaultAsync();
+        VaultRepository vaultB = new(configB, _git);
+        await vaultB.InitializeVaultAsync();
+
+        // 设备 A 离线登记工程（仅提交本地 meta），随后恢复联网执行双向 meta 同步应自动补推至基准远端。
+        _ = await vaultA.RegisterProjectAsync("Projects/OfflineA", pushMetaIfSynced: false);
+        VaultMetaSyncResult pushBackResult = await vaultA.TrySyncMetaWithRemoteAsync(
+            networkTimeout: TimeSpan.FromSeconds(VaultRepository.DEFAULT_AUTO_META_SYNC_TIMEOUT_SECONDS),
+            pushIfAhead: true);
+        Assert.True(pushBackResult.IsSuccess);
+        Assert.True(pushBackResult.MetaPushedToRemote);
+        Assert.False(pushBackResult.MetaPushFailed);
+
+        // 设备 B 同步后应立即可见 OfflineA。
+        VaultMetaSyncResult pullOnB = await vaultB.TrySyncMetaWithRemoteAsync(pushIfAhead: true);
+        Assert.True(pullOnB.IsSuccess);
+        Assert.True(pullOnB.MetaUpdatedFromRemote);
+        Assert.NotNull((await vaultB.LoadRegistryAsync()).FindByRelativePath("Projects/OfflineA"));
+
+        // 模拟断网（删除远端裸仓）：非抛错接口应优雅降级返回失败，而本地状态探测保持可用。
+        ForceDeleteDirectory(remoteVaultBare);
+        VaultMetaSyncResult offlineResult = await vaultA.TrySyncMetaWithRemoteAsync(
+            networkTimeout: TimeSpan.FromSeconds(VaultRepository.DEFAULT_AUTO_META_SYNC_TIMEOUT_SECONDS),
+            pushIfAhead: true);
+        Assert.False(offlineResult.IsSuccess);
+        Assert.False(string.IsNullOrWhiteSpace(offlineResult.ErrorMessage));
+
+        IReadOnlyList<FourWayStatus> localStatuses = await vaultA.InspectAllStatusesAsync(
+            fetchVault: false,
+            fetchCodeRemotes: false);
+        Assert.Single(localStatuses);
+        Assert.Equal("Projects/OfflineA", localStatuses[0].Project.RelPath);
+    }
+
+    [Fact]
+    public async Task RegisterProjectsAsync_MergesRemoteMetaBeforeBatchPush_WithoutDuplicateEntries()
+    {
+        string remoteVaultBare = Path.Combine(_sandboxDir, "remote-vault-batch-reg.git");
+        await InitBareRepoAsync(remoteVaultBare);
+
+        string devRootA = Path.Combine(_sandboxDir, "devBatchRegA");
+        string devRootB = Path.Combine(_sandboxDir, "devBatchRegB");
+        await CreateLocalRepoWithInitialCommitAsync(Path.Combine(devRootA, "Projects", "Shared"));
+        await CreateLocalRepoWithInitialCommitAsync(Path.Combine(devRootA, "Projects", "OnlyA"));
+        await CreateLocalRepoWithInitialCommitAsync(Path.Combine(devRootB, "Projects", "Shared"));
+        await CreateLocalRepoWithInitialCommitAsync(Path.Combine(devRootB, "Projects", "OnlyB"));
+
+        VaultRepository vaultA = new(
+            new LocalConfig
+            {
+                DeviceId = "dev-a",
+                DeviceName = "Desktop-A",
+                DevRoot = devRootA,
+                VaultPath = Path.Combine(_sandboxDir, "vaultBatchRegA"),
+                VaultRemote = remoteVaultBare,
+                Mode = VaultMode.Synced,
+            },
+            _git);
+        VaultRepository vaultB = new(
+            new LocalConfig
+            {
+                DeviceId = "dev-b",
+                DeviceName = "Laptop-B",
+                DevRoot = devRootB,
+                VaultPath = Path.Combine(_sandboxDir, "vaultBatchRegB"),
+                VaultRemote = remoteVaultBare,
+                Mode = VaultMode.Synced,
+            },
+            _git);
+
+        await vaultA.InitializeVaultAsync();
+        await vaultB.InitializeVaultAsync();
+
+        // 设备 B 先登记 Shared 与 OnlyB 并推送；设备 A 在本地 meta 滞后时批量纳管含重复大小写路径的工程，绝不应因 non-ff 失败或产生重复条目。
+        _ = await vaultB.RegisterProjectsAsync(["Projects/Shared", "Projects/OnlyB"], pushMetaIfSynced: true);
+        IReadOnlyList<ManagedProjectEntry> enrolledOnA = await vaultA.RegisterProjectsAsync(
+            ["Projects/Shared", "Projects/OnlyA", "projects\\onlya"],
+            pushMetaIfSynced: true);
+
+        Assert.Equal(2, enrolledOnA.Count);
+
+        VaultRegistry regA = await vaultA.LoadRegistryAsync();
+        Assert.Equal(3, regA.Projects.Count);
+
+        VaultMetaSyncResult syncB = await vaultB.TrySyncMetaWithRemoteAsync(pushIfAhead: true);
+        Assert.True(syncB.IsSuccess);
+        VaultRegistry regB = await vaultB.LoadRegistryAsync();
+        Assert.Equal(3, regB.Projects.Count);
+        Assert.NotNull(regB.FindByRelativePath("Projects/OnlyA"));
+        Assert.NotNull(regB.FindByRelativePath("Projects/OnlyB"));
+        Assert.NotNull(regB.FindByRelativePath("Projects/Shared"));
     }
 
     [Fact]

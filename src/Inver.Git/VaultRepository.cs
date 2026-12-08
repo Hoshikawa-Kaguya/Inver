@@ -14,6 +14,11 @@ namespace Inver.Git;
 /// </summary>
 public sealed class VaultRepository
 {
+    /// <summary>
+    /// 自动后台同步基准远端工程注册表（<c>meta</c>）时的默认网络超时时间（15 秒）。
+    /// </summary>
+    public const int DEFAULT_AUTO_META_SYNC_TIMEOUT_SECONDS = 15;
+
     private const string META_LOCK_KEY = "_meta";
     private const string REMOTE_ORIGIN_NAME = "origin";
     private const string ORIGIN_FETCH_REFSPEC = "+refs/heads/*:refs/remotes/origin/*";
@@ -176,8 +181,10 @@ public sealed class VaultRepository
         }
 
         string json = await File.ReadAllTextAsync(Paths.RegistryFilePath, InverFileStore.Utf8NoBom, cancellationToken);
-        return JsonSerializer.Deserialize<VaultRegistry>(json, InverJsonOptions.Default)
+        VaultRegistry registry = JsonSerializer.Deserialize<VaultRegistry>(json, InverJsonOptions.Default)
             ?? new VaultRegistry();
+        _ = registry.Deduplicate();
+        return registry;
     }
 
     /// <summary>
@@ -319,6 +326,122 @@ public sealed class VaultRepository
     }
 
     /// <summary>
+    /// 批量向工程注册表登记多个受管工程，在写入前先拉取并自愈合并远端 <c>meta</c>，提交一次后再统一推送。
+    /// </summary>
+    /// <param name="inputPaths">待纳管的工程相对路径或绝对路径集合。</param>
+    /// <param name="pushMetaIfSynced">远端模式下是否先同步合并并在提交后推送 <c>meta</c> 分支。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>本次请求对应的已纳管受管工程条目列表（幂等去重）。</returns>
+    public async Task<IReadOnlyList<ManagedProjectEntry>> RegisterProjectsAsync(
+        IEnumerable<string> inputPaths,
+        bool pushMetaIfSynced = true,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(inputPaths);
+
+        List<string> uniqueRelPaths = [];
+        HashSet<string> seenRelPaths = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string rawPath in inputPaths)
+        {
+            string normalizedRelPath = RelativePathNormalizer.ToRelativePath(_config.DevRoot, rawPath);
+            if (seenRelPaths.Add(normalizedRelPath))
+            {
+                uniqueRelPaths.Add(normalizedRelPath);
+            }
+        }
+
+        if (uniqueRelPaths.Count == 0)
+        {
+            return [];
+        }
+
+        Dictionary<string, string?> originUrls = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string relPath in uniqueRelPaths)
+        {
+            string localRepoPath = RelativePathNormalizer.ResolveLocalPath(_config.DevRoot, relPath);
+            RepoGitState repoState = await _repoInspector.InspectAsync(localRepoPath, cancellationToken: cancellationToken);
+            originUrls[relPath] = repoState.OriginUrl;
+        }
+
+        await using ProjectLock metaLock = await ProjectLock.AcquireAsync(
+            Paths.VaultRoot,
+            META_LOCK_KEY,
+            cancellationToken: cancellationToken);
+
+        await EnsureMetaWorktreeReadyAsync(cancellationToken);
+        if (pushMetaIfSynced && !IsLocalOnlyMode)
+        {
+            await TryFetchAndSyncMetaUnlockedAsync(networkTimeout: null, cancellationToken);
+        }
+
+        VaultRegistry registry = await LoadRegistryAsync(cancellationToken);
+        List<ManagedProjectEntry> ensured = new(uniqueRelPaths.Count);
+        int mutatedCount = 0;
+
+        foreach (string normalizedRelPath in uniqueRelPaths)
+        {
+            ManagedProjectEntry? existing = registry.FindByRelativePath(normalizedRelPath);
+            if (existing is not null)
+            {
+                if (existing.Archived)
+                {
+                    existing.Archived = false;
+                    mutatedCount++;
+                }
+
+                if (string.IsNullOrWhiteSpace(existing.RepoUrl)
+                    && originUrls.TryGetValue(normalizedRelPath, out string? detectedUrl)
+                    && !string.IsNullOrWhiteSpace(detectedUrl))
+                {
+                    existing.RepoUrl = detectedUrl;
+                    mutatedCount++;
+                }
+
+                ensured.Add(existing);
+                continue;
+            }
+
+            string projectId = ProjectIdGenerator.Generate(normalizedRelPath);
+            string displayName = normalizedRelPath.Split('/').Last();
+            ManagedProjectEntry entry = new()
+            {
+                Id = projectId,
+                RelPath = normalizedRelPath,
+                DisplayName = displayName,
+                RepoUrl = originUrls[normalizedRelPath],
+                Branch = ProjectIdGenerator.GetContextBranchName(projectId),
+                Initialized = false,
+                CreatedAtUtc = DateTimeOffset.UtcNow,
+                Archived = false,
+            };
+            registry.Projects.Add(entry);
+            ensured.Add(entry);
+            mutatedCount++;
+        }
+
+        if (mutatedCount > 0)
+        {
+            _ = registry.Deduplicate();
+            string commitMessage = mutatedCount == 1
+                ? $"inver: 纳管受管工程 {ensured[0].RelPath}"
+                : $"inver: 批量纳管 {mutatedCount} 个受管工程";
+            await InverFileStore.WriteJsonAtomicAsync(Paths.RegistryFilePath, registry, cancellationToken);
+            _ = await CommitWorktreeIfChangedAsync(
+                Paths.MetaWorktreePath,
+                commitMessage,
+                amendIfSingleRootCommit: false,
+                cancellationToken: cancellationToken);
+        }
+
+        if (pushMetaIfSynced && !IsLocalOnlyMode)
+        {
+            await PushMetaWithRetryUnlockedAsync(cancellationToken);
+        }
+
+        return ensured;
+    }
+
+    /// <summary>
     /// 为指定受管工程创建独立孤儿分支、挂载独立 Worktree 并写入零 Token 空白规范骨架与首个代码锚点。
     /// </summary>
     /// <param name="projectIdentifier">受管工程 ID 或相对路径。</param>
@@ -386,6 +509,11 @@ public sealed class VaultRepository
                 META_LOCK_KEY,
                 cancellationToken: cancellationToken);
 
+            if (pushIfSynced && !IsLocalOnlyMode)
+            {
+                await TryFetchAndSyncMetaUnlockedAsync(networkTimeout: null, cancellationToken);
+            }
+
             VaultRegistry registry = await LoadRegistryAsync(cancellationToken);
             ManagedProjectEntry? target = registry.FindById(project.Id);
             if (target is not null && (!target.Initialized || target.RepoUrl != repoState.OriginUrl))
@@ -426,28 +554,119 @@ public sealed class VaultRepository
     }
 
     /// <summary>
-    /// 从基准远端拉取最新分支引用并快进更新本地 <c>meta</c> 工作树；纯本地模式下不执行网络操作。
+    /// 从基准远端拉取最新分支引用、自愈合并本地 <c>meta</c> 工程注册表，并在本机 <c>meta</c> 领先时自动补推；纯本地模式下不执行网络操作。
     /// </summary>
     /// <param name="cancellationToken">取消令牌。</param>
     public async Task FetchVaultAsync(CancellationToken cancellationToken = default)
     {
+        VaultMetaSyncResult result = await TrySyncMetaWithRemoteAsync(
+            networkTimeout: null,
+            pushIfAhead: true,
+            cancellationToken: cancellationToken);
+        if (!result.IsSuccess)
+        {
+            throw new InvalidOperationException($"拉取基准远端引用失败: {result.ErrorMessage}");
+        }
+    }
+
+    /// <summary>
+    /// 与基准远端执行非抛错的 <c>meta</c> 双向同步（拉取全部分支引用 + 自愈合并工程注册表 + 可选在本地领先时自动补推），适用于启动后台同步与离线降级场景。
+    /// </summary>
+    /// <param name="networkTimeout">可选网络超时；未提供时使用默认网络超时。</param>
+    /// <param name="pushIfAhead">合并后若本地 <c>meta</c> 领先基准远端，是否自动补推 <c>meta</c> 分支。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>结构化同步结果（网络不可达或推送失败均通过结果字段反馈，不抛出网络异常）。</returns>
+    public async Task<VaultMetaSyncResult> TrySyncMetaWithRemoteAsync(
+        TimeSpan? networkTimeout = null,
+        bool pushIfAhead = true,
+        CancellationToken cancellationToken = default)
+    {
         if (IsLocalOnlyMode)
         {
-            return;
+            return new VaultMetaSyncResult
+            {
+                IsSuccess = true,
+                SkippedLocalOnly = true,
+            };
         }
 
-        await using ProjectLock metaLock = await ProjectLock.AcquireAsync(
-            Paths.VaultRoot,
-            META_LOCK_KEY,
-            cancellationToken: cancellationToken);
-
-        GitCommandResult fetchResult = await FetchBareOriginAsync(cancellationToken);
-        fetchResult.EnsureSuccess("拉取基准远端引用");
-
-        if (Directory.Exists(Paths.MetaWorktreePath)
-            && await RefExistsAsync($"refs/remotes/{REMOTE_ORIGIN_NAME}/{ProjectIdGenerator.META_BRANCH_NAME}", cancellationToken))
+        try
         {
-            await SyncMetaBranchUnlockedAsync(cancellationToken);
+            await using ProjectLock metaLock = await ProjectLock.AcquireAsync(
+                Paths.VaultRoot,
+                META_LOCK_KEY,
+                timeout: networkTimeout ?? TimeSpan.FromSeconds(DEFAULT_AUTO_META_SYNC_TIMEOUT_SECONDS),
+                cancellationToken: cancellationToken);
+
+            GitCommandResult fetchResult = await FetchBareOriginAsync(networkTimeout, cancellationToken);
+            if (!fetchResult.IsSuccess)
+            {
+                return new VaultMetaSyncResult
+                {
+                    IsSuccess = false,
+                    ErrorMessage = FormatGitErrorDetail(fetchResult),
+                };
+            }
+
+            string localMetaRef = $"refs/heads/{ProjectIdGenerator.META_BRANCH_NAME}";
+            string remoteMetaRef = $"refs/remotes/{REMOTE_ORIGIN_NAME}/{ProjectIdGenerator.META_BRANCH_NAME}";
+            (string? beforeLocalSha, string? remoteSha) = await ResolveTwoRefsAsync(localMetaRef, remoteMetaRef, cancellationToken);
+
+            if (Directory.Exists(Paths.MetaWorktreePath) && remoteSha is not null)
+            {
+                await SyncMetaBranchUnlockedAsync(cancellationToken);
+            }
+
+            (string? afterLocalSha, string? currentRemoteSha) = await ResolveTwoRefsAsync(localMetaRef, remoteMetaRef, cancellationToken);
+            bool updatedFromRemote = !string.Equals(beforeLocalSha, afterLocalSha, StringComparison.OrdinalIgnoreCase);
+
+            bool pushedToRemote = false;
+            bool pushFailed = false;
+            string? pushWarning = null;
+
+            if (pushIfAhead && afterLocalSha is not null)
+            {
+                (int aheadCount, int _) = await ComputeBranchDivergenceAsync(
+                    localBranchExists: true,
+                    remoteBranchExists: currentRemoteSha is not null,
+                    localRef: localMetaRef,
+                    remoteRef: remoteMetaRef,
+                    cancellationToken: cancellationToken);
+
+                if (aheadCount > 0)
+                {
+                    GitCommandResult pushResult = await RunPushBranchAsync(
+                        ProjectIdGenerator.META_BRANCH_NAME,
+                        networkTimeout,
+                        cancellationToken);
+                    if (pushResult.IsSuccess)
+                    {
+                        pushedToRemote = true;
+                    }
+                    else
+                    {
+                        pushFailed = true;
+                        pushWarning = FormatGitErrorDetail(pushResult);
+                    }
+                }
+            }
+
+            return new VaultMetaSyncResult
+            {
+                IsSuccess = true,
+                MetaUpdatedFromRemote = updatedFromRemote,
+                MetaPushedToRemote = pushedToRemote,
+                MetaPushFailed = pushFailed,
+                PushWarningMessage = pushWarning,
+            };
+        }
+        catch (TimeoutException ex)
+        {
+            return new VaultMetaSyncResult
+            {
+                IsSuccess = false,
+                ErrorMessage = ex.Message,
+            };
         }
     }
 
@@ -484,17 +703,7 @@ public sealed class VaultRepository
             return;
         }
 
-        GitCommandResult pushResult = await _git.RunAsync(
-            [
-                "--git-dir",
-                Paths.BareRepoPath,
-                "push",
-                "-u",
-                REMOTE_ORIGIN_NAME,
-                $"refs/heads/{branchName}:refs/heads/{branchName}",
-            ],
-            timeout: TimeSpan.FromSeconds(GitCommandRunner.DEFAULT_NETWORK_TIMEOUT_SECONDS),
-            cancellationToken: cancellationToken);
+        GitCommandResult pushResult = await RunPushBranchAsync(branchName, networkTimeout: null, cancellationToken);
         pushResult.EnsureSuccess($"推送基准库分支 {branchName}");
     }
 
@@ -576,16 +785,32 @@ public sealed class VaultRepository
     }
 
     /// <summary>
-    /// 批量探测注册表中所有活跃受管工程的四方状态。
+    /// 批量探测工程注册表中所有活跃受管工程的四方状态。
     /// </summary>
-    /// <param name="fetchRemotes">是否在探测前先执行只读远端 fetch。</param>
+    /// <param name="fetchRemotes">是否在探测前同时对基准远端与各工程代码远端执行只读 fetch。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>按相对路径排序的四方状态列表。</returns>
+    public Task<IReadOnlyList<FourWayStatus>> InspectAllStatusesAsync(
+        bool fetchRemotes = false,
+        CancellationToken cancellationToken = default) =>
+        InspectAllStatusesAsync(
+            fetchVault: fetchRemotes,
+            fetchCodeRemotes: fetchRemotes,
+            cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// 批量探测工程注册表中所有活跃受管工程的四方状态，支持独立控制是否同步基准远端与各工程代码远端。
+    /// </summary>
+    /// <param name="fetchVault">是否在探测前先同步基准远端（<c>meta</c> 工程注册表与全部上下文远端引用）。</param>
+    /// <param name="fetchCodeRemotes">是否在探测各工程时对其代码远端执行只读 <c>git fetch</c>。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <returns>按相对路径排序的四方状态列表。</returns>
     public async Task<IReadOnlyList<FourWayStatus>> InspectAllStatusesAsync(
-        bool fetchRemotes = false,
+        bool fetchVault,
+        bool fetchCodeRemotes,
         CancellationToken cancellationToken = default)
     {
-        if (fetchRemotes && !IsLocalOnlyMode)
+        if (fetchVault && !IsLocalOnlyMode)
         {
             await FetchVaultAsync(cancellationToken);
         }
@@ -624,7 +849,7 @@ public sealed class VaultRepository
                 RepoGitState repoState = await _repoInspector.InspectAsync(
                     localRepoPath,
                     anchorCommitSha: anchorCommitSha,
-                    fetchRemote: fetchRemotes,
+                    fetchRemote: fetchCodeRemotes,
                     cancellationToken: ct);
 
                 results[index] = FourWayStatusEvaluator.Evaluate(
@@ -707,12 +932,47 @@ public sealed class VaultRepository
         refspecRes.EnsureSuccess("配置基准远端 fetch 映射");
     }
 
-    private Task<GitCommandResult> FetchBareOriginAsync(CancellationToken cancellationToken)
+    private Task<GitCommandResult> FetchBareOriginAsync(CancellationToken cancellationToken) =>
+        FetchBareOriginAsync(networkTimeout: null, cancellationToken);
+
+    private Task<GitCommandResult> FetchBareOriginAsync(TimeSpan? networkTimeout, CancellationToken cancellationToken)
     {
         return _git.RunAsync(
             ["--git-dir", Paths.BareRepoPath, "fetch", REMOTE_ORIGIN_NAME, "--prune"],
-            timeout: TimeSpan.FromSeconds(GitCommandRunner.DEFAULT_NETWORK_TIMEOUT_SECONDS),
+            timeout: networkTimeout ?? TimeSpan.FromSeconds(GitCommandRunner.DEFAULT_NETWORK_TIMEOUT_SECONDS),
             cancellationToken: cancellationToken);
+    }
+
+    private Task<GitCommandResult> RunPushBranchAsync(
+        string branchName,
+        TimeSpan? networkTimeout,
+        CancellationToken cancellationToken)
+    {
+        return _git.RunAsync(
+            [
+                "--git-dir",
+                Paths.BareRepoPath,
+                "push",
+                "-u",
+                REMOTE_ORIGIN_NAME,
+                $"refs/heads/{branchName}:refs/heads/{branchName}",
+            ],
+            timeout: networkTimeout ?? TimeSpan.FromSeconds(GitCommandRunner.DEFAULT_NETWORK_TIMEOUT_SECONDS),
+            cancellationToken: cancellationToken);
+    }
+
+    private static string FormatGitErrorDetail(GitCommandResult result)
+    {
+        string err = result.StandardError.Trim();
+        if (!string.IsNullOrEmpty(err))
+        {
+            return err;
+        }
+
+        string stdout = result.StandardOutput.Trim();
+        return string.IsNullOrEmpty(stdout)
+            ? $"git 退出码 {result.ExitCode}"
+            : stdout;
     }
 
     private async Task EnsureMetaWorktreeReadyAsync(CancellationToken cancellationToken)
@@ -1132,6 +1392,7 @@ public sealed class VaultRepository
         bool pushMetaIfSynced,
         CancellationToken cancellationToken)
     {
+        _ = registry.Deduplicate();
         await InverFileStore.WriteJsonAtomicAsync(Paths.RegistryFilePath, registry, cancellationToken);
         await CommitWorktreeIfChangedAsync(
             Paths.MetaWorktreePath,
@@ -1141,8 +1402,28 @@ public sealed class VaultRepository
 
         if (pushMetaIfSynced && !IsLocalOnlyMode)
         {
-            await PushBranchAsync(ProjectIdGenerator.META_BRANCH_NAME, cancellationToken);
+            await PushMetaWithRetryUnlockedAsync(cancellationToken);
         }
+    }
+
+    private async Task PushMetaWithRetryUnlockedAsync(CancellationToken cancellationToken)
+    {
+        GitCommandResult firstAttempt = await RunPushBranchAsync(
+            ProjectIdGenerator.META_BRANCH_NAME,
+            networkTimeout: null,
+            cancellationToken);
+        if (firstAttempt.IsSuccess)
+        {
+            return;
+        }
+
+        // 并发写入窗口导致远端 meta 前进时，自动回拉自愈合并后重试推送一次。
+        await TryFetchAndSyncMetaUnlockedAsync(networkTimeout: null, cancellationToken);
+        GitCommandResult retryAttempt = await RunPushBranchAsync(
+            ProjectIdGenerator.META_BRANCH_NAME,
+            networkTimeout: null,
+            cancellationToken);
+        retryAttempt.EnsureSuccess($"推送基准库分支 {ProjectIdGenerator.META_BRANCH_NAME}");
     }
 
     private async Task<ContextGitState> InspectContextStateAsync(
@@ -1307,9 +1588,12 @@ public sealed class VaultRepository
         };
     }
 
-    private async Task TryFetchAndSyncMetaUnlockedAsync(CancellationToken cancellationToken)
+    private Task TryFetchAndSyncMetaUnlockedAsync(CancellationToken cancellationToken) =>
+        TryFetchAndSyncMetaUnlockedAsync(networkTimeout: null, cancellationToken);
+
+    private async Task TryFetchAndSyncMetaUnlockedAsync(TimeSpan? networkTimeout, CancellationToken cancellationToken)
     {
-        GitCommandResult fetchRes = await FetchBareOriginAsync(cancellationToken);
+        GitCommandResult fetchRes = await FetchBareOriginAsync(networkTimeout, cancellationToken);
         if (!fetchRes.IsSuccess)
         {
             return;
@@ -1355,7 +1639,7 @@ public sealed class VaultRepository
 
         if (remoteRegistry is not null)
         {
-            VaultRegistry mergedRegistry = MergeRegistries(localRegistry, remoteRegistry);
+            VaultRegistry mergedRegistry = VaultRegistry.Merge(localRegistry, remoteRegistry);
             await InverFileStore.WriteJsonAtomicAsync(Paths.RegistryFilePath, mergedRegistry, cancellationToken);
         }
 
@@ -1396,43 +1680,6 @@ public sealed class VaultRepository
         {
             return default;
         }
-    }
-
-    private static VaultRegistry MergeRegistries(VaultRegistry local, VaultRegistry remote)
-    {
-        Dictionary<string, ManagedProjectEntry> byId = new(StringComparer.OrdinalIgnoreCase);
-        foreach (ManagedProjectEntry entry in remote.Projects)
-        {
-            byId[entry.Id] = entry;
-        }
-
-        foreach (ManagedProjectEntry entry in local.Projects)
-        {
-            if (byId.TryGetValue(entry.Id, out ManagedProjectEntry? remoteEntry))
-            {
-                byId[entry.Id] = new ManagedProjectEntry
-                {
-                    Id = remoteEntry.Id,
-                    RelPath = remoteEntry.RelPath,
-                    DisplayName = string.IsNullOrWhiteSpace(remoteEntry.DisplayName) ? entry.DisplayName : remoteEntry.DisplayName,
-                    RepoUrl = remoteEntry.RepoUrl ?? entry.RepoUrl,
-                    Branch = remoteEntry.Branch,
-                    Initialized = remoteEntry.Initialized || entry.Initialized,
-                    CreatedAtUtc = remoteEntry.CreatedAtUtc <= entry.CreatedAtUtc ? remoteEntry.CreatedAtUtc : entry.CreatedAtUtc,
-                    Archived = remoteEntry.Archived && entry.Archived,
-                };
-            }
-            else
-            {
-                byId[entry.Id] = entry;
-            }
-        }
-
-        return new VaultRegistry
-        {
-            SchemaVersion = Math.Max(local.SchemaVersion, remote.SchemaVersion),
-            Projects = [.. byId.Values.OrderBy(p => p.RelPath, StringComparer.OrdinalIgnoreCase)],
-        };
     }
 
     private static VaultMeta MergeVaultMeta(VaultMeta local, VaultMeta remote)
@@ -1522,4 +1769,45 @@ public sealed class VaultRepository
     {
         return string.IsNullOrWhiteSpace(_config.DeviceName) ? "Inver" : _config.DeviceName.Trim();
     }
+}
+
+/// <summary>
+/// 基准远端工程注册表（<c>meta</c>）双向同步的结构化结果。
+/// </summary>
+public sealed class VaultMetaSyncResult
+{
+    /// <summary>
+    /// 指示从基准远端拉取与自愈合并 <c>meta</c> 是否成功（纯本地模式同样返回 <c>true</c>）。
+    /// </summary>
+    public bool IsSuccess { get; init; }
+
+    /// <summary>
+    /// 指示因处于纯本地模式而跳过了远端同步。
+    /// </summary>
+    public bool SkippedLocalOnly { get; init; }
+
+    /// <summary>
+    /// 指示本地 <c>meta</c> 分支头部在本次同步中因远端新提交而发生了前进或合并更新。
+    /// </summary>
+    public bool MetaUpdatedFromRemote { get; init; }
+
+    /// <summary>
+    /// 指示本地领先远端的 <c>meta</c> 提交已成功补推至基准远端。
+    /// </summary>
+    public bool MetaPushedToRemote { get; init; }
+
+    /// <summary>
+    /// 指示拉取合并成功但本地领先 <c>meta</c> 的补推失败（不阻断本次读取）。
+    /// </summary>
+    public bool MetaPushFailed { get; init; }
+
+    /// <summary>
+    /// 拉取失败时的脱敏错误摘要。
+    /// </summary>
+    public string? ErrorMessage { get; init; }
+
+    /// <summary>
+    /// 补推失败时的警告摘要。
+    /// </summary>
+    public string? PushWarningMessage { get; init; }
 }

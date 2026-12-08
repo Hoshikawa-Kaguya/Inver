@@ -117,6 +117,11 @@ public sealed class SyncPolicyConfig
     /// 拉取工程上下文时是否默认协同执行代码仓库 <c>git pull --ff-only</c>。
     /// </summary>
     public bool AutoPullCode { get; set; } = true;
+
+    /// <summary>
+    /// 启动交互式 TUI 时是否在后台自动双向同步基准远端的工程注册表（<c>meta</c>）与上下文远端引用。
+    /// </summary>
+    public bool AutoSyncMetaOnStartup { get; set; } = true;
 }
 
 /// <summary>
