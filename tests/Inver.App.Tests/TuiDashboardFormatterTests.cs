@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using Inver.App.Tui;
 using Inver.Core;
 using Inver.Core.Configuration;
+using Inver.Core.Discovery;
 using Inver.Core.Domain;
 using Inver.Core.Localization;
 using Inver.Core.Sync;
@@ -530,5 +531,141 @@ public sealed class TuiDashboardFormatterTests
         Assert.Equal("pull", RunWithKey(Key.P));
         Assert.Equal("push", RunWithKey(Key.U));
         Assert.Null(RunWithKey(Key.Esc));
+    }
+
+    [Fact]
+    public void ScanEnrollDialog_DefaultsAllUnchecked_DisablesEnrollAtZero_AndShowsOfflineWarning()
+    {
+        using IApplication app = Application.Create();
+        app.Init("ansi");
+        app.Driver!.SetScreenSize(100, 30);
+
+        LocalizationService zhLoc = new(LocalizationService.ZH_CN);
+        List<DiscoveredRepo> discovered =
+        [
+            new() { RelPath = "Projects/Alpha", FullPath = @"D:\DEV\Projects\Alpha", DisplayName = "Alpha" },
+            new() { RelPath = "Projects/Beta", FullPath = @"D:\DEV\Projects\Beta", DisplayName = "Beta" },
+        ];
+
+        string enrollText = zhLoc.GetString("tui.scan.btn.enroll_selected");
+        string fallbackWarningText = zhLoc.GetString("tui.scan.meta_sync_fallback");
+
+        // 1. 默认全不选：0 项勾选时「纳管选中」必须禁用，且开启离线降级标志时顶部须渲染提示文案。
+        bool? initialEnrollEnabled = null;
+        bool warningVisible = false;
+        string? initialHeaderText = null;
+        List<DiscoveredRepo> cancelledPick = RunScanDialogScenario(
+            app,
+            discovered,
+            zhLoc,
+            metaSyncFallbackWarning: true,
+            dialog =>
+            {
+                Button? enrollBtn = FindDescendant<Button>(dialog, b => string.Equals(b.Text, enrollText, StringComparison.Ordinal));
+                initialEnrollEnabled = enrollBtn?.Enabled;
+                warningVisible = FindDescendant<Label>(dialog, l => string.Equals(l.Text, fallbackWarningText, StringComparison.Ordinal)) is not null;
+                Label? header = FindDescendant<Label>(dialog, l => l.Text.Contains("0 / 2", StringComparison.Ordinal));
+                initialHeaderText = header?.Text;
+                _ = app.Keyboard.RaiseKeyDownEvent(Key.Esc);
+            });
+
+        Assert.False(initialEnrollEnabled);
+        Assert.True(warningVisible);
+        Assert.NotNull(initialHeaderText);
+        Assert.Empty(cancelledPick);
+
+        // 2. 仅用 Space 勾选首项后：「纳管选中」恢复可用，点击确认只返回这 1 项而非全部。
+        bool? enabledAfterToggle = null;
+        string? headerAfterToggle = null;
+        List<DiscoveredRepo> picked = RunScanDialogScenario(
+            app,
+            discovered,
+            zhLoc,
+            metaSyncFallbackWarning: false,
+            dialog =>
+            {
+                _ = app.Keyboard.RaiseKeyDownEvent(Key.Space);
+                Button? enrollBtn = FindDescendant<Button>(dialog, b => string.Equals(b.Text, enrollText, StringComparison.Ordinal));
+                enabledAfterToggle = enrollBtn?.Enabled;
+                headerAfterToggle = FindDescendant<Label>(dialog, l => l.Text.Contains("1 / 2", StringComparison.Ordinal))?.Text;
+                Assert.NotNull(enrollBtn);
+                enrollBtn!.SetFocus();
+                _ = app.Keyboard.RaiseKeyDownEvent(Key.Enter);
+            });
+
+        Assert.True(enabledAfterToggle);
+        Assert.NotNull(headerAfterToggle);
+        Assert.Single(picked);
+        Assert.Equal("Projects/Alpha", picked[0].RelPath);
+    }
+
+    private static List<DiscoveredRepo> RunScanDialogScenario(
+        IApplication app,
+        IReadOnlyList<DiscoveredRepo> discovered,
+        ILocalizationService loc,
+        bool metaSyncFallbackWarning,
+        Action<Dialog> interactWithDialog)
+    {
+        List<DiscoveredRepo> picked = [];
+        using Window host = new() { Width = Dim.Fill(), Height = Dim.Fill() };
+        bool launched = false;
+        bool interacted = false;
+
+        app.AddTimeout(TimeSpan.FromMilliseconds(30), () =>
+        {
+            if (!launched && ReferenceEquals(app.TopRunnableView, host))
+            {
+                launched = true;
+                _ = Task.Run(() => app.Invoke(() =>
+                {
+                    picked = SyncBlockDialogs.ShowScanEnrollDialog(app, discovered, loc, metaSyncFallbackWarning);
+                    app.RequestStop(host);
+                }));
+                return true;
+            }
+
+            if (launched && !interacted && app.TopRunnableView is Dialog dialog)
+            {
+                interacted = true;
+                interactWithDialog(dialog);
+                return false;
+            }
+
+            return true;
+        });
+
+        app.Run(host);
+        return picked;
+    }
+
+    private static TView? FindDescendant<TView>(View root, Func<TView, bool> predicate)
+        where TView : View
+    {
+        if (root is Dialog dialog && typeof(Button).IsAssignableFrom(typeof(TView)))
+        {
+            foreach (Button btn in dialog.Buttons)
+            {
+                if (btn is TView typedBtn && predicate(typedBtn))
+                {
+                    return typedBtn;
+                }
+            }
+        }
+
+        foreach (View child in root.SubViews)
+        {
+            if (child is TView typed && predicate(typed))
+            {
+                return typed;
+            }
+
+            TView? nested = FindDescendant(child, predicate);
+            if (nested is not null)
+            {
+                return nested;
+            }
+        }
+
+        return null;
     }
 }

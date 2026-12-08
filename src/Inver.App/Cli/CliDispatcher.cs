@@ -444,6 +444,24 @@ public sealed class CliDispatcher
         }
 
         VaultRepository vault = new(config, _git, _repoInspector, _loc);
+        await vault.InitializeVaultAsync(cancellationToken);
+
+        if (!vault.IsLocalOnlyMode)
+        {
+            VaultMetaSyncResult metaResult = await vault.TrySyncMetaWithRemoteAsync(
+                networkTimeout: TimeSpan.FromSeconds(VaultRepository.DEFAULT_AUTO_META_SYNC_TIMEOUT_SECONDS),
+                pushIfAhead: true,
+                cancellationToken: cancellationToken);
+            if (!metaResult.IsSuccess)
+            {
+                Console.WriteLine(_loc.Format("cli.scan.meta_sync_fallback", metaResult.ErrorMessage ?? string.Empty));
+            }
+            else if (metaResult.MetaPushFailed)
+            {
+                Console.WriteLine(_loc.Format("tui.status.meta_push_warn", metaResult.PushWarningMessage ?? string.Empty));
+            }
+        }
+
         VaultRegistry registry = await vault.LoadRegistryAsync(cancellationToken);
         IEnumerable<string> registeredPaths = registry.Projects
             .Where(entry => !entry.Archived)

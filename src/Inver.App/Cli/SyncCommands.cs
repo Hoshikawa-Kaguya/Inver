@@ -73,6 +73,11 @@ public sealed class SyncCommands
         }
 
         (VaultRepository vault, SyncEngine engine) = await CreateEngineAsync(config, cancellationToken);
+        if (!vault.IsLocalOnlyMode)
+        {
+            await vault.FetchVaultAsync(cancellationToken);
+        }
+
         IReadOnlyList<string> targets = await ResolveTargetProjectIdsAsync(config, vault, target, cancellationToken);
         if (targets.Count == 0)
         {
@@ -151,6 +156,11 @@ public sealed class SyncCommands
         }
 
         (VaultRepository vault, SyncEngine engine) = await CreateEngineAsync(config, cancellationToken);
+        if (!vault.IsLocalOnlyMode)
+        {
+            await vault.FetchVaultAsync(cancellationToken);
+        }
+
         IReadOnlyList<string> targets = await ResolveTargetProjectIdsAsync(config, vault, target, cancellationToken);
         if (targets.Count == 0)
         {
@@ -223,6 +233,11 @@ public sealed class SyncCommands
         }
 
         (VaultRepository vault, SyncEngine engine) = await CreateEngineAsync(config, cancellationToken);
+        if (!vault.IsLocalOnlyMode)
+        {
+            await vault.FetchVaultAsync(cancellationToken);
+        }
+
         IReadOnlyList<string> targets = await ResolveTargetProjectIdsAsync(config, vault, target, cancellationToken);
         if (targets.Count == 0)
         {

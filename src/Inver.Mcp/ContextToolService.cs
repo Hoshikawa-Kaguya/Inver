@@ -887,11 +887,15 @@ public sealed class ContextToolService
         string projectPath,
         CancellationToken cancellationToken)
     {
-        ManagedProjectEntry? project = await TryMatchProjectByPathAsync(projectPath, cancellationToken);
-        if (project is null)
+        ManagedProjectEntry? project = await TryResolveFromLocalRegistryAsync(projectPath, cancellationToken);
+        if (project is null && !_vault.IsLocalOnlyMode)
         {
-            VaultRegistry registry = await _vault.LoadRegistryAsync(cancellationToken);
-            project = registry.FindById(projectPath);
+            // 本机工程注册表未命中时按需回源同步一次基准远端 meta，避免遗漏其他设备新纳管的工程。
+            _ = await _vault.TrySyncMetaWithRemoteAsync(
+                networkTimeout: TimeSpan.FromSeconds(VaultRepository.DEFAULT_AUTO_META_SYNC_TIMEOUT_SECONDS),
+                pushIfAhead: true,
+                cancellationToken: cancellationToken);
+            project = await TryResolveFromLocalRegistryAsync(projectPath, cancellationToken);
         }
 
         if (project is null)
@@ -907,6 +911,20 @@ public sealed class ContextToolService
         }
 
         return (project, worktreePath);
+    }
+
+    private async Task<ManagedProjectEntry?> TryResolveFromLocalRegistryAsync(
+        string projectPath,
+        CancellationToken cancellationToken)
+    {
+        ManagedProjectEntry? project = await TryMatchProjectByPathAsync(projectPath, cancellationToken);
+        if (project is not null)
+        {
+            return project;
+        }
+
+        VaultRegistry registry = await _vault.LoadRegistryAsync(cancellationToken);
+        return registry.FindById(projectPath);
     }
 
     private static async Task<ProjectManifest> LoadOrCreateManifestAsync(

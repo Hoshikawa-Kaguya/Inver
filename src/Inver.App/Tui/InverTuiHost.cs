@@ -47,9 +47,9 @@ public sealed class InverTuiHost
     private IApplication? _app;
     private TuiViewHandles? _views;
     private List<FourWayStatus> _statuses = [];
-    private List<DiscoveredRepo> _unregisteredRepos = [];
     private KeyStoreStatus _keyStoreStatus = new();
     private int _isBusy;
+    private long _refreshGeneration;
 
     /// <summary>
     /// 初始化 TUI 主控制台宿主。
@@ -104,7 +104,7 @@ public sealed class InverTuiHost
 
         using Window mainWindow = BuildMainWindow(app, out TuiViewHandles views);
         _views = views;
-        TriggerRefresh(initialFocusProject, fetchRemotes: false);
+        TriggerStartupRefresh(initialFocusProject);
 
         app.Run(mainWindow);
         _views = null;
@@ -370,29 +370,131 @@ public sealed class InverTuiHost
         }
     }
 
-    private void TriggerRefresh(string? focusTarget, bool fetchRemotes)
+    private void TriggerStartupRefresh(string? initialFocusProject)
     {
-        if (!TryBeginBusy())
-        {
-            return;
-        }
+        bool shouldAutoSyncMeta = _config.Mode == VaultMode.Synced
+            && _config.Sync.AutoSyncMetaOnStartup
+            && !string.IsNullOrWhiteSpace(_config.VaultRemote);
 
-        AppendActivity(_loc.GetString("tui.status.loading"));
+        TriggerRefresh(
+            initialFocusProject,
+            fetchRemotes: false,
+            onLocalCompleted: shouldAutoSyncMeta
+                ? generation => StartBackgroundStartupMetaSync(initialFocusProject, generation)
+                : null);
+    }
+
+    private void StartBackgroundStartupMetaSync(string? initialFocusProject, long expectedGeneration)
+    {
+        // 启动后台同步仅拉取基准远端（meta + ctx/* 引用），使用短超时且不占用主操作 _isBusy，避免阻塞用户交互。
+        AppendActivity(_loc.GetString("tui.status.meta_syncing"));
 
         _ = Task.Run(async () =>
         {
             try
             {
                 VaultRepository vault = new(_config, _git, _repoInspector, _loc);
-                IReadOnlyList<FourWayStatus> loaded = await vault.InspectAllStatusesAsync(fetchRemotes: fetchRemotes);
+                VaultMetaSyncResult metaResult = await vault.TrySyncMetaWithRemoteAsync(
+                    networkTimeout: TimeSpan.FromSeconds(VaultRepository.DEFAULT_AUTO_META_SYNC_TIMEOUT_SECONDS),
+                    pushIfAhead: true);
+
+                if (!metaResult.IsSuccess)
+                {
+                    AppendActivity(_loc.Format("tui.status.meta_sync_offline_warn", metaResult.ErrorMessage ?? string.Empty));
+                    return;
+                }
+
+                if (metaResult.MetaPushFailed)
+                {
+                    AppendActivity(_loc.Format("tui.status.meta_push_warn", metaResult.PushWarningMessage ?? string.Empty));
+                }
+
+                IReadOnlyList<FourWayStatus> loaded = await vault.InspectAllStatusesAsync(
+                    fetchVault: false,
+                    fetchCodeRemotes: false);
                 KeyStoreStatus keyStatus = new CrossPlatformKeyStore(_config.VaultPath, localization: _loc).GetStatus();
 
                 _app?.Invoke(() =>
                 {
+                    if (Interlocked.Read(ref _refreshGeneration) != expectedGeneration)
+                    {
+                        return;
+                    }
+
+                    string? keepFocus = GetSelectedManagedStatus()?.Project.Id ?? initialFocusProject;
                     _statuses = [.. loaded];
                     _keyStoreStatus = keyStatus;
-                    RebuildProjectList(focusTarget);
+                    RebuildProjectList(keepFocus);
+
+                    string readyMsg = metaResult.MetaPushedToRemote
+                        ? _loc.Format("tui.status.meta_sync_ready_pushed", _statuses.Count)
+                        : _loc.Format("tui.status.meta_sync_ready", _statuses.Count);
+                    AppendActivity(readyMsg);
+                });
+            }
+            catch (Exception ex) when (IsHandledOperationalException(ex))
+            {
+                AppendActivity(_loc.Format("tui.status.meta_sync_offline_warn", ex.Message));
+            }
+        });
+    }
+
+    private void TriggerRefresh(
+        string? focusTarget,
+        bool fetchRemotes,
+        Action<long>? onLocalCompleted = null)
+    {
+        if (!TryBeginBusy())
+        {
+            return;
+        }
+
+        long myGeneration = Interlocked.Increment(ref _refreshGeneration);
+        bool syncRemoteVault = fetchRemotes
+            && _config.Mode == VaultMode.Synced
+            && !string.IsNullOrWhiteSpace(_config.VaultRemote);
+        AppendActivity(_loc.GetString(syncRemoteVault ? "tui.status.refreshing_remote" : "tui.status.loading"));
+
+        _ = Task.Run(async () =>
+        {
+            bool busyReleased = false;
+            try
+            {
+                VaultRepository vault = new(_config, _git, _repoInspector, _loc);
+                if (syncRemoteVault)
+                {
+                    VaultMetaSyncResult metaResult = await vault.TrySyncMetaWithRemoteAsync(
+                        networkTimeout: null,
+                        pushIfAhead: true);
+                    if (!metaResult.IsSuccess)
+                    {
+                        AppendActivity(_loc.Format("tui.status.meta_sync_offline_warn", metaResult.ErrorMessage ?? string.Empty));
+                    }
+                    else if (metaResult.MetaPushFailed)
+                    {
+                        AppendActivity(_loc.Format("tui.status.meta_push_warn", metaResult.PushWarningMessage ?? string.Empty));
+                    }
+                    else if (metaResult.MetaPushedToRemote)
+                    {
+                        AppendActivity(_loc.GetString("tui.status.meta_pushed"));
+                    }
+                }
+
+                IReadOnlyList<FourWayStatus> loaded = await vault.InspectAllStatusesAsync(
+                    fetchVault: false,
+                    fetchCodeRemotes: fetchRemotes);
+                KeyStoreStatus keyStatus = new CrossPlatformKeyStore(_config.VaultPath, localization: _loc).GetStatus();
+
+                EndBusy();
+                busyReleased = true;
+                _app?.Invoke(() =>
+                {
+                    string? keepFocus = focusTarget ?? GetSelectedManagedStatus()?.Project.Id;
+                    _statuses = [.. loaded];
+                    _keyStoreStatus = keyStatus;
+                    RebuildProjectList(keepFocus);
                     AppendActivity(_loc.Format("tui.status.ready", _statuses.Count));
+                    onLocalCompleted?.Invoke(myGeneration);
                 });
             }
             catch (Exception ex) when (IsHandledOperationalException(ex))
@@ -401,7 +503,10 @@ public sealed class InverTuiHost
             }
             finally
             {
-                EndBusy();
+                if (!busyReleased)
+                {
+                    EndBusy();
+                }
             }
         });
     }
@@ -419,11 +524,6 @@ public sealed class InverTuiHost
         foreach (FourWayStatus status in _statuses)
         {
             rows.Add(TuiDashboardFormatter.BuildProjectListEntry(status, _loc));
-        }
-
-        foreach (DiscoveredRepo repo in _unregisteredRepos)
-        {
-            rows.Add(TuiDashboardFormatter.BuildUnregisteredListEntry(repo, _loc));
         }
 
         _views.ProjectsFrame.Title = _loc.Format("tui.pane.projects", _statuses.Count);
@@ -474,16 +574,9 @@ public sealed class InverTuiHost
         int selected = _views.ProjectListView.SelectedItem ?? -1;
         string text;
         bool canOpenContext = false;
-        if (selected < 0 || (_statuses.Count == 0 && _unregisteredRepos.Count == 0))
+        if (selected < 0 || selected >= _statuses.Count)
         {
             text = _loc.GetString("tui.detail.empty");
-        }
-        else if (selected >= _statuses.Count)
-        {
-            int unregIdx = selected - _statuses.Count;
-            text = unregIdx < _unregisteredRepos.Count
-                ? _loc.Format("tui.detail.unregistered", _unregisteredRepos[unregIdx].RelPath, _unregisteredRepos[unregIdx].FullPath)
-                : _loc.GetString("tui.detail.empty");
         }
         else
         {
@@ -585,9 +678,41 @@ public sealed class InverTuiHost
 
         _ = Task.Run(async () =>
         {
+            bool busyReleased = false;
             try
             {
                 VaultRepository vault = new(_config, _git, _repoInspector, _loc);
+                bool metaSyncFailed = false;
+                IReadOnlyList<FourWayStatus>? refreshedStatuses = null;
+                KeyStoreStatus? refreshedKeyStatus = null;
+
+                if (_config.Mode == VaultMode.Synced && !string.IsNullOrWhiteSpace(_config.VaultRemote))
+                {
+                    VaultMetaSyncResult metaResult = await vault.TrySyncMetaWithRemoteAsync(
+                        networkTimeout: TimeSpan.FromSeconds(VaultRepository.DEFAULT_AUTO_META_SYNC_TIMEOUT_SECONDS),
+                        pushIfAhead: true);
+                    if (!metaResult.IsSuccess)
+                    {
+                        metaSyncFailed = true;
+                        AppendActivity(_loc.Format("tui.status.meta_sync_offline_warn", metaResult.ErrorMessage ?? string.Empty));
+                    }
+                    else
+                    {
+                        if (metaResult.MetaPushFailed)
+                        {
+                            AppendActivity(_loc.Format("tui.status.meta_push_warn", metaResult.PushWarningMessage ?? string.Empty));
+                        }
+
+                        if (metaResult.MetaUpdatedFromRemote)
+                        {
+                            refreshedStatuses = await vault.InspectAllStatusesAsync(
+                                fetchVault: false,
+                                fetchCodeRemotes: false);
+                            refreshedKeyStatus = new CrossPlatformKeyStore(_config.VaultPath, localization: _loc).GetStatus();
+                        }
+                    }
+                }
+
                 VaultRegistry registry = await vault.LoadRegistryAsync();
                 IEnumerable<string> registered = registry.Projects
                     .Where(p => !p.Archived)
@@ -600,10 +725,17 @@ public sealed class InverTuiHost
                 List<DiscoveredRepo> discovered = [.. allRepos.Where(r => !r.AlreadyRegistered)];
 
                 EndBusy();
+                busyReleased = true;
                 _app.Invoke(() =>
                 {
-                    _unregisteredRepos = [.. discovered];
-                    RebuildProjectList(null);
+                    if (refreshedStatuses is not null && refreshedKeyStatus is not null)
+                    {
+                        _ = Interlocked.Increment(ref _refreshGeneration);
+                        string? keepFocus = GetSelectedManagedStatus()?.Project.Id;
+                        _statuses = [.. refreshedStatuses];
+                        _keyStoreStatus = refreshedKeyStatus;
+                        RebuildProjectList(keepFocus);
+                    }
 
                     if (discovered.Count == 0)
                     {
@@ -615,7 +747,11 @@ public sealed class InverTuiHost
                         return;
                     }
 
-                    List<DiscoveredRepo> chosen = SyncBlockDialogs.ShowScanEnrollDialog(_app, discovered, _loc);
+                    List<DiscoveredRepo> chosen = SyncBlockDialogs.ShowScanEnrollDialog(
+                        _app,
+                        discovered,
+                        _loc,
+                        metaSyncFallbackWarning: metaSyncFailed);
                     if (chosen.Count > 0)
                     {
                         EnrollReposInBackground(chosen);
@@ -628,7 +764,10 @@ public sealed class InverTuiHost
             }
             finally
             {
-                EndBusy();
+                if (!busyReleased)
+                {
+                    EndBusy();
+                }
             }
         });
     }
@@ -642,30 +781,21 @@ public sealed class InverTuiHost
 
         _ = Task.Run(async () =>
         {
+            bool busyReleased = false;
             try
             {
                 VaultRepository vault = new(_config, _git, _repoInspector, _loc);
-                int enrolled = 0;
-                foreach (DiscoveredRepo repo in repos)
-                {
-                    _ = await vault.RegisterProjectAsync(repo.RelPath, pushMetaIfSynced: false);
-                    enrolled++;
-                }
-
-                if (_config.Mode == VaultMode.Synced && enrolled > 0)
-                {
-                    await vault.PushBranchAsync(ProjectIdGenerator.META_BRANCH_NAME);
-                }
+                IReadOnlyList<ManagedProjectEntry> enrolled = await vault.RegisterProjectsAsync(
+                    repos.Select(r => r.RelPath),
+                    pushMetaIfSynced: true);
 
                 EndBusy();
+                busyReleased = true;
                 _app?.Invoke(() =>
                 {
-                    HashSet<string> enrolledRel = repos
-                        .Select(r => r.RelPath)
-                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    _unregisteredRepos.RemoveAll(r => enrolledRel.Contains(r.RelPath));
-                    AppendActivity(_loc.Format("tui.dialog.scan.enrolled", enrolled));
-                    TriggerRefresh(null, fetchRemotes: false);
+                    AppendActivity(_loc.Format("tui.dialog.scan.enrolled", enrolled.Count));
+                    string? focusId = enrolled.Count > 0 ? enrolled[0].Id : null;
+                    TriggerRefresh(focusId, fetchRemotes: false);
                 });
             }
             catch (Exception ex) when (IsHandledOperationalException(ex))
@@ -674,7 +804,10 @@ public sealed class InverTuiHost
             }
             finally
             {
-                EndBusy();
+                if (!busyReleased)
+                {
+                    EndBusy();
+                }
             }
         });
     }
@@ -915,6 +1048,76 @@ public sealed class InverTuiHost
     }
 
     private void TriggerBatchSync()
+    {
+        if (_app is null)
+        {
+            return;
+        }
+
+        if (_config.Mode != VaultMode.Synced || string.IsNullOrWhiteSpace(_config.VaultRemote))
+        {
+            OpenBatchSyncPickerForCurrentStatuses();
+            return;
+        }
+
+        if (!TryBeginBusy())
+        {
+            AppendActivity(_loc.GetString("tui.status.busy_ignored"));
+            return;
+        }
+
+        AppendActivity(_loc.GetString("tui.status.meta_syncing"));
+
+        _ = Task.Run(async () =>
+        {
+            bool busyReleased = false;
+            try
+            {
+                VaultRepository vault = new(_config, _git, _repoInspector, _loc);
+                VaultMetaSyncResult metaResult = await vault.TrySyncMetaWithRemoteAsync(
+                    networkTimeout: null,
+                    pushIfAhead: true);
+                if (!metaResult.IsSuccess)
+                {
+                    AppendActivity(_loc.Format("tui.status.meta_sync_offline_warn", metaResult.ErrorMessage ?? string.Empty));
+                }
+                else if (metaResult.MetaPushFailed)
+                {
+                    AppendActivity(_loc.Format("tui.status.meta_push_warn", metaResult.PushWarningMessage ?? string.Empty));
+                }
+
+                IReadOnlyList<FourWayStatus> loaded = await vault.InspectAllStatusesAsync(
+                    fetchVault: false,
+                    fetchCodeRemotes: false);
+                KeyStoreStatus keyStatus = new CrossPlatformKeyStore(_config.VaultPath, localization: _loc).GetStatus();
+
+                EndBusy();
+                busyReleased = true;
+                _app.Invoke(() =>
+                {
+                    _ = Interlocked.Increment(ref _refreshGeneration);
+                    string? keepFocus = GetSelectedManagedStatus()?.Project.Id;
+                    _statuses = [.. loaded];
+                    _keyStoreStatus = keyStatus;
+                    RebuildProjectList(keepFocus);
+                    OpenBatchSyncPickerForCurrentStatuses();
+                });
+            }
+            catch (Exception ex) when (IsHandledOperationalException(ex))
+            {
+                AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
+            }
+            finally
+            {
+                if (!busyReleased)
+                {
+                    EndBusy();
+                }
+            }
+        });
+    }
+
+    private void OpenBatchSyncPickerForCurrentStatuses()
     {
         if (_app is null)
         {

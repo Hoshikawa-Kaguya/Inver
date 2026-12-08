@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Text;
 using Inver.Core.Configuration;
-using Inver.Core.Discovery;
 using Inver.Core.Domain;
 using Inver.Core.Localization;
 using Inver.Core.Sync;
@@ -70,19 +69,6 @@ public static class TuiDashboardFormatter
         ArgumentNullException.ThrowIfNull(status);
         string badge = GetHealthBadge(status.Health, loc);
         return $"{badge} {status.Project.RelPath}";
-    }
-
-    /// <summary>
-    /// 构造左侧列表中的未纳管仓库行文本。
-    /// </summary>
-    /// <param name="repo">扫描发现的未纳管仓库。</param>
-    /// <param name="loc">多语言服务。</param>
-    /// <returns>带 <c>[+]</c> 徽章的行文本。</returns>
-    public static string BuildUnregisteredListEntry(DiscoveredRepo repo, ILocalizationService loc)
-    {
-        ArgumentNullException.ThrowIfNull(repo);
-        ArgumentNullException.ThrowIfNull(loc);
-        return $"{loc.GetString("tui.badge.unregistered")} {repo.RelPath}";
     }
 
     /// <summary>

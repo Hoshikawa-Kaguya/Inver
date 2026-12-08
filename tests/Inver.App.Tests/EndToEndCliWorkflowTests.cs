@@ -162,6 +162,85 @@ public sealed class EndToEndCliWorkflowTests : IDisposable
         Assert.StartsWith($"Inver v{InverVersion.Current}", helpOut, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task CliScanAndArglessPull_AutoSyncMetaFromRemote_And_ScanDegradesOfflineWithWarning()
+    {
+        string remoteVaultBare = Path.Combine(_sandboxDir, "remote-vault-cli-sync.git");
+        string remoteRepoBare = Path.Combine(_sandboxDir, "remote-repo-cli-sync.git");
+        string remoteLocalBBare = Path.Combine(_sandboxDir, "remote-localb.git");
+        await InitBareRepoAsync(remoteVaultBare);
+        await InitBareRepoAsync(remoteRepoBare);
+        await InitBareRepoAsync(remoteLocalBBare);
+
+        string devRootA = Path.Combine(_sandboxDir, "devCliA");
+        string devRootB = Path.Combine(_sandboxDir, "devCliB");
+        string repoA = Path.Combine(devRootA, "Projects", "FromA");
+        string repoB = Path.Combine(devRootB, "Projects", "FromA");
+        string localOnlyB = Path.Combine(devRootB, "Projects", "LocalOnlyB");
+        await CreatePushedRepoAsync(repoA, remoteRepoBare);
+        (await _git.RunAsync(["clone", remoteRepoBare, repoB])).EnsureSuccess("克隆 FromA 到设备 B");
+        await CreatePushedRepoAsync(localOnlyB, remoteLocalBBare);
+
+        string configA = Path.Combine(_sandboxDir, "configA.json");
+        string configB = Path.Combine(_sandboxDir, "configB.json");
+        string vaultA = Path.Combine(_sandboxDir, "vaultA");
+        string vaultB = Path.Combine(_sandboxDir, "vaultB");
+
+        string? prevConfigEnv = Environment.GetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR);
+        try
+        {
+            CliDispatcher cliA = new(new LocalizationService(LocalizationService.ZH_CN));
+            CliDispatcher cliB = new(new LocalizationService(LocalizationService.ZH_CN));
+
+            // 1. 两台设备先后初始化连接到同一基准远端（此时尚无工程）。
+            Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, configA);
+            Assert.Equal(0, await cliA.ExecuteAsync(["setup", "--dev-root", devRootA, "--vault-path", vaultA, "--remote", remoteVaultBare, "--device-name", "Host-A", "--lang", "zh-CN"]));
+
+            Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, configB);
+            Assert.Equal(0, await cliB.ExecuteAsync(["setup", "--dev-root", devRootB, "--vault-path", vaultB, "--remote", remoteVaultBare, "--device-name", "Host-B", "--lang", "zh-CN"]));
+
+            // 2. 设备 A 新纳管并初始化 FromA 后推送；设备 B 此时本地 meta 滞后。
+            Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, configA);
+            Assert.Equal(0, await cliA.ExecuteAsync(["project", "add", "Projects/FromA"]));
+            Assert.Equal(0, await cliA.ExecuteAsync(["project", "blank", "Projects/FromA"]));
+
+            // 3. 设备 B 直接执行 `inver scan`：应自动先同步 meta，将 FromA 正确标为 [已纳管]，仅 LocalOnlyB 为 [未纳管]。
+            Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, configB);
+            (int scanCode, string scanOut) = await CaptureStdoutAsync(() => cliB.ExecuteAsync(["scan"]));
+            Assert.Equal(0, scanCode);
+            Assert.Contains("[已纳管] Projects/FromA", scanOut, StringComparison.Ordinal);
+            Assert.Contains("[未纳管] Projects/LocalOnlyB", scanOut, StringComparison.Ordinal);
+
+            // 4. 设备 A 再新增第二个工程 FromA2；设备 B 直接执行无参 `inver pull`，应自动同步 meta 并在首轮即拉取新工程。
+            string remoteRepo2Bare = Path.Combine(_sandboxDir, "remote-repo2-cli-sync.git");
+            await InitBareRepoAsync(remoteRepo2Bare);
+            string repoA2 = Path.Combine(devRootA, "Projects", "FromA2");
+            string repoB2 = Path.Combine(devRootB, "Projects", "FromA2");
+            await CreatePushedRepoAsync(repoA2, remoteRepo2Bare);
+            (await _git.RunAsync(["clone", remoteRepo2Bare, repoB2])).EnsureSuccess("克隆 FromA2 到设备 B");
+
+            Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, configA);
+            Assert.Equal(0, await cliA.ExecuteAsync(["project", "add", "Projects/FromA2"]));
+            Assert.Equal(0, await cliA.ExecuteAsync(["project", "blank", "Projects/FromA2"]));
+
+            Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, configB);
+            (int pullCode, string pullOut) = await CaptureStdoutAsync(() => cliB.ExecuteAsync(["pull"]));
+            Assert.Equal(0, pullCode);
+            Assert.Contains("Projects/FromA2", pullOut, StringComparison.Ordinal);
+
+            // 5. 模拟基准远端离线：设备 B 执行 `inver scan` 仍应返回 0 并在首行输出离线降级警告。
+            ForceDeleteDirectory(remoteVaultBare);
+            (int offlineScanCode, string offlineScanOut) = await CaptureStdoutAsync(() => cliB.ExecuteAsync(["scan"]));
+            Assert.Equal(0, offlineScanCode);
+            Assert.StartsWith("[警告] 未能连接基准远端", offlineScanOut, StringComparison.Ordinal);
+            Assert.Contains("[已纳管] Projects/FromA2", offlineScanOut, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, prevConfigEnv);
+        }
+    }
+
     public void Dispose()
     {
         ForceDeleteDirectory(_sandboxDir);

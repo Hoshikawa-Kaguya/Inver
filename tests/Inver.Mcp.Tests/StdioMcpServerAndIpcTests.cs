@@ -244,6 +244,74 @@ public sealed class StdioMcpServerAndIpcTests : IDisposable
         Assert.Contains("Low-token", enBootstrapDesc, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task BootstrapAsync_OnLocalRegistryMiss_SyncsMetaFromRemoteBeforeResolving()
+    {
+        string remoteVaultBare = Path.Combine(_sandboxDir, "remote-mcp-vault.git");
+        Directory.CreateDirectory(remoteVaultBare);
+        (await _git.RunAsync(["init", "--bare", "-b", "meta", remoteVaultBare])).EnsureSuccess("初始化远端基准裸仓");
+
+        string devRootA = Path.Combine(_sandboxDir, "devMcpA");
+        string devRootB = Path.Combine(_sandboxDir, "devMcpB");
+        string repoA = Path.Combine(devRootA, "Projects", "RemoteAdded");
+        string repoB = Path.Combine(devRootB, "Projects", "RemoteAdded");
+        await InitSimpleRepoAsync(repoA);
+        await InitSimpleRepoAsync(repoB);
+
+        LocalConfig configA = new()
+        {
+            DeviceId = "dev-mcp-a",
+            DeviceName = "McpBox-A",
+            DevRoot = devRootA,
+            VaultPath = Path.Combine(_sandboxDir, "vaultMcpA"),
+            VaultRemote = remoteVaultBare,
+            Mode = VaultMode.Synced,
+        };
+        LocalConfig configB = new()
+        {
+            DeviceId = "dev-mcp-b",
+            DeviceName = "McpBox-B",
+            DevRoot = devRootB,
+            VaultPath = Path.Combine(_sandboxDir, "vaultMcpB"),
+            VaultRemote = remoteVaultBare,
+            Mode = VaultMode.Synced,
+        };
+
+        VaultRepository vaultA = new(configA, _git);
+        await vaultA.InitializeVaultAsync();
+        VaultRepository vaultB = new(configB, _git);
+        await vaultB.InitializeVaultAsync();
+
+        // 设备 A 新增并初始化 RemoteAdded；设备 B 本地工程注册表尚未刷新。
+        ManagedProjectEntry entryA = await vaultA.RegisterProjectAsync("Projects/RemoteAdded", pushMetaIfSynced: true);
+        _ = await vaultA.InitializeProjectSpaceAsync(entryA.Id, pushIfSynced: true);
+        Assert.Null((await vaultB.LoadRegistryAsync()).FindByRelativePath("Projects/RemoteAdded"));
+
+        CrossPlatformKeyStore keyStoreB = new(configB.VaultPath, forceFileFallback: true);
+        ProjectSecretManager secretHookB = new(ct => vaultB.LoadVaultMetaAsync(ct), keyStoreB);
+        ContextToolService toolServiceB = new(configB, vaultB, new SecretLeakScanner(), secretHookB);
+
+        // MCP 在本机未命中时应自动回源同步 meta，识别该工程已纳管并给出拉取上下文提示，而非误报 KeyNotFoundException。
+        InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            toolServiceB.BootstrapAsync(repoB));
+        Assert.Contains("inver pull", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.NotNull((await vaultB.LoadRegistryAsync()).FindByRelativePath("Projects/RemoteAdded"));
+    }
+
+    private async Task InitSimpleRepoAsync(string repoPath)
+    {
+        Directory.CreateDirectory(repoPath);
+        (await _git.RunAsync(["init", "-b", "main", repoPath])).EnsureSuccess("初始化测试仓库");
+        await File.WriteAllTextAsync(Path.Combine(repoPath, "README.md"), "# Demo\n", Utf8NoBom);
+        (await _git.RunAsync(["-C", repoPath, "add", "README.md"])).EnsureSuccess("暂存");
+        (await _git.RunAsync([
+            "-C", repoPath,
+            "-c", "user.name=McpTest",
+            "-c", "user.email=mcp@inver.local",
+            "commit", "-m", "chore: init",
+        ])).EnsureSuccess("提交");
+    }
+
     public void Dispose()
     {
         ForceDeleteDirectory(_sandboxDir);

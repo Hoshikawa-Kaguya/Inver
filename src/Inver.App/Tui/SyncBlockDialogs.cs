@@ -1114,18 +1114,25 @@ public static class SyncBlockDialogs
     }
 
     /// <summary>
-    /// 展示扫描发现的未纳管 Git 仓库勾选清单，支持全选/反选后精准纳管选定仓库。
+    /// 展示扫描发现的未纳管 Git 仓库勾选清单（默认全不选，0 项勾选时禁用纳管按钮），支持全选/全不选/逐项切换后精准纳管选定仓库。
     /// </summary>
+    /// <param name="app">Terminal.Gui 应用实例。</param>
+    /// <param name="discovered">扫描发现的未纳管 Git 仓库清单。</param>
+    /// <param name="loc">多语言服务。</param>
+    /// <param name="metaSyncFallbackWarning">是否因无法连接基准远端而降级按本机缓存工程注册表过滤。</param>
+    /// <returns>用户确认勾选的待纳管仓库清单；取消时返回空列表。</returns>
     public static List<DiscoveredRepo> ShowScanEnrollDialog(
         IApplication app,
         IReadOnlyList<DiscoveredRepo> discovered,
-        ILocalizationService loc)
+        ILocalizationService loc,
+        bool metaSyncFallbackWarning = false)
     {
         ArgumentNullException.ThrowIfNull(app);
         ArgumentNullException.ThrowIfNull(discovered);
         ArgumentNullException.ThrowIfNull(loc);
 
-        bool[] selectedFlags = Enumerable.Repeat(true, discovered.Count).ToArray();
+        // 扫描场景通常只需挑选其中少数工程纳管，因此默认全不选。
+        bool[] selectedFlags = new bool[discovered.Count];
         bool confirmed = false;
 
         using NonClosingModalDialog dialog = new()
@@ -1135,18 +1142,42 @@ public static class SyncBlockDialogs
             Height = Dim.Percent(76),
         };
 
+        int CountSelected()
+        {
+            int count = 0;
+            for (int i = 0; i < selectedFlags.Length; i++)
+            {
+                if (selectedFlags[i])
+                {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+
         Label header = new()
         {
             X = 0,
             Y = 0,
             Width = Dim.Fill(),
-            Text = loc.Format("tui.scan.select_header", discovered.Count),
+            Text = loc.Format("tui.scan.select_header", discovered.Count, 0),
         };
+
+        Label? warningLabel = metaSyncFallbackWarning
+            ? new Label
+            {
+                X = 0,
+                Y = 1,
+                Width = Dim.Fill(),
+                Text = loc.GetString("tui.scan.meta_sync_fallback"),
+            }
+            : null;
 
         ListView repoList = new()
         {
             X = 0,
-            Y = 2,
+            Y = metaSyncFallbackWarning ? 3 : 2,
             Width = Dim.Fill(),
             Height = Dim.Fill(5),
             ViewportSettings = ViewportSettingsFlags.HasVerticalScrollBar,
@@ -1174,6 +1205,7 @@ public static class SyncBlockDialogs
         Button enrollBtn = new()
         {
             Text = loc.GetString("tui.scan.btn.enroll_selected"),
+            Enabled = false,
         };
         Button cancelBtn = new()
         {
@@ -1182,6 +1214,10 @@ public static class SyncBlockDialogs
 
         void RefreshRows(int keepIdx)
         {
+            int selectedCount = CountSelected();
+            header.Text = loc.Format("tui.scan.select_header", discovered.Count, selectedCount);
+            enrollBtn.Enabled = selectedCount > 0;
+
             ObservableCollection<string> rows = [];
             for (int i = 0; i < discovered.Count; i++)
             {
@@ -1234,6 +1270,11 @@ public static class SyncBlockDialogs
         enrollBtn.Accepting += (_, args) =>
         {
             args.Handled = true;
+            if (CountSelected() == 0)
+            {
+                return;
+            }
+
             confirmed = true;
             app.RequestStop(dialog);
         };
@@ -1243,7 +1284,15 @@ public static class SyncBlockDialogs
             app.RequestStop(dialog);
         };
 
-        dialog.Add(header, repoList, selectAllBtn, selectNoneBtn, toggleBtn);
+        if (warningLabel is not null)
+        {
+            dialog.Add(header, warningLabel, repoList, selectAllBtn, selectNoneBtn, toggleBtn);
+        }
+        else
+        {
+            dialog.Add(header, repoList, selectAllBtn, selectNoneBtn, toggleBtn);
+        }
+
         dialog.AddButton(enrollBtn);
         dialog.AddButton(cancelBtn);
         RefreshRows(0);
