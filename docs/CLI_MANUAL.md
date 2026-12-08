@@ -92,7 +92,7 @@ inver tui [--focus <project>]
 |---|---|
 | `--focus <project>` | 启动后自动选中并聚焦到指定受管工程。 |
 
-> **说明**：无参数运行 `inver` 时，若尚未执行 `inver setup` 或标准输入/输出被重定向，将自动回退为打印 CLI 用法摘要。
+> **说明**：无参数运行 `inver` 时，若尚未执行 `inver setup` 或标准输入/输出被重定向，将自动回退为打印 CLI 用法摘要。远端同步模式下，TUI 启动后会立即展示本地缓存并在后台自动双向同步基准远端的**工程注册表**（`meta`）与上下文引用（可通过 `sync.autoSyncMetaOnStartup` 关闭；断网自动降级继续使用本地列表）。
 
 ### 3.2 `inver setup`
 
@@ -160,7 +160,7 @@ inver --version | -v | version
 
 ### 4.1 `inver scan`
 
-扫描开发根目录下的 Git 仓库，并对照基准库注册表标出 `[已纳管]` 与 `[未纳管]`。
+远端同步模式下先自动双向同步**工程注册表**（`meta`；若无法连接基准远端则首行输出警告并降级使用本机缓存），再扫描开发根目录下的 Git 仓库并标出 `[已纳管]` 与 `[未纳管]`。
 
 ```text
 inver scan [--depth <n>]
@@ -407,7 +407,7 @@ inver config reset <key>
 ```
 
 与 TUI 底部 `Co̲nfig` 配置中心共用全部键名与校验规则，覆盖：
-- **同步与权限授权**：`sync.assistedRepoPush`（`ask`/`auto`/`off`）、`sync.dirtyWorktreePush`（`ask`/`off`）、`sync.staleEvidence`（`ask`/`ignore`/`off`）、`sync.autoPullCode`（`true`/`false`）
+- **同步与权限授权**：`sync.assistedRepoPush`（`ask`/`auto`/`off`）、`sync.dirtyWorktreePush`（`ask`/`off`）、`sync.staleEvidence`（`ask`/`ignore`/`off`）、`sync.autoPullCode`（`true`/`false`）、`sync.autoSyncMetaOnStartup`（`true`/`false`）
 - **运行与界面偏好**：`agent.default`、`tui.theme`（`dark`/`default`）、`tui.driver`（`auto`/`windows`/`ansi`）、`tui.autoLaunch`、`language`、`scan.maxDepth`
 - **护栏与体检阈值**：`limits.maxEvidenceFileBytes`、`limits.maxEvidenceTotalBytes`、`limits.maxStateLines`、`limits.lowRiskMaxLoc`、`limits.lowRiskMaxFiles`、`limits.highRiskMinLoc`、`limits.highRiskMinFiles`
 
@@ -507,11 +507,11 @@ inver [--lang <code>] mcp
 
 | 底部显示 | 按键 | 功能 |
 |---|---|---|
-| `Sc̲an` | `A` | 扫描开发根目录并弹出勾选清单纳管选定的 Git 仓库 |
+| `Sc̲an` | `A` | 先同步工程注册表再扫描开发根目录，并在选择弹窗（默认全不选，不写入主列表）中勾选纳管目标仓库 |
 | `S̲ync` | `S` | 对当前工程执行智能同步（遇阻断弹出交互授权、泄漏明细或克隆/告警引导） |
 | `P̲ull` | `P` | 对当前工程执行拉取（`pull`） |
 | `Pu̲sh` | `U` | 对当前工程执行推送（支持代码仓辅助推送确认、过期证据一键降级与泄漏豁免/本地跳过） |
-| `Al̲l` | `L` | 打开一键批量操作弹窗，对全部已初始化受管工程统一执行 `Sync All` / `Pull All` / `Push All`（弹窗内可直按 `S` / `P` / `U`） |
+| `Al̲l` | `L` | 先同步工程注册表再打开一键批量操作弹窗，对全部已初始化受管工程统一执行 `Sync All` / `Pull All` / `Push All`（弹窗内可直按 `S` / `P` / `U`） |
 | `I̲nit` | `I` | 展示完整零 Token 静态体检（含语言占比与 Git 历史），支持临时选 Agent 启动无头初始化 |
 | `B̲lank` | `B` | 为当前工程创建零 Token 空白上下文骨架（`project blank`） |
 | `Im̲port` | `M` | 从外部目录预分类并导入（展示总大小、活跃阶段绑定与疑似凭据三态处置） |
@@ -520,7 +520,7 @@ inver [--lang <code>] mcp
 | `R̲ules` | `R` | 按单个 Agent 勾选挂载/升级或无痕卸载规则与 MCP，支持切换目标规则语言 |
 | `Co̲nfig` | `O` | 打开独立配置中心（同步授权策略、运行与主题语言偏好、7 项护栏阈值，保存即生效） |
 | 详情栏按钮 | `F` | 在系统文件管理器中打开当前工程上下文存放目录（Windows `explorer.exe` / macOS `open` / Linux `xdg-open`） |
-| `F5 Refresh` | `F5` | 联网刷新全部受管工程状态（执行只读 `fetch`） |
+| `F5 Refresh` | `F5` | 主动双向同步基准远端工程注册表并联网刷新全部受管工程状态（基准远端不可达时记日志并继续刷新本机状态） |
 | `Q̲uit` | `Q` | 退出 TUI 主控制台 |
 
 > **无头 Agent 会话窗快捷键**：输出区自动换行、禁用横向滚动并采用 CJK 友好 Markdown 渲染与动态工作态图标；多行输入区按 `Enter` 发送，按 `Shift+Enter` / `Ctrl+Enter` / `Ctrl+J` 换行，输入 `/done`、`/exit`、`/quit` 或按 `Esc` 结束关闭。
