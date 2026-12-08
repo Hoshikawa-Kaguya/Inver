@@ -3,6 +3,7 @@
     <RootNamespace>Inver.Core</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Inver.Core.Tests" />
     <EmbeddedResource Include="Localization\Resources\*.json" LogicalName="Inver.Core.Localization.Resources.%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

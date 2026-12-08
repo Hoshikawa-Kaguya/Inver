@@ -34,6 +34,8 @@ dotnet publish src/Inver.App/Inver.App.csproj -c Release -r linux-x64 --self-con
 dotnet publish src/Inver.App/Inver.App.csproj -c Release -r osx-arm64 --self-contained true -p:PublishSingleFile=true -o ./artifacts/osx-arm64
 ```
 
+> **版本号管理**：全仓版本号统一维护在根目录 [Directory.Build.props](../Directory.Build.props) 的 `<Version>` 属性中，编译与发布时会自动同步到全部程序集文件属性、CLI（`--version` / `--help`）、TUI 标题栏与 MCP Server（`serverInfo.version`）。临时构建或 CI 打包时也可直接附加 `-p:Version=0.2.0`（支持预发布标签如 `-p:Version=0.2.0-rc.1`）覆盖版本号而不改文件。
+
 ### 一键安装与卸载
 
 **Windows（PowerShell）：**

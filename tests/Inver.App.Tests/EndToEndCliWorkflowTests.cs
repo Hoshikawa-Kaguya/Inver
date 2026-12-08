@@ -1,10 +1,15 @@
+using System.Reflection;
 using System.Text;
 using System.Text.Json.Nodes;
 using Inver.Agents;
 using Inver.App.Cli;
+using Inver.Core;
 using Inver.Core.Configuration;
 using Inver.Core.Localization;
 using Inver.Git;
+using Inver.Mcp;
+using Inver.Rules;
+using Inver.Security;
 using Xunit;
 
 namespace Inver.App.Tests;
@@ -117,6 +122,44 @@ public sealed class EndToEndCliWorkflowTests : IDisposable
         string rendered = stdout.ToString();
         int occurrences = rendered.Split("Hello world!", StringSplitOptions.None).Length - 1;
         Assert.Equal(1, occurrences);
+    }
+
+    [Fact]
+    public void AllSolutionAssemblies_ShareSingleUnifiedVersion()
+    {
+        Assembly[] solutionAssemblies =
+        [
+            typeof(InverVersion).Assembly,
+            typeof(SecretEnvelope).Assembly,
+            typeof(GitCommandRunner).Assembly,
+            typeof(RuleBlockPatcher).Assembly,
+            typeof(AgentRunnerRegistry).Assembly,
+            typeof(StdioMcpServer).Assembly,
+            typeof(CliDispatcher).Assembly,
+        ];
+
+        foreach (Assembly assembly in solutionAssemblies)
+        {
+            Assert.Equal(InverVersion.Current, InverVersion.Resolve(assembly));
+        }
+    }
+
+    [Fact]
+    public async Task CliVersionAndHelpCommands_OutputUnifiedInverVersion()
+    {
+        CliDispatcher cli = new(new LocalizationService(LocalizationService.EN_US));
+
+        string[] versionArgs = ["--version", "-v", "version"];
+        foreach (string versionArg in versionArgs)
+        {
+            (int exitCode, string stdout) = await CaptureStdoutAsync(() => cli.ExecuteAsync([versionArg]));
+            Assert.Equal(0, exitCode);
+            Assert.Equal($"inver {InverVersion.Current}", stdout.Trim());
+        }
+
+        (int helpCode, string helpOut) = await CaptureStdoutAsync(() => cli.ExecuteAsync(["--help"]));
+        Assert.Equal(0, helpCode);
+        Assert.StartsWith($"Inver v{InverVersion.Current}", helpOut, StringComparison.Ordinal);
     }
 
     public void Dispose()

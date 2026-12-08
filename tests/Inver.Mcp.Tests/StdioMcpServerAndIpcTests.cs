@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Inver.Core;
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
 using Inver.Core.Localization;
@@ -94,6 +95,7 @@ public sealed class StdioMcpServerAndIpcTests : IDisposable
 
         // 1 & 2: 初始化握手与 13 个工具声明。
         Assert.Equal("inver", responses[1]["result"]!["serverInfo"]!["name"]!.GetValue<string>());
+        Assert.Equal(InverVersion.Current, responses[1]["result"]!["serverInfo"]!["version"]!.GetValue<string>());
         Assert.Equal(13, responses[2]["result"]!["tools"]!.AsArray().Count);
 
         // 3: bootstrap 返回紧凑 JSON、STATE.md、项目信息与 archiveCount，且不展开 archive/ 文件条目。

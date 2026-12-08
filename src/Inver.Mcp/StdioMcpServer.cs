@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Inver.Core;
 using Inver.Core.Configuration;
 using Inver.Core.Localization;
 
@@ -12,7 +13,6 @@ public sealed class StdioMcpServer
 {
     private const string PROTOCOL_VERSION = "2024-11-05";
     private const string SERVER_NAME = "inver";
-    private const string SERVER_VERSION = "0.1.0";
     private const int JSON_RPC_PARSE_ERROR = -32700;
     private const int JSON_RPC_METHOD_NOT_FOUND = -32601;
     private const int JSON_RPC_INVALID_PARAMS = -32602;
@@ -147,7 +147,7 @@ public sealed class StdioMcpServer
             ["serverInfo"] = new JsonObject
             {
                 ["name"] = SERVER_NAME,
-                ["version"] = SERVER_VERSION,
+                ["version"] = InverVersion.Current,
             },
         };
     }

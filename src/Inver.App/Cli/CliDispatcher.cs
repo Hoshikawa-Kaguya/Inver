@@ -1,8 +1,8 @@
 using System.Globalization;
-using System.Reflection;
 using System.Text.Json;
 using Inver.Agents;
 using Inver.App.Tui;
+using Inver.Core;
 using Inver.Core.Configuration;
 using Inver.Core.Discovery;
 using Inver.Core.Domain;
@@ -155,7 +155,7 @@ public sealed class CliDispatcher
             return EXIT_OK;
         }
 
-        InverTuiHost host = new(config, GetAssemblyVersion(), _git, _repoInspector, _loc);
+        InverTuiHost host = new(config, InverVersion.Current, _git, _repoInspector, _loc);
         return await host.RunAsync(focusProject, cancellationToken);
     }
 
@@ -179,7 +179,7 @@ public sealed class CliDispatcher
         }
 
         LocalConfig config = await LoadRequiredConfigAsync(cancellationToken);
-        InverTuiHost host = new(config, GetAssemblyVersion(), _git, _repoInspector, _loc);
+        InverTuiHost host = new(config, InverVersion.Current, _git, _repoInspector, _loc);
         return await host.RunAsync(focusProject, cancellationToken);
     }
 
@@ -214,8 +214,7 @@ public sealed class CliDispatcher
 
     private static int PrintVersionAndReturnOk()
     {
-        string version = GetAssemblyVersion();
-        Console.WriteLine($"inver {version}");
+        Console.WriteLine($"inver {InverVersion.Current}");
         return EXIT_OK;
     }
 
@@ -228,8 +227,7 @@ public sealed class CliDispatcher
 
     private void PrintUsage()
     {
-        string version = GetAssemblyVersion();
-        Console.WriteLine(_loc.Format("cli.banner", version));
+        Console.WriteLine(_loc.Format("cli.banner", InverVersion.Current));
         Console.WriteLine();
         Console.WriteLine(_loc.GetString("cli.usage.header"));
         Console.WriteLine();
@@ -675,18 +673,5 @@ public sealed class CliDispatcher
         }
 
         return "inver";
-    }
-
-    private static string GetAssemblyVersion()
-    {
-        Assembly assembly = typeof(CliDispatcher).Assembly;
-        AssemblyInformationalVersionAttribute? infoAttr = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>();
-        if (infoAttr is not null && !string.IsNullOrWhiteSpace(infoAttr.InformationalVersion))
-        {
-            return infoAttr.InformationalVersion.Split('+')[0];
-        }
-
-        Version? version = assembly.GetName().Version;
-        return version is null ? "0.1.0" : version.ToString(3);
     }
 }

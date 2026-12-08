@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Inver.App.Tui;
+using Inver.Core;
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
 using Inver.Core.Localization;
@@ -90,8 +91,12 @@ public sealed class TuiDashboardFormatterTests
         LocalizationService zhLoc = new(LocalizationService.ZH_CN);
         LocalizationService enLoc = new(LocalizationService.EN_US);
 
-        Assert.Contains("设备: Desktop-Win", TuiDashboardFormatter.BuildHeaderTitle("0.1.0", config, zhLoc), StringComparison.Ordinal);
-        Assert.Contains("Device: Desktop-Win", TuiDashboardFormatter.BuildHeaderTitle("0.1.0", config, enLoc), StringComparison.Ordinal);
+        string zhTitle = TuiDashboardFormatter.BuildHeaderTitle(InverVersion.Current, config, zhLoc);
+        string enTitle = TuiDashboardFormatter.BuildHeaderTitle(InverVersion.Current, config, enLoc);
+        Assert.Contains($"Inver v{InverVersion.Current}", zhTitle, StringComparison.Ordinal);
+        Assert.Contains("设备: Desktop-Win", zhTitle, StringComparison.Ordinal);
+        Assert.Contains($"Inver v{InverVersion.Current}", enTitle, StringComparison.Ordinal);
+        Assert.Contains("Device: Desktop-Win", enTitle, StringComparison.Ordinal);
 
         Assert.Equal("[未克隆]", TuiDashboardFormatter.GetHealthBadge(SyncHealth.MissingLocalRepo, zhLoc));
         Assert.Equal("[NoClone]", TuiDashboardFormatter.GetHealthBadge(SyncHealth.MissingLocalRepo, enLoc));
@@ -421,8 +426,8 @@ public sealed class TuiDashboardFormatterTests
         LocalizationService zhLoc = new(LocalizationService.ZH_CN);
         LocalizationService enLoc = new(LocalizationService.EN_US);
 
-        string zhBanner = zhLoc.Format("cli.banner", "0.1.0");
-        Assert.StartsWith("Inver v0.1.0", zhBanner, StringComparison.Ordinal);
+        string zhBanner = zhLoc.Format("cli.banner", InverVersion.Current);
+        Assert.StartsWith($"Inver v{InverVersion.Current}", zhBanner, StringComparison.Ordinal);
         Assert.DoesNotContain("逆元", zhBanner, StringComparison.Ordinal);
 
         FourWayStatus projA = new()
