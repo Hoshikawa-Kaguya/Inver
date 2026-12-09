@@ -201,6 +201,18 @@ public static class LocalConfigSettingCatalog
         },
         new()
         {
+            Key = "update.autoCheck",
+            Section = ConfigSection.Runtime,
+            LabelKey = "config.key.update.autoCheck.label",
+            DescriptionKey = "config.key.update.autoCheck.desc",
+            AllowedValues = ["auto", "on", "off"],
+            DefaultValue = "auto",
+            Getter = cfg => FormatCamelEnum(cfg.Update.AutoCheck),
+            Setter = (cfg, raw, _) => cfg.Update.AutoCheck = ParseEnum<AutoUpdateCheckMode>(raw, "update.autoCheck"),
+            Resetter = cfg => cfg.Update.AutoCheck = AutoUpdateCheckMode.Auto,
+        },
+        new()
+        {
             Key = "language",
             Section = ConfigSection.Runtime,
             LabelKey = "config.key.language.label",

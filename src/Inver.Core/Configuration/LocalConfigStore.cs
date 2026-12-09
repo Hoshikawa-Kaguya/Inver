@@ -86,6 +86,7 @@ public sealed class LocalConfigStore
         config.Limits ??= new InverLimits();
         config.Sync ??= new SyncPolicyConfig();
         config.Tui ??= new TuiConfig();
+        config.Update ??= new UpdatePolicyConfig();
         return config;
     }
 

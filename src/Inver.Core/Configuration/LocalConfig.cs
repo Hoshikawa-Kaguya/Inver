@@ -91,6 +91,11 @@ public sealed class LocalConfig
     /// 交互式 TUI 主题与终端输入驱动偏好配置。
     /// </summary>
     public TuiConfig Tui { get; set; } = new();
+
+    /// <summary>
+    /// 版本检查与更新策略配置。
+    /// </summary>
+    public UpdatePolicyConfig Update { get; set; } = new();
 }
 
 /// <summary>
@@ -233,6 +238,38 @@ public enum TerminalDriverMode
     /// 强制使用跨平台 ANSI / Kitty CSI-u 驱动。
     /// </summary>
     Ansi,
+}
+
+/// <summary>
+/// 版本检查与更新偏好配置。
+/// </summary>
+public sealed class UpdatePolicyConfig
+{
+    /// <summary>
+    /// 启动交互式 TUI 时的后台自动版本检查策略。
+    /// </summary>
+    public AutoUpdateCheckMode AutoCheck { get; set; } = AutoUpdateCheckMode.Auto;
+}
+
+/// <summary>
+/// TUI 后台自动版本检查策略。
+/// </summary>
+public enum AutoUpdateCheckMode
+{
+    /// <summary>
+    /// 自动模式：远端同步模式（<see cref="VaultMode.Synced"/>）下启用后台冷却检查，纯本地保密模式（<see cref="VaultMode.Local"/>）下默认关闭不主动外联。
+    /// </summary>
+    Auto,
+
+    /// <summary>
+    /// 始终在 TUI 启动时执行后台冷却检查（不受纯本地模式限制）。
+    /// </summary>
+    On,
+
+    /// <summary>
+    /// 全局关闭自动后台检查，仅在手动执行检查或更新命令时联网。
+    /// </summary>
+    Off,
 }
 
 /// <summary>
