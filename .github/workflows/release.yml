@@ -1,0 +1,206 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify Tests
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          case "${TAG}" in
+            v*) ;;
+            *) TAG="v${TAG}" ;;
+          esac
+          VERSION="${TAG#v}"
+          PRERELEASE="false"
+          case "${VERSION}" in
+            *-*) PRERELEASE="true" ;;
+          esac
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${PRERELEASE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build & Test
+        run: |
+          dotnet build Inver.slnx --configuration Release -p:Version=${{ steps.meta.outputs.version }}
+          dotnet test Inver.slnx --configuration Release --no-build
+
+  build:
+    name: Publish (${{ matrix.rid }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: win-x64
+            os: windows-latest
+            asset: inver-win-x64.exe
+            binary: inver.exe
+            smoke: true
+          - rid: win-arm64
+            os: windows-latest
+            asset: inver-win-arm64.exe
+            binary: inver.exe
+            smoke: false
+          - rid: linux-x64
+            os: ubuntu-latest
+            asset: inver-linux-x64
+            binary: inver
+            smoke: true
+          - rid: linux-arm64
+            os: ubuntu-latest
+            asset: inver-linux-arm64
+            binary: inver
+            smoke: false
+          - rid: osx-x64
+            os: macos-latest
+            asset: inver-osx-x64
+            binary: inver
+            smoke: false
+          - rid: osx-arm64
+            os: macos-latest
+            asset: inver-osx-arm64
+            binary: inver
+            smoke: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Publish single-file executable
+        run: >-
+          dotnet publish src/Inver.App/Inver.App.csproj
+          --configuration Release
+          --runtime ${{ matrix.rid }}
+          --self-contained true
+          -p:PublishSingleFile=true
+          -p:DebugType=none
+          -p:DebugSymbols=false
+          -p:Version=${{ needs.verify.outputs.version }}
+          --output ./dist/${{ matrix.rid }}
+
+      - name: Stage release asset (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path ./release-assets -Force | Out-Null
+          $src = "./dist/${{ matrix.rid }}/${{ matrix.binary }}"
+          $dst = "./release-assets/${{ matrix.asset }}"
+          Copy-Item -Path $src -Destination $dst -Force
+          if ("${{ matrix.smoke }}" -eq "true") {
+            $ver = & $dst --version
+            Write-Host "Smoke check: $ver"
+            if ($ver -notlike "*${{ needs.verify.outputs.version }}*") {
+              throw "Unexpected version output: $ver"
+            }
+          }
+
+      - name: Stage release asset (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p ./release-assets
+          SRC="./dist/${{ matrix.rid }}/${{ matrix.binary }}"
+          DST="./release-assets/${{ matrix.asset }}"
+          cp "${SRC}" "${DST}"
+          chmod +x "${DST}"
+          if [ "${{ matrix.smoke }}" = "true" ]; then
+            VER="$("${DST}" --version)"
+            echo "Smoke check: ${VER}"
+            case "${VER}" in
+              *"${{ needs.verify.outputs.version }}"*) ;;
+              *)
+                echo "Unexpected version output: ${VER}" >&2
+                exit 1
+                ;;
+            esac
+          fi
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-${{ matrix.rid }}
+          path: ./release-assets/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    name: Create GitHub Release
+    needs:
+      - verify
+      - build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: asset-*
+          merge-multiple: true
+          path: ./release-bundle
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        working-directory: ./release-bundle
+        run: |
+          chmod +x inver-linux-* inver-osx-*
+          LC_ALL=C sha256sum inver-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" ./release-bundle/* --clobber
+          else
+            ARGS=(release create "${RELEASE_TAG}" ./release-bundle/* --title "Inver ${RELEASE_TAG}" --generate-notes)
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            gh "${ARGS[@]}"
+          fi

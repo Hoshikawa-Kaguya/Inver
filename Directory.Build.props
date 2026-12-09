@@ -12,7 +12,12 @@
     <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
     <!-- 全局唯一版本号来源：统一派生所有程序集元数据、CLI、TUI 与 MCP Server 版本；支持构建或发布时通过 -p:Version=x.y.z 覆盖。 -->
     <Version>0.1.0</Version>
-    <Authors>Inver</Authors>
+    <Authors>Hoshikawa-Kaguya</Authors>
     <Product>Inver</Product>
+    <Copyright>Copyright (c) 2026 Hoshikawa-Kaguya</Copyright>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/Hoshikawa-Kaguya/Inver</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/Hoshikawa-Kaguya/Inver</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
   </PropertyGroup>
 </Project>
