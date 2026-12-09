@@ -1,5 +1,6 @@
 using System.Text;
 using Inver.App.Cli;
+using Inver.Core.Update;
 
 namespace Inver.App;
 
@@ -17,6 +18,8 @@ public static class Program
     {
         Console.OutputEncoding = Encoding.UTF8;
         Console.InputEncoding = Encoding.UTF8;
+
+        _ = SelfUpdateService.TryCleanupStaleBackupFiles();
 
         CliDispatcher dispatcher = new();
         return await dispatcher.ExecuteAsync(args);

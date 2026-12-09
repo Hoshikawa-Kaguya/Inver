@@ -34,6 +34,11 @@ public sealed class ConfigCenterResult
     /// 指示终端驱动偏好是否发生变化（下次重启 TUI 生效）。
     /// </summary>
     public bool DriverChanged { get; init; }
+
+    /// <summary>
+    /// 指示用户请求关闭配置中心并立即打开「版本与更新」弹窗。
+    /// </summary>
+    public bool OpenUpdateDialogRequested { get; init; }
 }
 
 /// <summary>
@@ -72,6 +77,7 @@ public static class ConfigCenterDialog
         ConfigSection currentSection = ConfigSection.Sync;
         IReadOnlyList<ConfigSettingDefinition> currentItems = LocalConfigSettingCatalog.GetBySection(currentSection);
         bool saved = false;
+        bool openUpdateRequested = false;
 
         using ConfigModalDialog dialog = new()
         {
@@ -97,6 +103,12 @@ public static class ConfigCenterDialog
             X = Pos.Right(runtimeTabBtn) + 1,
             Y = 0,
             Text = loc.GetString("config.section.limits"),
+        };
+        Button checkUpdateBtn = new()
+        {
+            X = Pos.AnchorEnd(),
+            Y = 0,
+            Text = loc.GetString("tui.config.btn.check_update"),
         };
 
         ListView settingsList = new()
@@ -277,6 +289,12 @@ public static class ConfigCenterDialog
             args.Handled = true;
             SwitchSection(ConfigSection.Limits);
         };
+        checkUpdateBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            openUpdateRequested = true;
+            app.RequestStop(dialog);
+        };
 
         settingsList.ValueChanged += (_, _) => RefreshSelectionEditor();
         settingsList.KeyDown += (_, key) =>
@@ -364,7 +382,7 @@ public static class ConfigCenterDialog
             app.RequestStop(dialog);
         };
 
-        dialog.Add(syncTabBtn, runtimeTabBtn, limitsTabBtn, settingsList, descView, editLabel, editField, applyOrCycleBtn, resetItemBtn);
+        dialog.Add(syncTabBtn, runtimeTabBtn, limitsTabBtn, checkUpdateBtn, settingsList, descView, editLabel, editField, applyOrCycleBtn, resetItemBtn);
         dialog.AddButton(saveBtn);
         dialog.AddButton(cancelBtn);
 
@@ -378,6 +396,7 @@ public static class ConfigCenterDialog
             ThemeChanged = saved && config.Tui.Theme != originalTheme,
             LanguageChanged = saved && !string.Equals(config.Language, originalLanguage, StringComparison.OrdinalIgnoreCase),
             DriverChanged = saved && config.Tui.TerminalDriver != originalDriver,
+            OpenUpdateDialogRequested = openUpdateRequested,
         };
     }
 
@@ -414,11 +433,16 @@ public static class ConfigCenterDialog
             DirtyWorktreePush = source.Sync.DirtyWorktreePush,
             StaleEvidence = source.Sync.StaleEvidence,
             AutoPullCode = source.Sync.AutoPullCode,
+            AutoSyncMetaOnStartup = source.Sync.AutoSyncMetaOnStartup,
         },
         Tui = new TuiConfig
         {
             Theme = source.Tui.Theme,
             TerminalDriver = source.Tui.TerminalDriver,
+        },
+        Update = new UpdatePolicyConfig
+        {
+            AutoCheck = source.Update.AutoCheck,
         },
     };
 

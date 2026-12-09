@@ -8,6 +8,7 @@ using Inver.Core.Discovery;
 using Inver.Core.Domain;
 using Inver.Core.Localization;
 using Inver.Core.Sync;
+using Inver.Rules;
 using Inver.Security;
 using Terminal.Gui.App;
 using Terminal.Gui.Drivers;
@@ -597,6 +598,174 @@ public sealed class TuiDashboardFormatterTests
         Assert.NotNull(headerAfterToggle);
         Assert.Single(picked);
         Assert.Equal("Projects/Alpha", picked[0].RelPath);
+    }
+
+    [Fact]
+    public void HeaderAndBanner_RespectsSyncAlertOverUpdateAndOutdatedRulesPriority()
+    {
+        LocalConfig config = new()
+        {
+            DeviceId = "dev-win",
+            DeviceName = "Desktop-Win",
+            Mode = VaultMode.Synced,
+            VaultRemote = "git@host:user/inver-vault.git",
+        };
+        LocalizationService zhLoc = new(LocalizationService.ZH_CN);
+        LocalizationService enLoc = new(LocalizationService.EN_US);
+
+        string titleWithBadges = TuiDashboardFormatter.BuildHeaderTitle("0.1.0", config, zhLoc, "0.2.0", 2);
+        Assert.Contains("[↑v0.2.0]", titleWithBadges, StringComparison.Ordinal);
+        Assert.Contains("[R↑]", titleWithBadges, StringComparison.Ordinal);
+
+        // 1. 仅有新版本时：顶部横幅展示新版本提示。
+        (string updateBanner, bool hasAlert1) = TuiDashboardFormatter.BuildAlertBanner([], zhLoc, "0.1.0", "0.2.0", 0);
+        Assert.False(hasAlert1);
+        Assert.Contains("0.2.0", updateBanner, StringComparison.Ordinal);
+        Assert.Contains("[V]", updateBanner, StringComparison.Ordinal);
+
+        // 2. 仅有规则待更新时：顶部横幅展示规则待更新提示。
+        (string rulesBanner, bool hasAlert2) = TuiDashboardFormatter.BuildAlertBanner([], enLoc, "0.1.0", null, 2);
+        Assert.False(hasAlert2);
+        Assert.Contains("2", rulesBanner, StringComparison.Ordinal);
+        Assert.Contains("[R]", rulesBanner, StringComparison.Ordinal);
+
+        // 3. 新版本与规则待更新并存时：合并为一行紧凑提示。
+        (string bothBanner, bool hasAlert3) = TuiDashboardFormatter.BuildAlertBanner([], zhLoc, "0.1.0", "0.2.0", 1);
+        Assert.False(hasAlert3);
+        Assert.Contains("[V]", bothBanner, StringComparison.Ordinal);
+        Assert.Contains("[R]", bothBanner, StringComparison.Ordinal);
+
+        // 4. 存在未决跨机同步告警时：同步告警必须优先占横幅，不被更新或规则提示覆盖。
+        FourWayStatus alerted = new()
+        {
+            Project = new ManagedProjectEntry
+            {
+                Id = "p-alert",
+                RelPath = "Projects/Critical",
+                Initialized = true,
+            },
+            Health = SyncHealth.AlertIntercepted,
+            AllUnresolvedAlerts =
+            [
+                new SyncAlert
+                {
+                    Id = "a-1",
+                    TargetDeviceId = "dev-win",
+                    TargetDeviceName = "Desktop-Win",
+                    Message = "push required",
+                },
+            ],
+        };
+        (string priorityBanner, bool hasAlert4) = TuiDashboardFormatter.BuildAlertBanner([alerted], zhLoc, "0.1.0", "0.2.0", 2);
+        Assert.True(hasAlert4);
+        Assert.Contains("同步告警 (1)", priorityBanner, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RulesDialog_WhenOutdatedRulesExist_ShowsNoticeAndPreselectsOnlyOutdatedInstalledAgents()
+    {
+        using IApplication app = Application.Create();
+        app.Init("ansi");
+        app.Driver!.SetScreenSize(110, 30);
+
+        LocalizationService zhLoc = new(LocalizationService.ZH_CN);
+        List<AgentBindingStatus> statuses =
+        [
+            new()
+            {
+                Target = new AgentBindingTarget
+                {
+                    Kind = AgentKind.Antigravity,
+                    Name = "Antigravity",
+                    CliBinaryName = "agy",
+                    RulesFilePath = @"C:\demo\GEMINI.md",
+                    McpConfigFilePath = @"C:\demo\mcp.json",
+                },
+                RulesInstalled = true,
+                RulesVersion = 2,
+                RulesLanguageCode = "zh-CN",
+                RulesUpToDate = false,
+                McpRegistered = true,
+            },
+            new()
+            {
+                Target = new AgentBindingTarget
+                {
+                    Kind = AgentKind.ClaudeCode,
+                    Name = "Claude Code",
+                    CliBinaryName = "claude",
+                    RulesFilePath = @"C:\demo\CLAUDE.md",
+                    McpConfigFilePath = @"C:\demo\claude.json",
+                },
+                RulesInstalled = true,
+                RulesVersion = RuleBlockPatcher.CURRENT_RULE_VERSION,
+                RulesLanguageCode = "zh-CN",
+                RulesUpToDate = true,
+                McpRegistered = true,
+            },
+            new()
+            {
+                Target = new AgentBindingTarget
+                {
+                    Kind = AgentKind.Codex,
+                    Name = "Codex",
+                    CliBinaryName = "codex",
+                    RulesFilePath = @"C:\demo\AGENTS.md",
+                    McpConfigFilePath = @"C:\demo\config.toml",
+                },
+                RulesInstalled = false,
+                RulesVersion = 0,
+                RulesUpToDate = false,
+                McpRegistered = false,
+            },
+        ];
+
+        bool noticeVisible = false;
+        (string? action, List<AgentKind> selected, string _) = (null, [], string.Empty);
+
+        using Window host = new()
+        {
+            Width = Dim.Fill(),
+            Height = Dim.Fill(),
+        };
+        bool launched = false;
+        bool interacted = false;
+
+        app.AddTimeout(TimeSpan.FromMilliseconds(30), () =>
+        {
+            if (!launched && ReferenceEquals(app.TopRunnableView, host))
+            {
+                launched = true;
+                _ = Task.Run(() => app.Invoke(() =>
+                {
+                    (action, selected, _) = SyncBlockDialogs.ShowRulesDialog(app, statuses, zhLoc);
+                    app.RequestStop(host);
+                }));
+                return true;
+            }
+
+            if (launched && !interacted && app.TopRunnableView is Dialog dialog)
+            {
+                interacted = true;
+                noticeVisible = FindDescendant<Label>(dialog, l => l.Text.Contains("[待更新]", StringComparison.Ordinal)) is not null;
+                Button? injectBtn = FindDescendant<Button>(
+                    dialog,
+                    b => string.Equals(b.Text, zhLoc.GetString("tui.rules.btn.inject_selected"), StringComparison.Ordinal));
+                Assert.NotNull(injectBtn);
+                injectBtn!.SetFocus();
+                _ = app.Keyboard.RaiseKeyDownEvent(Key.Enter);
+                return false;
+            }
+
+            return true;
+        });
+
+        app.Run(host);
+
+        Assert.True(noticeVisible);
+        Assert.Equal("inject", action);
+        Assert.Single(selected);
+        Assert.Equal(AgentKind.Antigravity, selected[0]);
     }
 
     private static List<DiscoveredRepo> RunScanDialogScenario(

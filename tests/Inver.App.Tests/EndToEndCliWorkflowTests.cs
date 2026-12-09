@@ -1,11 +1,13 @@
 using System.Reflection;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Inver.Agents;
 using Inver.App.Cli;
 using Inver.Core;
 using Inver.Core.Configuration;
 using Inver.Core.Localization;
+using Inver.Core.Update;
 using Inver.Git;
 using Inver.Mcp;
 using Inver.Rules;
@@ -234,6 +236,78 @@ public sealed class EndToEndCliWorkflowTests : IDisposable
             Assert.Equal(0, offlineScanCode);
             Assert.StartsWith("[警告] 未能连接基准远端", offlineScanOut, StringComparison.Ordinal);
             Assert.Contains("[已纳管] Projects/FromA2", offlineScanOut, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, prevConfigEnv);
+        }
+    }
+
+    [Fact]
+    public async Task CliUpdateCheckRulesJsonAndDoctorLocalPrivacy_WorkEndToEnd()
+    {
+        string releaseDir = Path.Combine(_sandboxDir, "local-release");
+        Directory.CreateDirectory(releaseDir);
+        await File.WriteAllTextAsync(
+            Path.Combine(releaseDir, ReleaseManifestClient.LATEST_MANIFEST_FILE_NAME),
+            """
+            {
+              "tag_name": "v9.9.9",
+              "name": "Inver v9.9.9",
+              "body": "Test release notes",
+              "prerelease": false,
+              "html_url": "https://github.com/Hoshikawa-Kaguya/Inver/releases/tag/v9.9.9"
+            }
+            """,
+            Utf8NoBom);
+
+        string devRoot = Path.Combine(_sandboxDir, "dev-update-e2e");
+        string vaultDir = Path.Combine(_sandboxDir, "vault-update-e2e");
+        string configPath = Path.Combine(_sandboxDir, "config-update-e2e.json");
+        Directory.CreateDirectory(devRoot);
+
+        string? prevConfigEnv = Environment.GetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR);
+        Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, configPath);
+
+        try
+        {
+            CliDispatcher cli = new();
+
+            // 1. 即使尚未 setup，`inver update --check --json --source <dir>` 也应正常工作。
+            (int checkCode, string checkOut) = await CaptureStdoutAsync(() =>
+                cli.ExecuteAsync(["--lang", "zh-CN", "update", "--check", "--json", "--source", releaseDir]));
+            Assert.Equal(0, checkCode);
+            using (JsonDocument checkDoc = JsonDocument.Parse(checkOut))
+            {
+                Assert.True(checkDoc.RootElement.GetProperty("updateAvailable").GetBoolean());
+                Assert.Equal("9.9.9", checkDoc.RootElement.GetProperty("latestVersion").GetString());
+            }
+
+            // 2. `inver rules status --json` 返回结构化数组且含目标规则版本号。
+            (int rulesCode, string rulesOut) = await CaptureStdoutAsync(() =>
+                cli.ExecuteAsync(["rules", "status", "--json"]));
+            Assert.Equal(0, rulesCode);
+            using (JsonDocument rulesDoc = JsonDocument.Parse(rulesOut))
+            {
+                Assert.Equal(JsonValueKind.Array, rulesDoc.RootElement.ValueKind);
+                Assert.Equal(3, rulesDoc.RootElement.GetArrayLength());
+                Assert.True(rulesDoc.RootElement[0].GetProperty("targetRuleVersion").GetInt32() >= 3);
+            }
+
+            // 3. 纯本地保密模式下，默认 update.autoCheck=auto，inver doctor 应温和跳过联网版本检查并返回 0。
+            Assert.Equal(0, await cli.ExecuteAsync([
+                "setup",
+                "--dev-root", devRoot,
+                "--vault-path", vaultDir,
+                "--device-name", "Local-Privacy-Box",
+                "--local",
+                "--lang", "zh-CN",
+            ]));
+
+            (int doctorCode, string doctorOut) = await CaptureStdoutAsync(() =>
+                cli.ExecuteAsync(["--lang", "zh-CN", "doctor"]));
+            Assert.Equal(0, doctorCode);
+            Assert.Contains("跳过联网检测", doctorOut, StringComparison.Ordinal);
         }
         finally
         {

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Inver.Core.Configuration;
 using Inver.Core.Localization;
 using Inver.Rules;
@@ -34,12 +35,12 @@ public sealed class RulesCommands
         string sub = args[0].Trim().ToLowerInvariant();
         string[] rest = args.Length > 1 ? args[1..] : [];
 
-        (AgentKind? filter, string? ruleLanguage, string? customCommand) = ParseOptions(rest, loc);
+        (AgentKind? filter, string? ruleLanguage, string? customCommand, bool asJson) = ParseOptions(rest, loc);
         AgentBindingService service = new(localization: loc);
 
         return sub switch
         {
-            "status" => await RunStatusAsync(service, loc, filter, ruleLanguage, cancellationToken),
+            "status" => await RunStatusAsync(service, loc, filter, ruleLanguage, asJson, cancellationToken),
             "inject" => await RunInjectAsync(service, loc, filter, ruleLanguage, customCommand, cancellationToken),
             "eject" => await RunEjectAsync(service, loc, filter, cancellationToken),
             _ => PrintUnknown(sub, loc),
@@ -58,9 +59,31 @@ public sealed class RulesCommands
         ILocalizationService loc,
         AgentKind? filter,
         string? expectedLanguage,
+        bool asJson,
         CancellationToken cancellationToken)
     {
         IReadOnlyList<AgentBindingStatus> statuses = await service.InspectAsync(filter, expectedLanguage, cancellationToken);
+        if (asJson)
+        {
+            List<RuleStatusJsonItem> payload =
+            [
+                .. statuses.Select(status => new RuleStatusJsonItem
+                {
+                    AgentName = status.Target.Name,
+                    RulesInstalled = status.RulesInstalled,
+                    RulesVersion = status.RulesVersion,
+                    TargetRuleVersion = RuleBlockPatcher.CURRENT_RULE_VERSION,
+                    RulesLanguageCode = status.RulesLanguageCode,
+                    RulesUpToDate = status.RulesUpToDate,
+                    McpRegistered = status.McpRegistered,
+                    RulesFilePath = status.Target.RulesFilePath,
+                    McpConfigFilePath = status.Target.McpConfigFilePath,
+                }),
+            ];
+            Console.WriteLine(JsonSerializer.Serialize(payload, InverJsonOptions.Default));
+            return EXIT_OK;
+        }
+
         Console.WriteLine(loc.GetString("rules.status.header"));
 
         foreach (AgentBindingStatus status in statuses)
@@ -136,19 +159,24 @@ public sealed class RulesCommands
         return EXIT_OK;
     }
 
-    private static (AgentKind? Filter, string? RuleLanguage, string? CustomCommand) ParseOptions(
+    private static (AgentKind? Filter, string? RuleLanguage, string? CustomCommand, bool AsJson) ParseOptions(
         string[] args,
         ILocalizationService loc)
     {
         AgentKind? filter = null;
         string? ruleLanguage = null;
         string? customCommand = null;
+        bool asJson = false;
 
         for (int index = 0; index < args.Length; index++)
         {
             string arg = args[index];
             switch (arg)
             {
+                case "--json":
+                    asJson = true;
+                    break;
+
                 case "--agent":
                     if (index + 1 >= args.Length)
                     {
@@ -186,6 +214,27 @@ public sealed class RulesCommands
             }
         }
 
-        return (filter, ruleLanguage, customCommand);
+        return (filter, ruleLanguage, customCommand, asJson);
+    }
+
+    private sealed class RuleStatusJsonItem
+    {
+        public required string AgentName { get; init; }
+
+        public bool RulesInstalled { get; init; }
+
+        public int RulesVersion { get; init; }
+
+        public int TargetRuleVersion { get; init; }
+
+        public string? RulesLanguageCode { get; init; }
+
+        public bool RulesUpToDate { get; init; }
+
+        public bool McpRegistered { get; init; }
+
+        public required string RulesFilePath { get; init; }
+
+        public string? McpConfigFilePath { get; init; }
     }
 }

@@ -982,16 +982,33 @@ public static class SyncBlockDialogs
         };
 
         List<(AgentKind Kind, CheckBox Check)> checkboxes = [];
+        int outdatedInstalledCount = statuses.Count(s => s.RulesInstalled && !s.RulesUpToDate);
         int rowY = 0;
+
+        if (outdatedInstalledCount > 0)
+        {
+            Label outdatedNotice = new()
+            {
+                X = 1,
+                Y = rowY,
+                Width = Dim.Fill(1),
+                Height = 1,
+                Text = loc.Format("tui.rules.outdated_banner", outdatedInstalledCount),
+            };
+            dialog.Add(outdatedNotice);
+            rowY += 2;
+        }
+
         StringBuilder pathSummary = new();
 
         foreach (AgentBindingStatus st in statuses)
         {
             string langLabel = st.RulesLanguageCode ?? "legacy";
+            bool isOutdatedInstalled = st.RulesInstalled && !st.RulesUpToDate;
             string ruleText = st.RulesInstalled
                 ? (st.RulesUpToDate
                     ? loc.Format("rules.state.installed", st.RulesVersion, langLabel)
-                    : loc.Format("rules.state.outdated", st.RulesVersion, langLabel))
+                    : loc.Format("tui.rules.state.outdated_detail", st.RulesVersion, RuleBlockPatcher.CURRENT_RULE_VERSION, langLabel))
                 : loc.GetString("rules.state.none");
             string mcpText = st.McpRegistered
                 ? loc.GetString("rules.mcp.registered")
@@ -999,13 +1016,15 @@ public static class SyncBlockDialogs
 
             if (st.Target.Kind is AgentKind kind)
             {
+                // 存在已挂载但过时的规则块时，仅默认预勾选待升级的已挂载项，避免误挂载用户未使用的其他 Agent。
+                bool defaultChecked = outdatedInstalledCount > 0 ? isOutdatedInstalled : true;
                 CheckBox cb = new()
                 {
                     X = 1,
                     Y = rowY,
                     Text = $"{st.Target.Name,-12} | Rules: {ruleText} | MCP: {mcpText}",
                     AllowCheckStateNone = false,
-                    Value = CheckState.Checked,
+                    Value = defaultChecked ? CheckState.Checked : CheckState.UnChecked,
                 };
                 checkboxes.Add((kind, cb));
                 dialog.Add(cb);

@@ -9,6 +9,7 @@ using Inver.Core.Domain;
 using Inver.Core.Localization;
 using Inver.Core.Paths;
 using Inver.Core.Sync;
+using Inver.Core.Update;
 using Inver.Git;
 using Inver.Rules;
 using Inver.Security;
@@ -23,6 +24,7 @@ public sealed class CliDispatcher
     private const int EXIT_OK = 0;
     private const int EXIT_ERROR = 1;
     private const int EXIT_USAGE = 2;
+    private const int DOCTOR_UPDATE_TIMEOUT_SECONDS = 3;
 
     private static readonly string[] SupportedAgentBinaries = ["agy", "claude", "codex"];
 
@@ -35,6 +37,7 @@ public sealed class CliDispatcher
     private readonly InitCommand _initCommand;
     private readonly ImportCommand _importCommand;
     private readonly ConfigCommands _configCommands;
+    private readonly UpdateCommands _updateCommands;
     private readonly ILocalizationService _loc;
 
     /// <summary>
@@ -53,6 +56,7 @@ public sealed class CliDispatcher
         _initCommand = new InitCommand(_git, _repoInspector, _loc);
         _importCommand = new ImportCommand(_git, _repoInspector, _loc);
         _configCommands = new ConfigCommands(_loc);
+        _updateCommands = new UpdateCommands(_loc);
     }
 
     /// <summary>
@@ -99,11 +103,12 @@ public sealed class CliDispatcher
                 "secret" => await _secretCommands.RunAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
                 "leak" => await _leakCommands.RunAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
                 "rules" => await RulesCommands.RunAsync(rest, cancellationToken, _loc),
+                "update" => await _updateCommands.RunAsync(rest, cancellationToken),
                 "mcp" => await _mcpCommand.RunAsync(await LoadRequiredConfigAsync(cancellationToken), cancellationToken),
                 _ => PrintUnknownCommand(commandArgs[0]),
             };
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or KeyNotFoundException or IOException or TimeoutException or System.Security.Cryptography.CryptographicException)
+        catch (Exception ex) when (ex is ArgumentException or FormatException or InvalidOperationException or InvalidDataException or KeyNotFoundException or IOException or HttpRequestException or TimeoutException or PlatformNotSupportedException or System.Security.Cryptography.CryptographicException)
         {
             await Console.Error.WriteLineAsync(_loc.Format("cli.error.prefix", ex.Message));
             return EXIT_ERROR;
@@ -250,6 +255,7 @@ public sealed class CliDispatcher
         Console.WriteLine(_loc.GetString("cli.usage.secret"));
         Console.WriteLine(_loc.GetString("cli.usage.leak"));
         Console.WriteLine(_loc.GetString("cli.usage.rules"));
+        Console.WriteLine(_loc.GetString("cli.usage.update"));
         Console.WriteLine(_loc.GetString("cli.usage.mcp"));
         Console.WriteLine(_loc.GetString("cli.usage.version"));
         Console.WriteLine(_loc.GetString("cli.usage.help"));
@@ -289,7 +295,57 @@ public sealed class CliDispatcher
             }
         }
 
+        await PrintUpdateCheckAsync(_loc, cancellationToken);
         return hasFatal ? EXIT_ERROR : EXIT_OK;
+    }
+
+    private static async Task PrintUpdateCheckAsync(ILocalizationService loc, CancellationToken cancellationToken)
+    {
+        Console.WriteLine(loc.GetString("doctor.update.header"));
+
+        LocalConfig? config = null;
+        try
+        {
+            LocalConfigStore store = new();
+            config = await store.LoadAsync(cancellationToken);
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or InvalidDataException)
+        {
+            // 配置损坏时仍按默认安全边界尝试展示版本行。
+        }
+
+        if (config is not null && !UpdateStateStore.ShouldAutoCheck(config))
+        {
+            Console.WriteLine(loc.Format("doctor.update.skipped_local", InverVersion.Current));
+            return;
+        }
+
+        try
+        {
+            using SelfUpdateService updateService = new();
+            UpdateCheckResult result = await updateService.CheckForUpdateAsync(
+                new UpdateCheckOptions
+                {
+                    UseCooldownCache = false,
+                    PersistState = true,
+                    Timeout = TimeSpan.FromSeconds(DOCTOR_UPDATE_TIMEOUT_SECONDS),
+                },
+                cancellationToken);
+
+            if (result.UpdateAvailable)
+            {
+                Console.WriteLine(loc.Format("doctor.update.available", result.CurrentVersion, result.LatestVersion));
+            }
+            else
+            {
+                Console.WriteLine(loc.Format("doctor.update.uptodate", result.CurrentVersion));
+            }
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or TimeoutException or IOException or InvalidOperationException or InvalidDataException or FormatException)
+        {
+            // doctor 体检版本检查属于非关键在线探针，离线或超时绝不返回非零退出码。
+            Console.WriteLine(loc.Format("doctor.update.skipped_offline", InverVersion.Current));
+        }
     }
 
     private static bool PrintGitCheck(string? gitVersion, ILocalizationService loc)

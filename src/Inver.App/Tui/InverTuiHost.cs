@@ -14,6 +14,7 @@ using Inver.Core.Localization;
 using Inver.Core.Paths;
 using Inver.Core.Security;
 using Inver.Core.Sync;
+using Inver.Core.Update;
 using Inver.Git;
 using Inver.Mcp;
 using Inver.Rules;
@@ -48,6 +49,8 @@ public sealed class InverTuiHost
     private TuiViewHandles? _views;
     private List<FourWayStatus> _statuses = [];
     private KeyStoreStatus _keyStoreStatus = new();
+    private UpdateCheckResult? _latestUpdateResult;
+    private int _outdatedRuleCount;
     private int _isBusy;
     private long _refreshGeneration;
 
@@ -260,6 +263,7 @@ public sealed class InverTuiHost
             [KeyCode.K] = Defer(TriggerSecrets),
             [KeyCode.R] = Defer(TriggerRules),
             [KeyCode.O] = Defer(TriggerConfig),
+            [KeyCode.V] = Defer(TriggerUpdate),
             [KeyCode.F] = Defer(TriggerOpenContextDirectory),
             [KeyCode.F5] = Defer(() => TriggerRefresh(null, fetchRemotes: true)),
             [KeyCode.Q] = Defer(() => app.RequestStop(window)),
@@ -382,6 +386,105 @@ public sealed class InverTuiHost
             onLocalCompleted: shouldAutoSyncMeta
                 ? generation => StartBackgroundStartupMetaSync(initialFocusProject, generation)
                 : null);
+
+        StartBackgroundAgentRulesCheck(logActivityWhenOutdated: true);
+        StartBackgroundUpdateCheck();
+    }
+
+    private void StartBackgroundAgentRulesCheck(bool logActivityWhenOutdated)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                AgentBindingService service = new(localization: _loc);
+                IReadOnlyList<AgentBindingStatus> statuses = await service.InspectAsync();
+                int outdatedCount = statuses.Count(item => item.RulesInstalled && !item.RulesUpToDate);
+
+                _app?.Invoke(() =>
+                {
+                    int previous = _outdatedRuleCount;
+                    _outdatedRuleCount = outdatedCount;
+                    RefreshHeaderAndBanner();
+
+                    if (logActivityWhenOutdated && outdatedCount > 0 && outdatedCount != previous)
+                    {
+                        AppendActivity(_loc.Format("tui.update.activity_rules_outdated", outdatedCount));
+                    }
+                });
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // 纯本地规则状态检测失败静默忽略，绝不打断主控制台启动。
+            }
+        });
+    }
+
+    private void StartBackgroundUpdateCheck()
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using SelfUpdateService updateService = new(currentVersion: _version);
+
+                // 若当前允许后台自动检查则走 24h 冷却网络探针；否则仍静默读取已有本机缓存供标题栏展示（绝不外联）。
+                UpdateCheckResult? result = UpdateStateStore.ShouldAutoCheck(_config)
+                    ? await updateService.CheckForUpdateAsync(new UpdateCheckOptions
+                    {
+                        UseCooldownCache = true,
+                        PersistState = true,
+                    })
+                    : await updateService.LoadCachedResultAsync();
+
+                if (result is null)
+                {
+                    return;
+                }
+
+                _app?.Invoke(() =>
+                {
+                    _latestUpdateResult = result;
+                    RefreshHeaderAndBanner();
+
+                    if (result.UpdateAvailable)
+                    {
+                        AppendActivity(_loc.Format("tui.update.activity_available", result.LatestVersion, result.CurrentVersion));
+                    }
+                });
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or TimeoutException or IOException or InvalidOperationException or InvalidDataException or FormatException or PlatformNotSupportedException)
+            {
+                // 后台版本检查遇到离线或超时一律静默降级，不弹错也不影响主流程。
+            }
+        });
+    }
+
+    private string? GetAvailableUpdateVersion() =>
+        _latestUpdateResult is { UpdateAvailable: true } ? _latestUpdateResult.LatestVersion : null;
+
+    private void RefreshHeaderAndBanner()
+    {
+        if (_views is null)
+        {
+            return;
+        }
+
+        string? availableUpdate = GetAvailableUpdateVersion();
+        _views.MainWindow.Title = TuiDashboardFormatter.BuildHeaderTitle(
+            _version,
+            _config,
+            _loc,
+            availableUpdate,
+            _outdatedRuleCount);
+
+        (string bannerText, _) = TuiDashboardFormatter.BuildAlertBanner(
+            _statuses,
+            _loc,
+            _version,
+            availableUpdate,
+            _outdatedRuleCount);
+        _views.AlertBanner.Text = bannerText;
     }
 
     private void StartBackgroundStartupMetaSync(string? initialFocusProject, long expectedGeneration)
@@ -527,8 +630,7 @@ public sealed class InverTuiHost
         }
 
         _views.ProjectsFrame.Title = _loc.Format("tui.pane.projects", _statuses.Count);
-        (string bannerText, _) = TuiDashboardFormatter.BuildAlertBanner(_statuses, _loc);
-        _views.AlertBanner.Text = bannerText;
+        RefreshHeaderAndBanner();
 
         _views.ProjectListView.SetSource(rows);
 
@@ -631,6 +733,20 @@ public sealed class InverTuiHost
         }
 
         ConfigCenterResult result = ConfigCenterDialog.ShowModal(_app, _config, _loc);
+        if (result.OpenUpdateDialogRequested)
+        {
+            _ = _app.AddTimeout(TimeSpan.Zero, () =>
+            {
+                if (_views is not null && ReferenceEquals(_app.TopRunnable, _views.MainWindow))
+                {
+                    TriggerUpdate();
+                }
+
+                return false;
+            });
+            return;
+        }
+
         if (!result.Saved)
         {
             return;
@@ -647,8 +763,8 @@ public sealed class InverTuiHost
             TuiThemeManager.ApplyTheme(_config.Tui.Theme);
         }
 
-        // 实时刷新主窗口标题、面板标题与底部快捷栏（语言或主题变更即刻生效，无需重启）。
-        _views.MainWindow.Title = TuiDashboardFormatter.BuildHeaderTitle(_version, _config, _loc);
+        // 实时刷新主窗口标题、横幅、面板标题与底部快捷栏（语言或主题变更即刻生效，无需重启）。
+        RefreshHeaderAndBanner();
         _views.DetailFrame.Title = _loc.GetString("tui.pane.details");
         _views.OpenContextButton.Text = _loc.GetString("tui.detail.btn.open_context");
         _views.MainWindow.Remove(_views.StatusBar);
@@ -2098,6 +2214,14 @@ public sealed class InverTuiHost
 
                     AppendActivity(_loc.GetString("rules.eject.done"));
                 }
+
+                IReadOnlyList<AgentBindingStatus> refreshedStatuses = await service.InspectAsync();
+                int refreshedOutdated = refreshedStatuses.Count(item => item.RulesInstalled && !item.RulesUpToDate);
+                _app?.Invoke(() =>
+                {
+                    _outdatedRuleCount = refreshedOutdated;
+                    RefreshHeaderAndBanner();
+                });
             }
             catch (Exception ex) when (IsHandledOperationalException(ex))
             {
@@ -2108,6 +2232,31 @@ public sealed class InverTuiHost
                 EndBusy();
             }
         });
+    }
+
+    private void TriggerUpdate()
+    {
+        if (_app is null || _views is null)
+        {
+            return;
+        }
+
+        UpdateDialogResult result = UpdateDialog.ShowModal(_app, _version, _latestUpdateResult, _loc);
+        if (result.LatestCheckResult is not null)
+        {
+            _latestUpdateResult = result.LatestCheckResult;
+            RefreshHeaderAndBanner();
+        }
+
+        if (result.Updated && !string.IsNullOrWhiteSpace(result.InstalledVersion))
+        {
+            AppendActivity(_loc.Format("tui.update.activity_updated", result.InstalledVersion));
+        }
+
+        if (result.ExitRequested)
+        {
+            _app.RequestStop(_views.MainWindow);
+        }
     }
 
     private void LaunchAgentModal(

@@ -14,16 +14,20 @@ namespace Inver.App.Tui;
 public static class TuiDashboardFormatter
 {
     /// <summary>
-    /// 构造主窗口标题栏文本。
+    /// 构造主窗口标题栏文本，并在存在可用新版本或过时 AI Agent 规则时附加紧凑徽标。
     /// </summary>
     /// <param name="version">Inver 版本号。</param>
     /// <param name="config">本机配置。</param>
     /// <param name="loc">多语言服务。</param>
+    /// <param name="availableUpdateVersion">可选的新可用版本号（不含 <c>v</c>）。</param>
+    /// <param name="outdatedRuleCount">已挂载但待升级的 AI Agent 规则数量。</param>
     /// <returns>格式化后的标题文本。</returns>
     public static string BuildHeaderTitle(
         string version,
         LocalConfig config,
-        ILocalizationService loc)
+        ILocalizationService loc,
+        string? availableUpdateVersion = null,
+        int outdatedRuleCount = 0)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(loc);
@@ -32,7 +36,20 @@ public static class TuiDashboardFormatter
             ? loc.GetString("doctor.mode.local")
             : loc.Format("doctor.mode.synced", config.VaultRemote ?? "N/A");
 
-        return loc.Format("tui.header.title", version, config.DeviceName, modeText, loc.CurrentLanguage);
+        StringBuilder sb = new(loc.Format("tui.header.title", version, config.DeviceName, modeText, loc.CurrentLanguage));
+        if (!string.IsNullOrWhiteSpace(availableUpdateVersion))
+        {
+            sb.Append(' ');
+            sb.Append(loc.Format("tui.header.update_badge", availableUpdateVersion));
+        }
+
+        if (outdatedRuleCount > 0)
+        {
+            sb.Append(' ');
+            sb.Append(loc.GetString("tui.header.rules_badge"));
+        }
+
+        return sb.ToString();
     }
 
     /// <summary>
@@ -72,14 +89,20 @@ public static class TuiDashboardFormatter
     }
 
     /// <summary>
-    /// 汇总全部受管工程的未决跨机同步告警并生成顶部横幅文本。
+    /// 汇总顶部横幅文本，严格遵循「未决跨机同步告警 &gt; 新版本 / 规则块待更新 &gt; 默认提示」优先级。
     /// </summary>
     /// <param name="statuses">全部受管工程状态列表。</param>
     /// <param name="loc">多语言服务。</param>
-    /// <returns>顶部告警横幅文本与是否存在告警的标记。</returns>
+    /// <param name="currentVersion">当前运行的 Inver 版本号（用于无告警时拼装新版本提示）。</param>
+    /// <param name="availableUpdateVersion">可选的可用新版本号。</param>
+    /// <param name="outdatedRuleCount">已挂载但待升级的 AI Agent 规则数量。</param>
+    /// <returns>顶部横幅文本与是否存在未决跨机同步告警的标记。</returns>
     public static (string BannerText, bool HasAlerts) BuildAlertBanner(
         IReadOnlyList<FourWayStatus> statuses,
-        ILocalizationService loc)
+        ILocalizationService loc,
+        string? currentVersion = null,
+        string? availableUpdateVersion = null,
+        int outdatedRuleCount = 0)
     {
         ArgumentNullException.ThrowIfNull(statuses);
         ArgumentNullException.ThrowIfNull(loc);
@@ -105,6 +128,25 @@ public static class TuiDashboardFormatter
 
         if (totalAlerts == 0 || firstWithAlert is null || firstAlert is null)
         {
+            bool hasUpdate = !string.IsNullOrWhiteSpace(availableUpdateVersion);
+            bool hasOutdatedRules = outdatedRuleCount > 0;
+
+            if (hasUpdate && hasOutdatedRules)
+            {
+                return (loc.Format("tui.banner.update_and_rules", availableUpdateVersion!, outdatedRuleCount), false); // SAFE: hasUpdate 为 true 时版本号非空。
+            }
+
+            if (hasUpdate)
+            {
+                string current = string.IsNullOrWhiteSpace(currentVersion) ? Inver.Core.InverVersion.Current : currentVersion;
+                return (loc.Format("tui.banner.update_only", availableUpdateVersion!, current), false); // SAFE: hasUpdate 为 true 时版本号非空。
+            }
+
+            if (hasOutdatedRules)
+            {
+                return (loc.Format("tui.banner.rules_only", outdatedRuleCount), false);
+            }
+
             return (loc.GetString("tui.alert.none"), false);
         }
 
