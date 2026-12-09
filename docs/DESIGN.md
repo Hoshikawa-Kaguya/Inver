@@ -202,7 +202,8 @@ sequenceDiagram
 |---|---|---|---|
 | `registry.json` | 基准库 `meta` 分支 | 跨设备同步 | `schemaVersion`、`projects[]`（`id`、`relPath`、`displayName`、`repoUrl`、`branch`、`initialized`、`createdAt`、`archived`） |
 | `vault.meta.json` | 基准库 `meta` 分支 | 跨设备同步 | `schemaVersion`、`vaultId`、`encryptionEnabled`、`kdfParams`（Argon2id 参数与盐）、`wrappedVdk`、`recoveryWrappedVdk` |
-| `config.json` | Windows `%APPDATA%\inver\config.json`<br>Linux/macOS `~/.config/inver/config.json` | 仅本机 | `deviceId`、`deviceName`、`language`、`devRoot`、`vaultPath`、`vaultRemote`、`mode`、`defaultAgent`、`autoLaunchTui`、`scanMaxDepth`、`enabledProjects`、`limits`、`sync`（**代码仓辅助推送** / 脏工作区 / 过期证据 / 拉取快进代码策略）、`tui`（深色主题与终端驱动偏好） |
+| `config.json` | Windows `%APPDATA%\inver\config.json`<br>Linux/macOS `~/.config/inver/config.json` | 仅本机 | `deviceId`、`deviceName`、`language`、`devRoot`、`vaultPath`、`vaultRemote`、`mode`、`defaultAgent`、`autoLaunchTui`、`scanMaxDepth`、`enabledProjects`、`limits`、`sync`（**代码仓辅助推送** / 脏工作区 / 过期证据 / 拉取快进代码 / 启动同步注册表策略）、`tui`（深色主题与终端驱动偏好）、`update`（TUI 后台自动版本检查策略 `auto`/`on`/`off`） |
+| `update-state.json` | 与 `config.json` 同级目录 | 仅本机 | 最近一次版本检查时间戳、探测到的最新版本标签与发布摘要（24 小时冷却缓存，不污染 `config.json` 且不入基准库） |
 | `local-skips.json` | `<VaultPath>/local-skips.json` | 仅本机 | 各工程已登记的**本地跳过机密（Local-Only Skip）**台账，绝不上云 |
 
 ---
@@ -472,7 +473,9 @@ Inver 通过统一驱动抽象封装本机已安装的三款主流 Agent CLI，�
 - 全局默认启用 `Dark` 深色主题（可在 `Co̲nfig` 中切换），主界面右侧详情与操作日志支持自动换行不截断；底部快捷栏统一采用词内单字母下划线展示（`Se̲cret` 静默兼容旧键 `K`，功能键保留 `F5 Refresh`）。
 - 远端同步模式下启动 TUI 先秒开加载本机状态，随后默认在后台以短超时单次双向同步**基准远端**的**工程注册表**（`meta`）与全部上下文远端引用（不阻塞快捷键操作，可在 `Co̲nfig` 的 `sync.autoSyncMetaOnStartup` 关闭；断网优雅降级并记录活动日志）。`Sc̲an`、`Al̲l` 批量同步、CLI `scan` / `pull` / `push` / `sync` 以及 MCP `inver_bootstrap` 未命中本地注册表时同样自动回源同步**工程注册表**。
 - 触发 **Init / Import 重构 / Conflict Agent 协助** 时弹出**无头 Agent 托管会话窗**：输出区基于 `Terminal.Gui` 原生 `Markdown` 控件与 `Markdig` `UseCjkFriendlyEmphasis()` 渲染（禁用横向滚动、中文精确折行、80ms 节流与智能滚底），工作期间展示动态 `SpinnerView` 图标与实时动作/耗时；下方提供 4 行可滚动多行输入区（`Enter` 发送，`Shift+Enter` / `Ctrl+Enter` / `Ctrl+J` 换行，支持 `/done`、`/exit`、`/quit` 或 `Esc` 结束）。
-- 独立 **`Co̲nfig`** 中心集中配置**代码仓辅助推送**策略（`ask`/`auto`/`off`）、脏工作区策略、过期证据策略、拉取快进代码开关、启动自动同步工程注册表开关、默认无头 Agent、主题、语言、自动拉起、扫描深度、终端驱动与 7 项阈值并即时生效；**`Se̲cret`** 窗口集成凭据初始化/解锁/换口令/物化/新建多行/添加现有文件（附整文件加密警示）/删除，以及**泄漏豁免**与**本地跳过机密**审阅撤销。
+- 独立 **`Co̲nfig`** 中心集中配置**代码仓辅助推送**策略（`ask`/`auto`/`off`）、脏工作区策略、过期证据策略、拉取快进代码开关、启动自动同步工程注册表开关、默认无头 Agent、主题、语言、自动拉起、TUI 自动版本检查（`update.autoCheck`）、扫描深度、终端驱动与 7 项阈值并即时生效，并可在顶部直达「版本与更新」弹窗；主窗口按 **`V`** 同样可随时打开「版本与更新」弹窗执行检查与原地升级。
+- TUI 启动后同步执行两项非阻塞辅助检测：纯本地检测已挂载 AI Agent 规则块是否过时（仅提醒 `RulesInstalled && !RulesUpToDate`），以及按 `update.autoCheck`（默认 `auto`，纯本地保密模式不外联）与 24 小时冷却缓存执行后台版本检查；顶部横幅严格遵守「未决跨机**同步告警** > 新版本 / 规则待更新」优先级，窗口标题栏保留紧凑徽标（`[↑vX.Y.Z]` / `[R↑]`），按 `R` 进入规则弹窗时自动标注并预勾选待升级的已挂载 Agent。
+- **`Se̲cret`** 窗口集成凭据初始化/解锁/换口令/物化/新建多行/添加现有文件（附整文件加密警示）/删除，以及**泄漏豁免**与**本地跳过机密**审阅撤销。
 - 左侧主列表仅展示已纳管的**受管工程**，按规范化相对路径与工程 ID 防重；扫描发现的未纳管仓库仅出现在 `Sc̲an` 勾选弹窗中（默认全不选，0 项勾选时禁用确认）。状态徽章约定：`[✓]` 已对齐、`[↓]` 需拉取、`[↑]` 需推送、`[⚡]` 存在冲突、`[!]` 存在 Sync Alert 或阻断异常、`[○]` 已纳管待初始化、`[未克隆]` 本机缺少代码仓。
 
 ### 9.2 CLI 子命令总表
@@ -497,25 +500,26 @@ Inver 通过统一驱动抽象封装本机已安装的三款主流 Agent CLI，�
 | `inver conflict list\|resolve\|assist` | 查看上下文冲突、按 `--ours`/`--theirs` 解决冲突，或启动无头 Agent 协助 |
 | `inver secret status\|init\|unlock\|passwd\|list\|add\|rm\|materialize` | 查看加密/解锁态、启用 E2EE、解锁密钥链、轮换主口令、管理并物化加密凭据 |
 | `inver leak list\|allow\|skip-local\|revoke` | 审阅、批准与撤销跨机**泄漏豁免**及纯本机**本地跳过机密** |
-| `inver rules status\|inject\|eject [--agent <alias\|all>] [--lang <code>]` | 管理多 Agent 全局规则标记块（支持跨语言原地切换）与 MCP 配置挂载/无痕卸载 |
+| `inver rules status\|inject\|eject [--agent <alias\|all>] [--lang <code>]` | 管理多 Agent 全局规则标记块（支持跨语言原地切换与 `status --json`）与 MCP 配置挂载/无痕卸载 |
+| `inver update [--check] [--version <ver>] [--prerelease] [--source <url>]` | 检查新版本并经强制 `SHA256SUMS.txt` 校验与新二进制自检后原地安全替换可执行文件 |
 | `inver mcp` | 启动标准 stdio MCP Server（由各 AI Agent 自动拉起） |
 
-### 9.3 跨平台分发与一键安装脚本
+### 9.3 跨平台分发、自更新与一键安装脚本
 
-发布产物为面向以下目标平台的 .NET 10 **独立单文件可执行程序（Self-Contained Single File）**，目标机器无需预装 .NET Runtime：
-- `win-x64`（`inver.exe`）
-- `linux-x64`、`linux-arm64`（`inver`）
-- `osx-arm64`、`osx-x64`（`inver`）
+发布产物通过 GitHub Actions 与公开 GitHub Releases（`Hoshikawa-Kaguya/Inver`）面向 6 个目标平台直接分发 .NET 10 **独立单文件可执行程序（Self-Contained Single File）**与统一校验清单 `SHA256SUMS.txt`，目标机器无需预装 .NET Runtime：
+- `win-x64`、`win-arm64`（`inver-win-x64.exe` / `inver-win-arm64.exe`）
+- `linux-x64`、`linux-arm64`（`inver-linux-x64` / `inver-linux-arm64`）
+- `osx-x64`、`osx-arm64`（`inver-osx-x64` / `inver-osx-arm64`）
 
-提供仓库自带的一键安装脚本（支持从远端 Release 下载或从本机本地构建目录离线安装，装完即自动配好 `PATH` 可直接运行）：
+提供仓库自带的一键安装与首次初始化脚本（默认从官方 GitHub Releases 下载并强制校验 `SHA256SUMS.txt`，支持指定版本与本机离线目录安装；在全新未初始化设备上交互引导 `inver setup` → 可选 `inver rules inject` → `inver doctor`，已有 `config.json` 时只替换二进制）：
 - **Windows（`scripts/install.ps1`）**：
-  - 远端一键安装：`irm <release-base-url>/install.ps1 | iex`
+  - 远端一键安装：`irm https://raw.githubusercontent.com/Hoshikawa-Kaguya/Inver/master/scripts/install.ps1 | iex`
   - 本机离线安装：`.\scripts\install.ps1 -FromLocal .\artifacts\win-x64`
-  - 行为：安装 `inver.exe` 至 `%LOCALAPPDATA%\Inver\bin`、幂等写入当前用户 `PATH` 并刷新当前会话环境变量、自动执行 `inver --version` 验证并提示运行 `inver setup` / `inver doctor`；同时提供 `scripts/uninstall.ps1`。
+  - 行为：强制校验 SHA-256、兼容运行中 `inver.exe` 重命名替换至 `%LOCALAPPDATA%\Inver\bin\inver.exe`、幂等写入当前用户 `PATH`、核验 `inver --version` 并按需引导首次初始化；同时提供 `scripts/uninstall.ps1`。
 - **Linux / macOS（`scripts/install.sh`）**：
-  - 远端一键安装：`curl -fsSL <release-base-url>/install.sh | sh`
+  - 远端一键安装：`curl -fsSL https://raw.githubusercontent.com/Hoshikawa-Kaguya/Inver/master/scripts/install.sh | sh`
   - 本机离线安装：`./scripts/install.sh --from-local ./artifacts/linux-x64`
-  - 行为：自动检测 OS 与 CPU 架构（`x86_64` / `arm64`）、安装至 `~/.local/bin/inver` 并赋可执行权限、若 `~/.local/bin` 不在 `PATH` 则提示或按标记写入对应 shell profile（`~/.bashrc` / `~/.zshrc`）、验证 `inver --version`；同时提供 `scripts/uninstall.sh`。
+  - 行为：自动检测 OS 与架构、强制校验 SHA-256、原子安装至 `~/.local/bin/inver` 并赋可执行权限、配置 shell profile `PATH`、核验 `inver --version` 并在交互终端从 `/dev/tty` 引导首次初始化；同时提供 `scripts/uninstall.sh`。
 
 ---
 

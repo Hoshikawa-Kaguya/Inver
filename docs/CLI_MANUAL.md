@@ -71,6 +71,7 @@ inver [全局前置选项] <command> [子命令] [参数与选项]
 | `inver secret <status\|init\|unlock\|passwd\|list\|add\|rm\|materialize>` | 管理端到端加密凭据（E2EE）、状态查询、密钥链解锁、解密到本地与修改主口令 |
 | `inver leak <list\|allow\|skip-local\|revoke>` | 审阅、批准或撤销跨设备**泄漏豁免**与纯本机**本地跳过机密** |
 | `inver rules <status\|inject\|eject>` | 检查、幂等注入/跨语言切换或无痕卸载多 Agent 规则块与 MCP 配置 |
+| `inver update` | 检查新版本或原地安全下载、校验并更新 Inver 可执行文件 |
 | `inver mcp` | 启动内置 stdio MCP Server（提供 13 项上下文治理工具） |
 | `inver --version` / `-v` / `version` | 输出 Inver 版本号 |
 | `inver --help` / `-h` / `help` | 输出 CLI 简明用法摘要 |
@@ -146,8 +147,33 @@ inver doctor
 3. 开发根目录与基准库裸仓路径存在性
 4. 跨平台系统密钥链后端（Windows Credential Manager / macOS Keychain / Linux Secret Service 或无头退路）
 5. 本机 `agy`、`claude`、`codex` CLI 可用性，以及对应全局规则块版本/语言与 MCP 注册状态
+6. Inver 版本与更新状态（3 秒短超时探针；纯本地保密模式按默认策略跳过外联，离线或超时温和跳过，绝不导致 `doctor` 返回非零退出码）
 
-### 3.4 `inver --help` 与 `inver --version`
+### 3.4 `inver update`
+
+从官方 GitHub Releases（或自定义镜像/本地目录源）检查新版本，或安全下载、强制校验 `SHA256SUMS.txt`、试跑新二进制 `--version` 验证后原地替换当前可执行文件。
+
+```text
+inver update [--check] [--version <x.y.z>] [--prerelease] [--source <url-or-dir>] [-y|--yes] [--json]
+```
+
+| 选项 | 默认值 | 说明 |
+|---|---|---|
+| `--check` | 关闭 | 仅检查版本并展示当前版本、目标版本及发布说明摘要，不执行下载替换。 |
+| `--version <x.y.z>` | 最新正式版 | 指定目标版本标签（支持回滚至旧版或显式指定预发布版本，如 `v0.1.0`）。 |
+| `--prerelease` | 关闭 | 将预发布版本纳入最新版检查与升级范围。 |
+| `--source <url-or-dir>` | 官方 GitHub Releases | 覆写发布源为自定义镜像基址或本地目录（优先级高于 `INVER_RELEASE_BASE_URL`）。 |
+| `-y` / `--yes` | 关闭 | 跳过跨主版本升级或版本回滚时的交互二次确认（非交互模式必填）。 |
+| `--json` | 关闭 | 以结构化 JSON 输出检查或更新结果。 |
+
+**安全替换与防误改约束**：
+- **强制校验**：远端下载一律强制校验 `SHA256SUMS.txt`，清单缺失或哈希不匹配立即中止，不提供跳过开关。
+- **新二进制自检**：替换前先以 `--version` 试跑新文件，确认可正常启动且回报版本号与目标一致。
+- **Windows 进程占锁兼容**：后台常驻 `inver mcp` 进程锁住当前 `inver.exe` 时，通过同目录重命名为 `inver.exe.old.<timestamp>` 再移入新文件实现无阻塞替换，旧备份会在下次启动任意 `inver` 命令时自动静默清理；Linux/macOS 使用 `chmod +x` 与原子重命名。
+- **开发态保护**：若检测到当前运行于 `dotnet` 宿主或非单文件构建目录（存在 `.deps.json` / `.runtimeconfig.json`），或目标安装目录无写权限，立即阻断覆盖并给出提示。
+- **更新后规则探测**：替换完成后由新二进制只读执行 `rules status --json` 探测已挂载 Agent 规则状态；如检测到规则块版本可升级，仅明确提示运行 `inver rules inject`（或在重启新版 TUI 后按 `R` 升级）及重启 AI Agent 加载新版 MCP，绝不静默改写外部 Agent 全局配置文件。
+
+### 3.5 `inver --help` 与 `inver --version`
 
 ```text
 inver --help | -h | help
@@ -446,14 +472,14 @@ inver secret list Projects/MyApp
 命令语法：
 
 ```text
-inver rules status [--agent <all|agy|claude|codex>] [--lang <code>]
+inver rules status [--agent <all|agy|claude|codex>] [--lang <code>] [--json]
 inver rules inject [--agent <all|agy|claude|codex>] [--lang <code>] [--command <path>]
 inver rules eject [--agent <all|agy|claude|codex>]
 ```
 
 | 子命令 | 可选参数 | 说明 |
 |---|---|---|
-| `status` | `--agent <alias\|all>`<br>`--lang <code>` | 检查全部或指定 Agent 的规则块是否已安装、版本号、已安装语言标签、是否最新，以及 MCP 注册状态。传入 `--lang` 时按该期望语言判断是否需要跨语言更新。 |
+| `status` | `--agent <alias\|all>`<br>`--lang <code>`<br>`--json` | 检查全部或指定 Agent 的规则块是否已安装、版本号、已安装语言标签、是否最新，以及 MCP 注册状态。传入 `--lang` 时按该期望语言判断是否需要跨语言更新；传入 `--json` 时输出结构化 JSON 数组。 |
 | `inject` | `--agent <alias\|all>`<br>`--lang <code>`<br>`--command <path>` | 幂等注入、升级或**原地跨语言切换** `<!-- inver:rules:start ... -->` 规则块，并注册 `inver` stdio MCP 服务。省略 `--lang` 时跟随当前语言；`--command` 可显式覆盖写入 MCP 配置的 `inver` 可执行路径（默认自动解析当前 `inver` 路径）。 |
 | `eject` | `--agent <alias\|all>` | 无痕移除 Inver 规则标记块（连同多余空行）与 `inver` MCP 条目，保留所有用户原有内容。 |
 
@@ -517,8 +543,9 @@ inver [--lang <code>] mcp
 | `Im̲port` | `M` | 从外部目录预分类并导入（展示总大小、活跃阶段绑定与疑似凭据三态处置） |
 | `C̲onflict` | `C` | 查看上下文冲突文件，支持逐文件选保留本机/采用远端或启动无头 Agent 协助/诊断 |
 | `Se̲cret` | `E`（兼容 `K`） | 打开完整加密凭据管理窗（初始化/解锁/新建多行/添加现有文件/删除/解密到本地/修改主口令）及泄漏豁免与本地跳过管理页 |
-| `R̲ules` | `R` | 按单个 Agent 勾选挂载/升级或无痕卸载规则与 MCP，支持切换目标规则语言 |
-| `Co̲nfig` | `O` | 打开独立配置中心（同步授权策略、运行与主题语言偏好、7 项护栏阈值，保存即生效） |
+| `R̲ules` | `R` | 按单个 Agent 勾选挂载/升级或无痕卸载规则与 MCP，支持切换目标规则语言；若检测到已挂载规则块过时，弹窗顶部显式提醒并默认预勾选待升级项 |
+| `Co̲nfig` | `O` | 打开独立配置中心（同步授权策略、运行与主题语言偏好、自动更新策略、7 项护栏阈值，保存即生效；顶部直达「版本与更新」） |
+| 窗口快捷键 / Config 入口 | `V` | 打开独立「版本检查与原地更新」弹窗：手动检查最新版本、查看 Release 说明摘要与一键校验替换；有新版本或过时规则时在窗口标题栏（`[↑vX.Y.Z]` / `[R↑]`）及无同步告警的顶部横幅提示 |
 | 详情栏按钮 | `F` | 在系统文件管理器中打开当前工程上下文存放目录（Windows `explorer.exe` / macOS `open` / Linux `xdg-open`） |
 | `F5 Refresh` | `F5` | 主动双向同步基准远端工程注册表并联网刷新全部受管工程状态（基准远端不可达时记日志并继续刷新本机状态） |
 | `Q̲uit` | `Q` | 退出 TUI 主控制台 |
@@ -552,6 +579,7 @@ inver [--lang <code>] mcp
 | `scanMaxDepth` | 整数（默认 `4`） | `inver scan` 默认最大扫描深度。 |
 | `enabledProjects` | 字符串数组（默认 `[]`） | 本机批量 `pull` / `push` / `sync` 的受管工程 ID 白名单；为空表示涵盖全部未归档已初始化工程。 |
 | `limits` | 对象 | 体积护栏与静态体检阈值（`maxEvidenceFileBytes` 默认 5 MiB、`maxEvidenceTotalBytes` 默认 30 MiB、`maxStateLines` 默认 150、`lowRiskMaxLoc` 默认 20000、`lowRiskMaxFiles` 默认 200、`highRiskMinLoc` 默认 80000、`highRiskMinFiles` 默认 600）。 |
+| `update.autoCheck` | `"auto"` / `"on"` / `"off"` | 启动 TUI 时的后台 24 小时冷却版本检查策略（默认 `auto`：远端同步模式开启、纯本地保密模式关闭不外联；检查缓存独立存于同级 `update-state.json`）。 |
 
 ### 9.3 环境变量一览
 
@@ -559,6 +587,8 @@ inver [--lang <code>] mcp
 |---|---|
 | `INVER_LANG` | 覆盖默认语言（如 `zh-CN`、`en-US`），优先级低于命令行前置 `--lang`、高于 `config.json`。 |
 | `INVER_CONFIG_PATH` | 指定自定义 `config.json` 绝对路径（适用于隔离测试或多套配置切换）。 |
+| `INVER_RELEASE_BASE_URL` | 覆写版本检查、原地自更新与安装脚本的发布源基址（支持自定义镜像 URL 或本地目录源）。 |
+| `GITHUB_TOKEN` | 可选透传给 GitHub Releases API 以提升匿名限流配额。 |
 | `INVER_PASSPHRASE` | 在无头服务器或非交互脚本中为 `inver secret unlock` 及凭据自动解密提供基准库主口令。 |
 | `INVER_HEADLESS_CHILD` | 内部护栏变量：由 Inver 启动无头 Agent 子进程时自动设为 `1`，用于抑制子进程拉起 MCP 时递归弹出 TUI 窗口。 |
 | `XDG_CONFIG_HOME` | （Linux / macOS）自定义配置与基准库默认父目录。 |
