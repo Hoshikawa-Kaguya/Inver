@@ -9,6 +9,8 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Inver.App.Tests" />
     <PackageReference Include="Markdig" Version="1.4.2" />
+    <!-- 显式提升 Terminal.Gui 传递引入的 System.Text.Json 至安全修复版本，消除 NU1903 高危漏洞告警。 -->
+    <PackageReference Include="System.Text.Json" Version="11.0.1" />
     <PackageReference Include="Terminal.Gui" Version="2.6.0" />
   </ItemGroup>
   <ItemGroup>
