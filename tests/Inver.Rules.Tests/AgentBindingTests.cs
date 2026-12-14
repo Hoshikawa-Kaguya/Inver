@@ -164,6 +164,103 @@ public sealed class AgentBindingTests : IDisposable
     }
 
     [Fact]
+    public void McpConfigPatcher_Inspect_ExtractsJsonAndTomlCommandsIncludingLiteralAndMissingCases()
+    {
+        const string JSON_VALID =
+            "{\n" +
+            "  \"mcpServers\": {\n" +
+            "    \"inver\": {\n" +
+            "      \"command\": \"C:\\\\Tools\\\\inver.exe\",\n" +
+            "      \"args\": [\"mcp\"]\n" +
+            "    }\n" +
+            "  }\n" +
+            "}\n";
+        McpRegistrationInspection jsonValid = McpConfigPatcher.Inspect(McpConfigFormat.JsonMcpServers, JSON_VALID);
+        Assert.True(jsonValid.IsRegistered);
+        Assert.Equal(@"C:\Tools\inver.exe", jsonValid.Command);
+
+        const string JSON_NO_CMD = "{\"mcpServers\":{\"inver\":{\"args\":[\"mcp\"]}}}";
+        McpRegistrationInspection jsonMissing = McpConfigPatcher.Inspect(McpConfigFormat.JsonMcpServers, JSON_NO_CMD);
+        Assert.True(jsonMissing.IsRegistered);
+        Assert.Null(jsonMissing.Command);
+
+        const string TOML_ESCAPED =
+            "[mcp_servers.inver]\n" +
+            "command = \"C:\\\\Users\\\\dev\\\\inver.exe\" # inline comment\n" +
+            "args = [\"mcp\"]\n";
+        McpRegistrationInspection tomlEscaped = McpConfigPatcher.Inspect(McpConfigFormat.TomlMcpServers, TOML_ESCAPED);
+        Assert.True(tomlEscaped.IsRegistered);
+        Assert.Equal(@"C:\Users\dev\inver.exe", tomlEscaped.Command);
+
+        const string TOML_LITERAL =
+            "[mcp_servers.inver]\n" +
+            "command = 'C:\\Users\\dev\\inver.exe'\n" +
+            "args = [\"mcp\"]\n";
+        McpRegistrationInspection tomlLiteral = McpConfigPatcher.Inspect(McpConfigFormat.TomlMcpServers, TOML_LITERAL);
+        Assert.True(tomlLiteral.IsRegistered);
+        Assert.Equal(@"C:\Users\dev\inver.exe", tomlLiteral.Command);
+
+        // 子表 [mcp_servers.inver.env] 中的同名键不应被误读为顶层 command。
+        const string TOML_SUBTABLE_ONLY =
+            "[mcp_servers.inver]\n" +
+            "args = [\"mcp\"]\n\n" +
+            "[mcp_servers.inver.env]\n" +
+            "command = \"should-not-match\"\n";
+        McpRegistrationInspection tomlSubtable = McpConfigPatcher.Inspect(McpConfigFormat.TomlMcpServers, TOML_SUBTABLE_ONLY);
+        Assert.True(tomlSubtable.IsRegistered);
+        Assert.Null(tomlSubtable.Command);
+    }
+
+    [Fact]
+    public void McpConfigPatcher_IsCommandAvailable_DetectsExistingAndMissingFilePaths()
+    {
+        string existingBinary = Path.Combine(_fakeHomeDir, "inver-test.exe");
+        File.WriteAllText(existingBinary, "stub", Utf8NoBom);
+        string missingBinary = Path.Combine(_fakeHomeDir, "deleted-dir", "inver.exe");
+
+        Assert.True(McpConfigPatcher.IsCommandAvailable(existingBinary));
+        Assert.False(McpConfigPatcher.IsCommandAvailable(missingBinary));
+        Assert.False(McpConfigPatcher.IsCommandAvailable(_fakeHomeDir));
+        Assert.False(McpConfigPatcher.IsCommandAvailable(null));
+        Assert.False(McpConfigPatcher.IsCommandAvailable("   "));
+    }
+
+    [Fact]
+    public async Task AgentBindingService_InspectAsync_FlagsBrokenMcpPathAndClearsAfterReinject()
+    {
+        IReadOnlyList<AgentBindingTarget> targets = AgentBindingTarget.CreateBuiltInTargets(_fakeHomeDir);
+        AgentBindingService service = new(targets);
+
+        string brokenPath = Path.Combine(_fakeHomeDir, "missing-scratch", "bin", "inver.exe");
+        _ = await service.InjectAsync(brokenPath);
+
+        IReadOnlyList<AgentBindingStatus> brokenStatuses = await service.InspectAsync();
+        Assert.Equal(3, brokenStatuses.Count);
+        Assert.All(brokenStatuses, status =>
+        {
+            Assert.True(status.McpRegistered);
+            Assert.Equal(brokenPath, status.McpCommand);
+            Assert.False(status.McpCommandValid);
+            Assert.True(status.HasBrokenMcpCommand);
+        });
+
+        string validBinary = Path.Combine(_fakeHomeDir, "bin", "inver.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(validBinary)!); // SAFE: 标准子目录。
+        await File.WriteAllTextAsync(validBinary, "stub", Utf8NoBom);
+
+        _ = await service.InjectAsync(validBinary);
+
+        IReadOnlyList<AgentBindingStatus> repairedStatuses = await service.InspectAsync();
+        Assert.All(repairedStatuses, status =>
+        {
+            Assert.True(status.McpRegistered);
+            Assert.Equal(validBinary, status.McpCommand);
+            Assert.True(status.McpCommandValid);
+            Assert.False(status.HasBrokenMcpCommand);
+        });
+    }
+
+    [Fact]
     public async Task AgentBindingService_FullLifecycleAcrossAllThreeAgents_CreatesBackupsAndRestoresCleanly()
     {
         IReadOnlyList<AgentBindingTarget> targets = AgentBindingTarget.CreateBuiltInTargets(_fakeHomeDir);

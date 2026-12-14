@@ -19,11 +19,13 @@ public sealed class RulesCommands
     /// <param name="args">子命令参数。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <param name="localization">可选语言服务；未提供时使用 <see cref="LocalizationService.Default"/>。</param>
+    /// <param name="bindingService">可选规则挂载服务（便于测试注入隔离目录与校验器）。</param>
     /// <returns>退出码。</returns>
     public static async Task<int> RunAsync(
         string[] args,
         CancellationToken cancellationToken,
-        ILocalizationService? localization = null)
+        ILocalizationService? localization = null,
+        AgentBindingService? bindingService = null)
     {
         ILocalizationService loc = localization ?? LocalizationService.Default;
         if (args.Length == 0)
@@ -36,7 +38,7 @@ public sealed class RulesCommands
         string[] rest = args.Length > 1 ? args[1..] : [];
 
         (AgentKind? filter, string? ruleLanguage, string? customCommand, bool asJson) = ParseOptions(rest, loc);
-        AgentBindingService service = new(localization: loc);
+        AgentBindingService service = bindingService ?? new AgentBindingService(localization: loc);
 
         return sub switch
         {
@@ -76,6 +78,8 @@ public sealed class RulesCommands
                     RulesLanguageCode = status.RulesLanguageCode,
                     RulesUpToDate = status.RulesUpToDate,
                     McpRegistered = status.McpRegistered,
+                    McpCommand = status.McpCommand,
+                    McpCommandValid = status.McpCommandValid,
                     RulesFilePath = status.Target.RulesFilePath,
                     McpConfigFilePath = status.Target.McpConfigFilePath,
                 }),
@@ -95,9 +99,7 @@ public sealed class RulesCommands
                     : loc.Format("rules.state.outdated", status.RulesVersion, langLabel))
                 : loc.GetString("rules.state.none");
 
-            string mcpState = status.McpRegistered
-                ? loc.GetString("rules.mcp.registered")
-                : loc.GetString("rules.mcp.none");
+            string mcpState = FormatMcpStatusLabel(status, loc);
 
             Console.WriteLine($"  {status.Target.Name,-12} | Rules: {ruleState,-26} | MCP: {mcpState}");
             Console.WriteLine($"               | Rules File : {status.Target.RulesFilePath}");
@@ -105,10 +107,36 @@ public sealed class RulesCommands
             {
                 Console.WriteLine($"               | MCP Config : {status.Target.McpConfigFilePath}");
             }
+
+            if (status.McpRegistered)
+            {
+                string cmdDisplay = FormatMcpCommandDisplay(status, loc);
+                string cmdLine = status.HasBrokenMcpCommand
+                    ? loc.Format("rules.mcp.command_broken_detail", cmdDisplay)
+                    : cmdDisplay;
+                Console.WriteLine($"               | MCP Cmd    : {cmdLine}");
+            }
         }
 
         return EXIT_OK;
     }
+
+    internal static string FormatMcpStatusLabel(AgentBindingStatus status, ILocalizationService loc)
+    {
+        if (!status.McpRegistered)
+        {
+            return loc.GetString("rules.mcp.none");
+        }
+
+        return status.McpCommandValid
+            ? loc.GetString("rules.mcp.registered")
+            : loc.GetString("rules.mcp.broken");
+    }
+
+    internal static string FormatMcpCommandDisplay(AgentBindingStatus status, ILocalizationService loc) =>
+        string.IsNullOrWhiteSpace(status.McpCommand)
+            ? loc.GetString("rules.mcp.command_missing")
+            : status.McpCommand;
 
     private static async Task<int> RunInjectAsync(
         AgentBindingService service,
@@ -232,6 +260,10 @@ public sealed class RulesCommands
         public bool RulesUpToDate { get; init; }
 
         public bool McpRegistered { get; init; }
+
+        public string? McpCommand { get; init; }
+
+        public bool McpCommandValid { get; init; }
 
         public required string RulesFilePath { get; init; }
 

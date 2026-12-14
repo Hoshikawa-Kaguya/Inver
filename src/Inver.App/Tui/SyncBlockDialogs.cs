@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Text;
 using Inver.Agents;
+using Inver.App.Cli;
 using Inver.Core.Configuration;
 using Inver.Core.Discovery;
 using Inver.Core.Domain;
@@ -983,19 +984,27 @@ public static class SyncBlockDialogs
 
         List<(AgentKind Kind, CheckBox Check)> checkboxes = [];
         int outdatedInstalledCount = statuses.Count(s => s.RulesInstalled && !s.RulesUpToDate);
+        int brokenMcpCount = statuses.Count(s => s.HasBrokenMcpCommand);
+        bool hasActionableIssue = outdatedInstalledCount > 0 || brokenMcpCount > 0;
         int rowY = 0;
 
-        if (outdatedInstalledCount > 0)
+        if (hasActionableIssue)
         {
-            Label outdatedNotice = new()
+            string noticeText = (outdatedInstalledCount > 0, brokenMcpCount > 0) switch
+            {
+                (true, true) => loc.Format("tui.rules.attention_banner", outdatedInstalledCount, brokenMcpCount),
+                (false, true) => loc.Format("tui.rules.broken_mcp_banner", brokenMcpCount),
+                _ => loc.Format("tui.rules.outdated_banner", outdatedInstalledCount),
+            };
+            Label noticeLabel = new()
             {
                 X = 1,
                 Y = rowY,
                 Width = Dim.Fill(1),
                 Height = 1,
-                Text = loc.Format("tui.rules.outdated_banner", outdatedInstalledCount),
+                Text = noticeText,
             };
-            dialog.Add(outdatedNotice);
+            dialog.Add(noticeLabel);
             rowY += 2;
         }
 
@@ -1005,19 +1014,18 @@ public static class SyncBlockDialogs
         {
             string langLabel = st.RulesLanguageCode ?? "legacy";
             bool isOutdatedInstalled = st.RulesInstalled && !st.RulesUpToDate;
+            bool needsAttention = isOutdatedInstalled || st.HasBrokenMcpCommand;
             string ruleText = st.RulesInstalled
                 ? (st.RulesUpToDate
                     ? loc.Format("rules.state.installed", st.RulesVersion, langLabel)
                     : loc.Format("tui.rules.state.outdated_detail", st.RulesVersion, RuleBlockPatcher.CURRENT_RULE_VERSION, langLabel))
                 : loc.GetString("rules.state.none");
-            string mcpText = st.McpRegistered
-                ? loc.GetString("rules.mcp.registered")
-                : loc.GetString("rules.mcp.none");
+            string mcpText = RulesCommands.FormatMcpStatusLabel(st, loc);
 
             if (st.Target.Kind is AgentKind kind)
             {
-                // 存在已挂载但过时的规则块时，仅默认预勾选待升级的已挂载项，避免误挂载用户未使用的其他 Agent。
-                bool defaultChecked = outdatedInstalledCount > 0 ? isOutdatedInstalled : true;
+                // 存在待升级规则或失效 MCP 路径时，仅默认预勾选需修复项，避免误挂载用户未使用的其他 Agent。
+                bool defaultChecked = hasActionableIssue ? needsAttention : true;
                 CheckBox cb = new()
                 {
                     X = 1,
@@ -1036,6 +1044,15 @@ public static class SyncBlockDialogs
             if (!string.IsNullOrWhiteSpace(st.Target.McpConfigFilePath))
             {
                 pathSummary.AppendLine(CultureInfo.InvariantCulture, $"  MCP   : {st.Target.McpConfigFilePath}");
+            }
+
+            if (st.McpRegistered)
+            {
+                string cmdDisplay = RulesCommands.FormatMcpCommandDisplay(st, loc);
+                string cmdLine = st.HasBrokenMcpCommand
+                    ? loc.Format("tui.rules.mcp_cmd_broken", cmdDisplay)
+                    : cmdDisplay;
+                pathSummary.AppendLine(CultureInfo.InvariantCulture, $"  Cmd   : {cmdLine}");
             }
         }
 

@@ -51,6 +51,7 @@ public sealed class InverTuiHost
     private KeyStoreStatus _keyStoreStatus = new();
     private UpdateCheckResult? _latestUpdateResult;
     private int _outdatedRuleCount;
+    private int _brokenMcpCount;
     private int _isBusy;
     private long _refreshGeneration;
 
@@ -400,16 +401,24 @@ public sealed class InverTuiHost
                 AgentBindingService service = new(localization: _loc);
                 IReadOnlyList<AgentBindingStatus> statuses = await service.InspectAsync();
                 int outdatedCount = statuses.Count(item => item.RulesInstalled && !item.RulesUpToDate);
+                int brokenMcpCount = statuses.Count(item => item.HasBrokenMcpCommand);
 
                 _app?.Invoke(() =>
                 {
-                    int previous = _outdatedRuleCount;
+                    int previousOutdated = _outdatedRuleCount;
+                    int previousBrokenMcp = _brokenMcpCount;
                     _outdatedRuleCount = outdatedCount;
+                    _brokenMcpCount = brokenMcpCount;
                     RefreshHeaderAndBanner();
 
-                    if (logActivityWhenOutdated && outdatedCount > 0 && outdatedCount != previous)
+                    if (logActivityWhenOutdated && outdatedCount > 0 && outdatedCount != previousOutdated)
                     {
                         AppendActivity(_loc.Format("tui.update.activity_rules_outdated", outdatedCount));
+                    }
+
+                    if (logActivityWhenOutdated && brokenMcpCount > 0 && brokenMcpCount != previousBrokenMcp)
+                    {
+                        AppendActivity(_loc.Format("tui.update.activity_mcp_broken", brokenMcpCount));
                     }
                 });
             }
@@ -476,14 +485,16 @@ public sealed class InverTuiHost
             _config,
             _loc,
             availableUpdate,
-            _outdatedRuleCount);
+            _outdatedRuleCount,
+            _brokenMcpCount);
 
         (string bannerText, _) = TuiDashboardFormatter.BuildAlertBanner(
             _statuses,
             _loc,
             _version,
             availableUpdate,
-            _outdatedRuleCount);
+            _outdatedRuleCount,
+            _brokenMcpCount);
         _views.AlertBanner.Text = bannerText;
     }
 
@@ -2217,9 +2228,11 @@ public sealed class InverTuiHost
 
                 IReadOnlyList<AgentBindingStatus> refreshedStatuses = await service.InspectAsync();
                 int refreshedOutdated = refreshedStatuses.Count(item => item.RulesInstalled && !item.RulesUpToDate);
+                int refreshedBrokenMcp = refreshedStatuses.Count(item => item.HasBrokenMcpCommand);
                 _app?.Invoke(() =>
                 {
                     _outdatedRuleCount = refreshedOutdated;
+                    _brokenMcpCount = refreshedBrokenMcp;
                     RefreshHeaderAndBanner();
                 });
             }

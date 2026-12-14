@@ -38,15 +38,20 @@ public sealed class CliDispatcher
     private readonly ImportCommand _importCommand;
     private readonly ConfigCommands _configCommands;
     private readonly UpdateCommands _updateCommands;
+    private readonly AgentBindingService? _bindingServiceOverride;
     private readonly ILocalizationService _loc;
 
     /// <summary>
     /// 初始化命令行分发器。
     /// </summary>
     /// <param name="localization">可选语言服务；未提供时使用 <see cref="LocalizationService.Default"/>。</param>
-    public CliDispatcher(ILocalizationService? localization = null)
+    /// <param name="bindingService">可选规则挂载服务（便于测试隔离本机 Agent 配置文件）。</param>
+    public CliDispatcher(
+        ILocalizationService? localization = null,
+        AgentBindingService? bindingService = null)
     {
         _loc = localization ?? LocalizationService.Default;
+        _bindingServiceOverride = bindingService;
         _git = new GitCommandRunner();
         _repoInspector = new RepoInspector(_git);
         _syncCommands = new SyncCommands(_git, _repoInspector, _loc);
@@ -102,7 +107,7 @@ public sealed class CliDispatcher
                 "conflict" => await _syncCommands.RunConflictAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
                 "secret" => await _secretCommands.RunAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
                 "leak" => await _leakCommands.RunAsync(await LoadRequiredConfigAsync(cancellationToken), rest, cancellationToken),
-                "rules" => await RulesCommands.RunAsync(rest, cancellationToken, _loc),
+                "rules" => await RulesCommands.RunAsync(rest, cancellationToken, _loc, _bindingServiceOverride),
                 "update" => await _updateCommands.RunAsync(rest, cancellationToken),
                 "mcp" => await _mcpCommand.RunAsync(await LoadRequiredConfigAsync(cancellationToken), cancellationToken),
                 _ => PrintUnknownCommand(commandArgs[0]),
@@ -270,7 +275,8 @@ public sealed class CliDispatcher
         hasFatal |= await PrintLocalConfigCheckAsync(_loc, cancellationToken);
 
         Console.WriteLine(_loc.GetString("doctor.agents.header"));
-        IReadOnlyList<AgentBindingStatus> bindingStatuses = await new AgentBindingService(localization: _loc)
+        AgentBindingService bindingService = _bindingServiceOverride ?? new AgentBindingService(localization: _loc);
+        IReadOnlyList<AgentBindingStatus> bindingStatuses = await bindingService
             .InspectAsync(cancellationToken: cancellationToken);
         Dictionary<string, AgentBindingStatus> bindingByBinary = bindingStatuses
             .ToDictionary(item => item.Target.CliBinaryName, StringComparer.OrdinalIgnoreCase);
@@ -288,10 +294,14 @@ public sealed class CliDispatcher
                 string ruleLabel = binding.RulesInstalled
                     ? _loc.Format("rules.state.installed", binding.RulesVersion, binding.RulesLanguageCode ?? "legacy")
                     : _loc.GetString("rules.state.none");
-                string mcpLabel = binding.McpRegistered
-                    ? _loc.GetString("rules.mcp.registered")
-                    : _loc.GetString("rules.mcp.none");
+                string mcpLabel = RulesCommands.FormatMcpStatusLabel(binding, _loc);
                 Console.WriteLine($"             {_loc.Format("doctor.agents.binding", ruleLabel, mcpLabel)}");
+
+                if (binding.HasBrokenMcpCommand)
+                {
+                    string cmdDisplay = RulesCommands.FormatMcpCommandDisplay(binding, _loc);
+                    Console.WriteLine($"             {_loc.Format("doctor.agents.mcp_broken", cmdDisplay)}");
+                }
             }
         }
 

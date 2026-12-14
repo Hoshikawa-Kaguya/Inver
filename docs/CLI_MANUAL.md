@@ -146,7 +146,7 @@ inver doctor
 2. 本机 `config.json` 有效性、设备名、运行模式与语言配置
 3. 开发根目录与基准库裸仓路径存在性
 4. 跨平台系统密钥链后端（Windows Credential Manager / macOS Keychain / Linux Secret Service 或无头退路）
-5. 本机 `agy`、`claude`、`codex` CLI 可用性，以及对应全局规则块版本/语言与 MCP 注册状态
+5. 本机 `agy`、`claude`、`codex` CLI 可用性，以及对应全局规则块版本/语言、MCP 注册状态与 MCP `command` 路径可用性（若指向已删除或不可达路径则发出警告并提示用 `inver rules inject` 修复）
 6. Inver 版本与更新状态（3 秒短超时探针；纯本地保密模式按默认策略跳过外联，离线或超时温和跳过，绝不导致 `doctor` 返回非零退出码）
 
 ### 3.4 `inver update`
@@ -479,7 +479,7 @@ inver rules eject [--agent <all|agy|claude|codex>]
 
 | 子命令 | 可选参数 | 说明 |
 |---|---|---|
-| `status` | `--agent <alias\|all>`<br>`--lang <code>`<br>`--json` | 检查全部或指定 Agent 的规则块是否已安装、版本号、已安装语言标签、是否最新，以及 MCP 注册状态。传入 `--lang` 时按该期望语言判断是否需要跨语言更新；传入 `--json` 时输出结构化 JSON 数组。 |
+| `status` | `--agent <alias\|all>`<br>`--lang <code>`<br>`--json` | 检查全部或指定 Agent 的规则块是否已安装、版本号、已安装语言标签、是否最新，以及 MCP 注册状态与 `command` 可执行路径是否有效。传入 `--lang` 时按该期望语言判断是否需要跨语言更新；传入 `--json` 时输出结构化 JSON 数组（含 `mcpCommand` 与 `mcpCommandValid`）。 |
 | `inject` | `--agent <alias\|all>`<br>`--lang <code>`<br>`--command <path>` | 幂等注入、升级或**原地跨语言切换** `<!-- inver:rules:start ... -->` 规则块，并注册 `inver` stdio MCP 服务。省略 `--lang` 时跟随当前语言；`--command` 可显式覆盖写入 MCP 配置的 `inver` 可执行路径（默认自动解析当前 `inver` 路径）。 |
 | `eject` | `--agent <alias\|all>` | 无痕移除 Inver 规则标记块（连同多余空行）与 `inver` MCP 条目，保留所有用户原有内容。 |
 
@@ -543,7 +543,7 @@ inver [--lang <code>] mcp
 | `Im̲port` | `M` | 从外部目录预分类并导入（展示总大小、活跃阶段绑定与疑似凭据三态处置） |
 | `C̲onflict` | `C` | 查看上下文冲突文件，支持逐文件选保留本机/采用远端或启动无头 Agent 协助/诊断 |
 | `Se̲cret` | `E`（兼容 `K`） | 打开完整加密凭据管理窗（初始化/解锁/新建多行/添加现有文件/删除/解密到本地/修改主口令）及泄漏豁免与本地跳过管理页 |
-| `R̲ules` | `R` | 按单个 Agent 勾选挂载/升级或无痕卸载规则与 MCP，支持切换目标规则语言；若检测到已挂载规则块过时，弹窗顶部显式提醒并默认预勾选待升级项 |
+| `R̲ules` | `R` | 按单个 Agent 勾选挂载/升级或无痕卸载规则与 MCP，支持切换目标规则语言；若检测到已挂载规则块过时或 MCP 命令路径失效，弹窗顶部显式提醒并默认预勾选待修复项 |
 | `Co̲nfig` | `O` | 打开独立配置中心（同步授权策略、运行与主题语言偏好、自动更新策略、7 项护栏阈值，保存即生效；顶部直达「版本与更新」） |
 | 窗口快捷键 / Config 入口 | `V` | 打开独立「版本检查与原地更新」弹窗：手动检查最新版本、查看 Release 说明摘要与一键校验替换；有新版本或过时规则时在窗口标题栏（`[↑vX.Y.Z]` / `[R↑]`）及无同步告警的顶部横幅提示 |
 | 详情栏按钮 | `F` | 在系统文件管理器中打开当前工程上下文存放目录（Windows `explorer.exe` / macOS `open` / Linux `xdg-open`） |

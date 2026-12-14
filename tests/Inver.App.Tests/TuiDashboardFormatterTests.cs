@@ -686,6 +686,8 @@ public sealed class TuiDashboardFormatterTests
                 RulesLanguageCode = "zh-CN",
                 RulesUpToDate = false,
                 McpRegistered = true,
+                McpCommand = @"C:\Tools\inver.exe",
+                McpCommandValid = true,
             },
             new()
             {
@@ -702,6 +704,8 @@ public sealed class TuiDashboardFormatterTests
                 RulesLanguageCode = "zh-CN",
                 RulesUpToDate = true,
                 McpRegistered = true,
+                McpCommand = @"C:\Tools\inver.exe",
+                McpCommandValid = true,
             },
             new()
             {
@@ -763,6 +767,163 @@ public sealed class TuiDashboardFormatterTests
         app.Run(host);
 
         Assert.True(noticeVisible);
+        Assert.Equal("inject", action);
+        Assert.Single(selected);
+        Assert.Equal(AgentKind.Antigravity, selected[0]);
+    }
+
+    [Fact]
+    public void HeaderAndAlertBanner_WhenBrokenMcpExists_ShowsMcpBadgeAndRepairBannerWithoutOverridingAlerts()
+    {
+        LocalizationService zhLoc = new(LocalizationService.ZH_CN);
+        LocalConfig config = new()
+        {
+            DeviceName = "Desk-Test",
+            Mode = VaultMode.Local,
+        };
+
+        string header = TuiDashboardFormatter.BuildHeaderTitle(
+            "0.1.0",
+            config,
+            zhLoc,
+            availableUpdateVersion: "0.2.0",
+            outdatedRuleCount: 0,
+            brokenMcpCount: 2);
+        Assert.Contains("[↑v0.2.0]", header, StringComparison.Ordinal);
+        Assert.Contains("[MCP!]", header, StringComparison.Ordinal);
+
+        (string brokenOnlyBanner, bool hasAlerts1) = TuiDashboardFormatter.BuildAlertBanner(
+            [],
+            zhLoc,
+            currentVersion: "0.1.0",
+            availableUpdateVersion: null,
+            outdatedRuleCount: 0,
+            brokenMcpCount: 2);
+        Assert.False(hasAlerts1);
+        Assert.Contains("2 个 AI Agent 的 MCP 路径已失效", brokenOnlyBanner, StringComparison.Ordinal);
+
+        (string combinedBanner, bool hasAlerts2) = TuiDashboardFormatter.BuildAlertBanner(
+            [],
+            zhLoc,
+            currentVersion: "0.1.0",
+            availableUpdateVersion: "0.2.0",
+            outdatedRuleCount: 1,
+            brokenMcpCount: 2);
+        Assert.False(hasAlerts2);
+        Assert.Contains("v0.2.0", combinedBanner, StringComparison.Ordinal);
+        Assert.Contains("2 个 Agent MCP 路径失效", combinedBanner, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RulesDialog_WhenBrokenMcpExists_ShowsBrokenNoticeAndPreselectsOnlyBrokenAgents()
+    {
+        using IApplication app = Application.Create();
+        app.Init("ansi");
+        app.Driver!.SetScreenSize(110, 30);
+
+        LocalizationService zhLoc = new(LocalizationService.ZH_CN);
+        List<AgentBindingStatus> statuses =
+        [
+            new()
+            {
+                Target = new AgentBindingTarget
+                {
+                    Kind = AgentKind.Antigravity,
+                    Name = "Antigravity",
+                    CliBinaryName = "agy",
+                    RulesFilePath = @"C:\demo\GEMINI.md",
+                    McpConfigFilePath = @"C:\demo\mcp.json",
+                },
+                RulesInstalled = true,
+                RulesVersion = RuleBlockPatcher.CURRENT_RULE_VERSION,
+                RulesLanguageCode = "zh-CN",
+                RulesUpToDate = true,
+                McpRegistered = true,
+                McpCommand = @"C:\missing\inver.exe",
+                McpCommandValid = false,
+            },
+            new()
+            {
+                Target = new AgentBindingTarget
+                {
+                    Kind = AgentKind.ClaudeCode,
+                    Name = "Claude Code",
+                    CliBinaryName = "claude",
+                    RulesFilePath = @"C:\demo\CLAUDE.md",
+                    McpConfigFilePath = @"C:\demo\claude.json",
+                },
+                RulesInstalled = true,
+                RulesVersion = RuleBlockPatcher.CURRENT_RULE_VERSION,
+                RulesLanguageCode = "zh-CN",
+                RulesUpToDate = true,
+                McpRegistered = true,
+                McpCommand = @"C:\Tools\inver.exe",
+                McpCommandValid = true,
+            },
+            new()
+            {
+                Target = new AgentBindingTarget
+                {
+                    Kind = AgentKind.Codex,
+                    Name = "Codex",
+                    CliBinaryName = "codex",
+                    RulesFilePath = @"C:\demo\AGENTS.md",
+                    McpConfigFilePath = @"C:\demo\config.toml",
+                },
+                RulesInstalled = false,
+                RulesVersion = 0,
+                RulesUpToDate = false,
+                McpRegistered = false,
+                McpCommandValid = false,
+            },
+        ];
+
+        bool noticeVisible = false;
+        bool brokenCheckLabelVisible = false;
+        (string? action, List<AgentKind> selected, string _) = (null, [], string.Empty);
+
+        using Window host = new()
+        {
+            Width = Dim.Fill(),
+            Height = Dim.Fill(),
+        };
+        bool launched = false;
+        bool interacted = false;
+
+        app.AddTimeout(TimeSpan.FromMilliseconds(30), () =>
+        {
+            if (!launched && ReferenceEquals(app.TopRunnableView, host))
+            {
+                launched = true;
+                _ = Task.Run(() => app.Invoke(() =>
+                {
+                    (action, selected, _) = SyncBlockDialogs.ShowRulesDialog(app, statuses, zhLoc);
+                    app.RequestStop(host);
+                }));
+                return true;
+            }
+
+            if (launched && !interacted && app.TopRunnableView is Dialog dialog)
+            {
+                interacted = true;
+                noticeVisible = FindDescendant<Label>(dialog, l => l.Text.Contains("[路径失效]", StringComparison.Ordinal)) is not null;
+                brokenCheckLabelVisible = FindDescendant<CheckBox>(dialog, cb => cb.Text.Contains("路径失效", StringComparison.Ordinal)) is not null;
+                Button? injectBtn = FindDescendant<Button>(
+                    dialog,
+                    b => string.Equals(b.Text, zhLoc.GetString("tui.rules.btn.inject_selected"), StringComparison.Ordinal));
+                Assert.NotNull(injectBtn);
+                injectBtn!.SetFocus();
+                _ = app.Keyboard.RaiseKeyDownEvent(Key.Enter);
+                return false;
+            }
+
+            return true;
+        });
+
+        app.Run(host);
+
+        Assert.True(noticeVisible);
+        Assert.True(brokenCheckLabelVisible);
         Assert.Equal("inject", action);
         Assert.Single(selected);
         Assert.Equal(AgentKind.Antigravity, selected[0]);

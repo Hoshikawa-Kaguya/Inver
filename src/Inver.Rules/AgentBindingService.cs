@@ -12,18 +12,22 @@ public sealed class AgentBindingService
 
     private readonly IReadOnlyList<AgentBindingTarget> _targets;
     private readonly ILocalizationService _localization;
+    private readonly Func<string?, bool> _commandAvailabilityChecker;
 
     /// <summary>
     /// 使用内置目标或自定义目标列表初始化规则挂载服务。
     /// </summary>
     /// <param name="targets">可选目标列表；为 <c>null</c> 时自动加载当前用户主目录下的三款内置 Agent 目标。</param>
     /// <param name="localization">可选语言服务；为 <c>null</c> 时使用 <see cref="LocalizationService.Default"/>。</param>
+    /// <param name="commandAvailabilityChecker">可选的 MCP 命令可用性校验器；为 <c>null</c> 时使用 <see cref="McpConfigPatcher.IsCommandAvailable"/>。</param>
     public AgentBindingService(
         IReadOnlyList<AgentBindingTarget>? targets = null,
-        ILocalizationService? localization = null)
+        ILocalizationService? localization = null,
+        Func<string?, bool>? commandAvailabilityChecker = null)
     {
         _targets = targets ?? AgentBindingTarget.CreateBuiltInTargets();
         _localization = localization ?? LocalizationService.Default;
+        _commandAvailabilityChecker = commandAvailabilityChecker ?? McpConfigPatcher.IsCommandAvailable;
     }
 
     /// <summary>
@@ -52,6 +56,10 @@ public sealed class AgentBindingService
             string? mcpContent = mcpExists
                 ? await File.ReadAllTextAsync(target.McpConfigFilePath!, InverFileStore.Utf8NoBom, cancellationToken) // SAFE: mcpExists 为 true 时路径非空。
                 : null;
+            McpRegistrationInspection mcpInspection = McpConfigPatcher.Inspect(target.McpFormat, mcpContent);
+            bool mcpCommandValid = mcpInspection.IsRegistered
+                && !string.IsNullOrWhiteSpace(mcpInspection.Command)
+                && _commandAvailabilityChecker(mcpInspection.Command);
 
             statuses.Add(new AgentBindingStatus
             {
@@ -62,7 +70,9 @@ public sealed class AgentBindingService
                 RulesLanguageCode = ruleInspection.InstalledLanguageCode,
                 RulesUpToDate = ruleInspection.IsUpToDate,
                 McpConfigFileExists = mcpExists,
-                McpRegistered = McpConfigPatcher.IsRegistered(target.McpFormat, mcpContent),
+                McpRegistered = mcpInspection.IsRegistered,
+                McpCommand = mcpInspection.Command,
+                McpCommandValid = mcpCommandValid,
             });
         }
 
@@ -246,6 +256,21 @@ public sealed class AgentBindingStatus
     /// 是否已注册 <c>inver</c> MCP 服务器条目。
     /// </summary>
     public bool McpRegistered { get; set; }
+
+    /// <summary>
+    /// 已注册的 <c>inver</c> MCP <c>command</c> 配置值；未注册或缺少有效字段时为 <c>null</c>。
+    /// </summary>
+    public string? McpCommand { get; set; }
+
+    /// <summary>
+    /// 当已注册 <c>inver</c> MCP 时，其 <c>command</c> 指向的可执行路径或命令在本机是否有效可用。
+    /// </summary>
+    public bool McpCommandValid { get; set; }
+
+    /// <summary>
+    /// 是否处于「已注册 MCP 但可执行路径/命令已失效」的异常状态。
+    /// </summary>
+    public bool HasBrokenMcpCommand => McpRegistered && !McpCommandValid;
 }
 
 /// <summary>

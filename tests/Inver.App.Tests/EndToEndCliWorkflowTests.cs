@@ -315,6 +315,101 @@ public sealed class EndToEndCliWorkflowTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task CliDoctorAndRulesStatus_WhenMcpCommandPathMissing_ReportBrokenPathAndRepairCleanly()
+    {
+        string fakeHome = Path.Combine(_sandboxDir, "fake-home-broken-mcp");
+        string devRoot = Path.Combine(_sandboxDir, "dev-broken-mcp");
+        string vaultDir = Path.Combine(_sandboxDir, "vault-broken-mcp");
+        string configPath = Path.Combine(_sandboxDir, "config-broken-mcp.json");
+        Directory.CreateDirectory(fakeHome);
+        Directory.CreateDirectory(devRoot);
+
+        string brokenExe = Path.Combine(fakeHome, "deleted-preview", "bin", "inver.exe");
+        string validExe = Path.Combine(fakeHome, "installed", "bin", "inver.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(validExe)!); // SAFE: 标准测试目录。
+        await File.WriteAllTextAsync(validExe, "stub", Utf8NoBom);
+
+        LocalizationService zhLoc = new(LocalizationService.ZH_CN);
+        IReadOnlyList<AgentBindingTarget> targets = AgentBindingTarget.CreateBuiltInTargets(fakeHome);
+        AgentBindingService bindingService = new(targets, zhLoc);
+        _ = await bindingService.InjectAsync(brokenExe, languageCode: LocalizationService.ZH_CN);
+
+        string? prevConfigEnv = Environment.GetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR);
+        Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, configPath);
+
+        try
+        {
+            CliDispatcher cli = new(zhLoc, bindingService);
+            Assert.Equal(0, await cli.ExecuteAsync([
+                "setup",
+                "--dev-root", devRoot,
+                "--vault-path", vaultDir,
+                "--device-name", "Doctor-BrokenMcp-Box",
+                "--local",
+                "--lang", "zh-CN",
+            ]));
+
+            // 1. `inver rules status` 与 `--json` 应准确报告失效路径与修复提示。
+            (int statusCode, string statusOut) = await CaptureStdoutAsync(() =>
+                cli.ExecuteAsync(["--lang", "zh-CN", "rules", "status"]));
+            Assert.Equal(0, statusCode);
+            Assert.Contains("路径失效", statusOut, StringComparison.Ordinal);
+            Assert.Contains(brokenExe, statusOut, StringComparison.Ordinal);
+            Assert.Contains("inver rules inject", statusOut, StringComparison.Ordinal);
+
+            (int jsonCode, string jsonOut) = await CaptureStdoutAsync(() =>
+                cli.ExecuteAsync(["rules", "status", "--json"]));
+            Assert.Equal(0, jsonCode);
+            using (JsonDocument doc = JsonDocument.Parse(jsonOut))
+            {
+                Assert.Equal(3, doc.RootElement.GetArrayLength());
+                foreach (JsonElement item in doc.RootElement.EnumerateArray())
+                {
+                    Assert.True(item.GetProperty("mcpRegistered").GetBoolean());
+                    Assert.Equal(brokenExe, item.GetProperty("mcpCommand").GetString());
+                    Assert.False(item.GetProperty("mcpCommandValid").GetBoolean());
+                }
+            }
+
+            // 2. `inver doctor` 应标出 MCP=路径失效 及对应警告行，但不误报致命退出码。
+            (int doctorBrokenCode, string doctorBrokenOut) = await CaptureStdoutAsync(() =>
+                cli.ExecuteAsync(["--lang", "zh-CN", "doctor"]));
+            Assert.Equal(0, doctorBrokenCode);
+            Assert.Contains("MCP=路径失效", doctorBrokenOut, StringComparison.Ordinal);
+            Assert.Contains("[警告] MCP 路径失效:", doctorBrokenOut, StringComparison.Ordinal);
+            Assert.Contains(brokenExe, doctorBrokenOut, StringComparison.Ordinal);
+
+            // 3. 重新注入真实可执行路径后，`rules status --json` 与 `doctor` 均恢复正常。
+            (int repairCode, string _) = await CaptureStdoutAsync(() =>
+                cli.ExecuteAsync(["--lang", "zh-CN", "rules", "inject", "--agent", "all", "--command", validExe]));
+            Assert.Equal(0, repairCode);
+
+            (int repairedJsonCode, string repairedJsonOut) = await CaptureStdoutAsync(() =>
+                cli.ExecuteAsync(["rules", "status", "--json"]));
+            Assert.Equal(0, repairedJsonCode);
+            using (JsonDocument repairedDoc = JsonDocument.Parse(repairedJsonOut))
+            {
+                foreach (JsonElement item in repairedDoc.RootElement.EnumerateArray())
+                {
+                    Assert.True(item.GetProperty("mcpRegistered").GetBoolean());
+                    Assert.Equal(validExe, item.GetProperty("mcpCommand").GetString());
+                    Assert.True(item.GetProperty("mcpCommandValid").GetBoolean());
+                }
+            }
+
+            (int doctorOkCode, string doctorOkOut) = await CaptureStdoutAsync(() =>
+                cli.ExecuteAsync(["--lang", "zh-CN", "doctor"]));
+            Assert.Equal(0, doctorOkCode);
+            Assert.Contains("MCP=已注册", doctorOkOut, StringComparison.Ordinal);
+            Assert.DoesNotContain("[警告] MCP 路径失效:", doctorOkOut, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, prevConfigEnv);
+        }
+    }
+
     public void Dispose()
     {
         ForceDeleteDirectory(_sandboxDir);
