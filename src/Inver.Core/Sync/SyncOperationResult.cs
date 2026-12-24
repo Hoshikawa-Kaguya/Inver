@@ -1,4 +1,5 @@
 using Inver.Core.Domain;
+using Inver.Core.Paths;
 using Inver.Core.Security;
 
 namespace Inver.Core.Sync;
@@ -38,6 +39,11 @@ public sealed class PullOptions
     /// 是否跳过代码仓库的 <c>git pull --ff-only</c>，仅同步工程上下文。
     /// </summary>
     public bool SkipCodePull { get; set; }
+
+    /// <summary>
+    /// 若本次拉取触发本机目录迁移并在中止回滚时遇到原位同名新文件，用于决定覆盖或跳过的交互回调。
+    /// </summary>
+    public Func<RollbackConflictContext, CancellationToken, ValueTask<RollbackConflictDecision>>? ResolveRelocationRollbackConflictAsync { get; set; }
 }
 
 /// <summary>
@@ -107,9 +113,21 @@ public sealed class SyncOperationResult
     public SecretSyncHookResult? SecretHookResult { get; set; }
 
     /// <summary>
+    /// 若本次同步顺带执行了本机目录迁移，记录迁移与潜在回滚详情。
+    /// </summary>
+    public DirectoryMoveResult? RelocationMoveResult { get; set; }
+
+    /// <summary>
     /// 指示本次操作是否成功落地（不含阻断、冲突与失败）。
     /// </summary>
-    public bool IsSuccess => Outcome is SyncOutcome.UpToDate or SyncOutcome.Pulled or SyncOutcome.Pushed or SyncOutcome.Merged or SyncOutcome.AlertRecorded;
+    public bool IsSuccess => Outcome is
+        SyncOutcome.UpToDate
+        or SyncOutcome.Pulled
+        or SyncOutcome.Pushed
+        or SyncOutcome.Merged
+        or SyncOutcome.AlertRecorded
+        or SyncOutcome.Relocated
+        or SyncOutcome.Skipped;
 }
 
 /// <summary>
@@ -136,6 +154,16 @@ public enum SyncOutcome
     /// 成功完成了双向上下文无冲突合并或合并后推送。
     /// </summary>
     Merged,
+
+    /// <summary>
+    /// 已将本机受管工程目录迁移至最新相对路径。
+    /// </summary>
+    Relocated,
+
+    /// <summary>
+    /// 批量同步中已安全跳过该工程（例如本机尚未克隆且不主动拉取）。
+    /// </summary>
+    Skipped,
 
     /// <summary>
     /// 已向共享上下文写入跨机同步告警并推送至基准远端。

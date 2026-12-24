@@ -155,6 +155,22 @@ public static class RelativePathNormalizer
     }
 
     /// <summary>
+    /// 判断两个规范化相对路径是否重合或互为父子嵌套目录关系。
+    /// </summary>
+    /// <param name="left">左侧相对路径。</param>
+    /// <param name="right">右侧相对路径。</param>
+    /// <returns>若相同或互为嵌套路径则返回 <c>true</c>。</returns>
+    public static bool AreOverlappingOrNested(string left, string right)
+    {
+        string normalizedLeft = NormalizeRelativePath(left);
+        string normalizedRight = NormalizeRelativePath(right);
+
+        return string.Equals(normalizedLeft, normalizedRight, StringComparison.OrdinalIgnoreCase)
+            || normalizedLeft.StartsWith(normalizedRight + POSIX_SEPARATOR, StringComparison.OrdinalIgnoreCase)
+            || normalizedRight.StartsWith(normalizedLeft + POSIX_SEPARATOR, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
     /// 规范化目录根路径，去除尾部多余分隔符（保留盘符根目录如 <c>D:\</c> 或 <c>/</c>）。
     /// </summary>
     /// <param name="directoryPath">目录路径。</param>

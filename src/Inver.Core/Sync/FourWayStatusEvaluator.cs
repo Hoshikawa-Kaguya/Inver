@@ -19,6 +19,7 @@ public static class FourWayStatusEvaluator
     /// <param name="currentDeviceId">当前运行设备的唯一标识。</param>
     /// <param name="isLocalOnlyMode">是否运行在纯本地保密模式。</param>
     /// <param name="localization">可选语言服务；未提供时使用 <see cref="LocalizationService.Default"/>。</param>
+    /// <param name="relocation">可选的本机待迁移探测状态。</param>
     /// <returns>评估后的完整四方状态。</returns>
     public static FourWayStatus Evaluate(
         ManagedProjectEntry project,
@@ -28,13 +29,15 @@ public static class FourWayStatusEvaluator
         ContextGitState context,
         string currentDeviceId,
         bool isLocalOnlyMode,
-        ILocalizationService? localization = null)
+        ILocalizationService? localization = null,
+        RelocationState? relocation = null)
     {
         ArgumentNullException.ThrowIfNull(project);
         ArgumentNullException.ThrowIfNull(localRepo);
         ArgumentNullException.ThrowIfNull(context);
 
         ILocalizationService loc = localization ?? LocalizationService.Default;
+        RelocationState effectiveRelocation = relocation ?? new RelocationState();
 
         List<SyncAlert> unresolvedAlerts = context.Manifest is null
             ? []
@@ -48,12 +51,13 @@ public static class FourWayStatusEvaluator
 
         int staleEvidenceCount = context.Manifest?.CountStaleEvidence() ?? 0;
 
-        EvaluationSignals signals = BuildSignals(project, localRepo, context, alertsForThisDevice, isLocalOnlyMode);
+        EvaluationSignals signals = BuildSignals(project, localRepo, context, effectiveRelocation, alertsForThisDevice, isLocalOnlyMode);
         (SyncHealth health, string summary, string action) = EvaluateSignals(
             signals,
             project,
             localRepo,
             context,
+            effectiveRelocation,
             alertsForThisDevice,
             isLocalOnlyMode,
             loc);
@@ -65,6 +69,7 @@ public static class FourWayStatusEvaluator
             WorktreePath = worktreePath,
             LocalRepo = localRepo,
             Context = context,
+            Relocation = effectiveRelocation,
             Health = health,
             Summary = summary,
             RecommendedAction = action,
@@ -78,18 +83,37 @@ public static class FourWayStatusEvaluator
         ManagedProjectEntry project,
         RepoGitState localRepo,
         ContextGitState context,
+        RelocationState relocation,
         List<SyncAlert> alertsForThisDevice,
         bool isLocalOnlyMode)
     {
         RepoAnchor? anchor = context.Manifest?.Anchor;
         bool needCheckoutWorktree = !context.WorktreeExists && context.RemoteBranchExists;
-        bool hasRemoteUpdate = localRepo.BehindCount > 0 || context.BehindCount > 0 || needCheckoutWorktree;
+        bool needUnbornInitialCodeAlign = !isLocalOnlyMode
+            && localRepo.IsValidGitRepo
+            && localRepo.IsUnborn
+            && anchor is { IsUnborn: false }
+            && !string.IsNullOrWhiteSpace(anchor.CommitSha)
+            && localRepo.AnchorExistsInRemote == true;
+        bool hasRemoteCodeUpdate = localRepo.BehindCount > 0 || needUnbornInitialCodeAlign;
+        bool hasRemoteUpdate = hasRemoteCodeUpdate || context.BehindCount > 0 || needCheckoutWorktree;
         bool hasLocalContextWork = context.HasLocalChanges || context.AheadCount > 0;
         bool anchorBehindHead = anchor is not null
-            && !string.Equals(anchor.CommitSha, localRepo.HeadSha, StringComparison.OrdinalIgnoreCase);
+            && (anchor.IsUnborn != localRepo.IsUnborn
+                || (!anchor.IsUnborn
+                    && !localRepo.IsUnborn
+                    && !string.Equals(anchor.CommitSha, localRepo.HeadSha, StringComparison.OrdinalIgnoreCase)));
+        bool hasLocalCodePending = !localRepo.IsUnborn
+            && (localRepo.IsDirty || localRepo.AheadCount > 0 || localRepo.HasUnpushedHeadWithoutUpstream);
+
+        // 零提交初态下若仅需拉取上下文文档而不动代码仓，不因未提交草稿触发脏冲突；若需对齐远端首次提交且本地有草稿，必须阻断。
+        bool dirtyConflict = localRepo.IsUnborn
+            ? localRepo.IsDirty && needUnbornInitialCodeAlign
+            : localRepo.IsDirty && hasRemoteUpdate;
 
         return new EvaluationSignals
         {
+            PendingRelocation = relocation.IsPending,
             MissingLocalRepo = !localRepo.DirectoryExists,
             InvalidRepo = !localRepo.IsValidGitRepo,
             PendingInit = !project.Initialized && !context.BranchExists && !context.RemoteBranchExists,
@@ -97,19 +121,23 @@ public static class FourWayStatusEvaluator
             HasDeviceAlert = alertsForThisDevice.Count > 0,
             MissingAnchor = !isLocalOnlyMode
                 && anchor is not null
-                && localRepo.HasUpstream
+                && !anchor.IsUnborn
+                && (localRepo.HasUpstream || !string.IsNullOrWhiteSpace(localRepo.OriginUrl))
                 && localRepo.AnchorExistsInRemote == false
                 && localRepo.AnchorExistsLocally == false,
             BranchMismatch = anchor is not null
+                && !anchor.IsUnborn
+                && !localRepo.IsUnborn
                 && !anchor.IsDetached
                 && !localRepo.IsDetached
                 && !string.Equals(anchor.Branch, localRepo.Branch, StringComparison.Ordinal),
-            RepoDiverged = localRepo.HasUpstream && localRepo.AheadCount > 0 && localRepo.BehindCount > 0,
-            DirtyConflict = localRepo.IsDirty && hasRemoteUpdate,
+            RepoDiverged = !localRepo.IsUnborn && localRepo.HasUpstream && localRepo.AheadCount > 0 && localRepo.BehindCount > 0,
+            DirtyConflict = dirtyConflict,
             ContextDiverged = hasLocalContextWork && context.BehindCount > 0,
             NeedPull = hasRemoteUpdate,
-            NeedPush = localRepo.IsDirty || localRepo.AheadCount > 0 || hasLocalContextWork || anchorBehindHead,
+            NeedPush = hasLocalCodePending || hasLocalContextWork || anchorBehindHead,
             NeedCheckoutWorktree = needCheckoutWorktree,
+            NeedUnbornInitialCodeAlign = needUnbornInitialCodeAlign,
             AnchorBehindHead = anchorBehindHead,
         };
     }
@@ -119,6 +147,7 @@ public static class FourWayStatusEvaluator
         ManagedProjectEntry project,
         RepoGitState localRepo,
         ContextGitState context,
+        RelocationState relocation,
         List<SyncAlert> alertsForThisDevice,
         bool isLocalOnlyMode,
         ILocalizationService loc)
@@ -128,6 +157,15 @@ public static class FourWayStatusEvaluator
         // 按阻塞严重程度自上而下匹配，确保最高优先级异常优先暴露。
         return signals switch
         {
+            { PendingRelocation: true } => (
+                SyncHealth.PendingRelocation,
+                relocation.HasConflict
+                    ? loc.Format("status.pending_relocation.conflict_summary", relocation.SourceRelPath ?? string.Empty, project.RelPath)
+                    : loc.Format("status.pending_relocation.summary", relocation.SourceRelPath ?? string.Empty, project.RelPath),
+                relocation.HasConflict
+                    ? loc.Format("status.pending_relocation.conflict_action", relocation.SourceRelPath ?? string.Empty, project.RelPath)
+                    : loc.GetString("status.pending_relocation.action")),
+
             { MissingLocalRepo: true } => (
                 SyncHealth.MissingLocalRepo,
                 loc.GetString("status.missing_local_repo.summary"),
@@ -184,7 +222,7 @@ public static class FourWayStatusEvaluator
 
             { NeedPull: true } => (
                 SyncHealth.NeedPull,
-                BuildPullSummary(localRepo.BehindCount, context.BehindCount, signals.NeedCheckoutWorktree, loc),
+                BuildPullSummary(localRepo.BehindCount, context.BehindCount, signals.NeedCheckoutWorktree, signals.NeedUnbornInitialCodeAlign, loc),
                 loc.GetString("status.need_pull.action")),
 
             { NeedPush: true } => (
@@ -194,7 +232,9 @@ public static class FourWayStatusEvaluator
 
             _ => (
                 SyncHealth.Aligned,
-                loc.GetString("status.aligned.summary"),
+                localRepo.IsUnborn
+                    ? loc.GetString("status.aligned.unborn_summary")
+                    : loc.GetString("status.aligned.summary"),
                 loc.GetString("status.aligned.action")),
         };
     }
@@ -203,10 +243,15 @@ public static class FourWayStatusEvaluator
         int repoBehind,
         int contextBehind,
         bool needCheckoutWorktree,
+        bool needUnbornInitialCodeAlign,
         ILocalizationService loc)
     {
         List<string> parts = [];
-        if (repoBehind > 0)
+        if (needUnbornInitialCodeAlign)
+        {
+            parts.Add(loc.GetString("status.part.repo_unborn_align"));
+        }
+        else if (repoBehind > 0)
         {
             parts.Add(loc.Format("status.part.repo_behind", repoBehind));
         }
@@ -233,14 +278,18 @@ public static class FourWayStatusEvaluator
         ILocalizationService loc)
     {
         List<string> parts = [];
-        if (localRepo.IsDirty)
+        if (!localRepo.IsUnborn && localRepo.IsDirty)
         {
             parts.Add(loc.GetString("status.part.repo_dirty"));
         }
 
-        if (localRepo.AheadCount > 0)
+        if (!localRepo.IsUnborn && localRepo.AheadCount > 0)
         {
             parts.Add(loc.Format("status.part.repo_ahead", localRepo.AheadCount));
+        }
+        else if (!localRepo.IsUnborn && localRepo.HasUnpushedHeadWithoutUpstream)
+        {
+            parts.Add(loc.GetString("status.part.repo_unpushed_no_upstream"));
         }
 
         string? contextPart = (context.HasLocalChanges, !isLocalOnlyMode && context.AheadCount > 0) switch
@@ -264,7 +313,14 @@ public static class FourWayStatusEvaluator
 
     private static string BuildPushAction(RepoGitState localRepo, bool isLocalOnlyMode, ILocalizationService loc)
     {
-        return (localRepo.IsDirty, localRepo.AheadCount > 0, isLocalOnlyMode) switch
+        if (localRepo.IsUnborn)
+        {
+            return isLocalOnlyMode
+                ? loc.GetString("status.push_action.local_checkpoint")
+                : loc.GetString("status.push_action.push_context");
+        }
+
+        return (localRepo.IsDirty, localRepo.AheadCount > 0 || localRepo.HasUnpushedHeadWithoutUpstream, isLocalOnlyMode) switch
         {
             (true, _, _) => loc.GetString("status.push_action.commit"),
             (false, true, _) => loc.GetString("status.push_action.push_code"),
@@ -275,6 +331,8 @@ public static class FourWayStatusEvaluator
 
     private readonly struct EvaluationSignals
     {
+        public bool PendingRelocation { get; init; }
+
         public bool MissingLocalRepo { get; init; }
 
         public bool InvalidRepo { get; init; }
@@ -300,6 +358,8 @@ public static class FourWayStatusEvaluator
         public bool NeedPush { get; init; }
 
         public bool NeedCheckoutWorktree { get; init; }
+
+        public bool NeedUnbornInitialCodeAlign { get; init; }
 
         public bool AnchorBehindHead { get; init; }
     }

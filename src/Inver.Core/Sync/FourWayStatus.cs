@@ -33,6 +33,11 @@ public sealed class FourWayStatus
     public ContextGitState Context { get; set; } = new();
 
     /// <summary>
+    /// 跨设备工程迁移的本机检测状态（若存在待迁移旧目录或新旧路径并存冲突）。
+    /// </summary>
+    public RelocationState Relocation { get; set; } = new();
+
+    /// <summary>
     /// 综合评估后的同步健康状态。
     /// </summary>
     public SyncHealth Health { get; set; }
@@ -74,9 +79,14 @@ public sealed class RepoGitState
     public bool DirectoryExists { get; set; }
 
     /// <summary>
-    /// 目录是否为有效的 Git 仓库且存在至少一次提交。
+    /// 目录是否为有效的 Git 仓库（包含已 <c>git init</c> 但尚无提交的零提交仓库）。
     /// </summary>
     public bool IsValidGitRepo { get; set; }
+
+    /// <summary>
+    /// 指示该仓库是否处于已 <c>git init</c> 但尚无任何提交的零提交初态（Unborn HEAD）。
+    /// </summary>
+    public bool IsUnborn { get; set; }
 
     /// <summary>
     /// 非有效 Git 仓库时的诊断原因。
@@ -137,6 +147,11 @@ public sealed class RepoGitState
     /// 本机代码落后上游跟踪分支的提交数（可 pull）。
     /// </summary>
     public int BehindCount { get; set; }
+
+    /// <summary>
+    /// 指示本机代码仓已有提交且配置了 <c>origin</c>，但当前分支尚无上游跟踪分支且远端尚未包含当前 HEAD 提交。
+    /// </summary>
+    public bool HasUnpushedHeadWithoutUpstream { get; set; }
 
     /// <summary>
     /// 工作区是否存在未提交改动（含暂存区、工作树修改或未跟踪文件）。
@@ -241,6 +256,11 @@ public enum SyncHealth
     PendingInit,
 
     /// <summary>
+    /// 其他设备已更新该受管工程的相对路径，本机仍停留在旧目录（或新旧目录并存冲突），待显式同步执行迁移。
+    /// </summary>
+    PendingRelocation,
+
+    /// <summary>
     /// 本机开发根目录下尚未克隆该受管工程。
     /// </summary>
     MissingLocalRepo,
@@ -294,4 +314,30 @@ public enum SyncHealth
     /// 本机代码或上下文有新改动待提交或推送至基准远端。
     /// </summary>
     NeedPush,
+}
+
+/// <summary>
+/// 单个受管工程在本机上的待迁移与路径冲突探测状态。
+/// </summary>
+public sealed class RelocationState
+{
+    /// <summary>
+    /// 指示本机目录尚未与注册表最新路径对齐，需要在显式同步时执行迁移或人工解决冲突。
+    /// </summary>
+    public bool IsPending { get; set; }
+
+    /// <summary>
+    /// 指示新路径与旧路径在磁盘上同时存在（冲突状态，阻断自动移动）。
+    /// </summary>
+    public bool HasConflict { get; set; }
+
+    /// <summary>
+    /// 本机探测到的历史旧相对路径。
+    /// </summary>
+    public string? SourceRelPath { get; set; }
+
+    /// <summary>
+    /// 本机探测到的历史旧目录绝对路径。
+    /// </summary>
+    public string? SourceLocalPath { get; set; }
 }

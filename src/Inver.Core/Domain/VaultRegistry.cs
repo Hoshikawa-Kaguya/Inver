@@ -49,35 +49,55 @@ public sealed class VaultRegistry
     /// <returns>若存在重复条目并被折叠则返回 <c>true</c>。</returns>
     public bool Deduplicate()
     {
-        List<ManagedProjectEntry> deduplicated = MergeEntries(Projects, []);
+        (List<ManagedProjectEntry> deduplicated, _) = MergeEntries(Projects, []);
         bool changed = deduplicated.Count != Projects.Count;
         Projects = deduplicated;
         return changed;
     }
 
     /// <summary>
-    /// 按规范化相对路径与工程 ID 双重键语义合并本地与远端工程注册表，避免跨设备合并产生重复工程条目。
+    /// 按受管工程稳定 ID（优先）与相对路径合并本地与远端工程注册表；同一工程在不同设备发生离线并发迁移时按较新更新时间（LWW）裁决。
     /// </summary>
     /// <param name="local">本机工程注册表。</param>
     /// <param name="remote">基准远端工程注册表。</param>
     /// <returns>去重并按相对路径升序排列的新注册表实例。</returns>
     public static VaultRegistry Merge(VaultRegistry local, VaultRegistry remote)
     {
+        VaultRegistryMergeResult result = MergeWithRelocations(local, remote);
+        return result.Registry;
+    }
+
+    /// <summary>
+    /// 合并本地与远端工程注册表，并返回因同一工程路径更新或并发离线迁移裁决而衍生的迁移轨迹记录，以便同步写入 <c>relocations.json</c>。
+    /// </summary>
+    /// <param name="local">本机工程注册表。</param>
+    /// <param name="remote">基准远端工程注册表。</param>
+    /// <returns>合并后的注册表与衍生迁移轨迹集合。</returns>
+    public static VaultRegistryMergeResult MergeWithRelocations(VaultRegistry local, VaultRegistry remote)
+    {
         ArgumentNullException.ThrowIfNull(local);
         ArgumentNullException.ThrowIfNull(remote);
 
-        return new VaultRegistry
+        (List<ManagedProjectEntry> mergedProjects, List<ProjectRelocationRecord> syntheticRelocations) =
+            MergeEntries(remote.Projects, local.Projects);
+
+        return new VaultRegistryMergeResult
         {
-            SchemaVersion = Math.Max(local.SchemaVersion, remote.SchemaVersion),
-            Projects = MergeEntries(remote.Projects, local.Projects),
+            Registry = new VaultRegistry
+            {
+                SchemaVersion = Math.Max(local.SchemaVersion, remote.SchemaVersion),
+                Projects = mergedProjects,
+            },
+            SyntheticRelocations = syntheticRelocations,
         };
     }
 
-    private static List<ManagedProjectEntry> MergeEntries(
+    private static (List<ManagedProjectEntry> Projects, List<ProjectRelocationRecord> SyntheticRelocations) MergeEntries(
         IEnumerable<ManagedProjectEntry> primaryEntries,
         IEnumerable<ManagedProjectEntry> secondaryEntries)
     {
         List<ManagedProjectEntry> merged = [];
+        List<ProjectRelocationRecord> syntheticRelocations = [];
         Dictionary<string, int> indexById = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, int> indexByRelPath = new(StringComparer.OrdinalIgnoreCase);
 
@@ -98,8 +118,14 @@ public sealed class VaultRegistry
                 return;
             }
 
-            ManagedProjectEntry combined = CombineEntries(merged[existingIndex], normalized);
+            (ManagedProjectEntry combined, ProjectRelocationRecord? syntheticRecord) =
+                CombineEntries(merged[existingIndex], normalized);
             merged[existingIndex] = combined;
+            if (syntheticRecord is not null)
+            {
+                syntheticRelocations.Add(syntheticRecord);
+            }
+
             RegisterKeys(normalized, existingIndex, indexById, indexByRelPath);
             RegisterKeys(combined, existingIndex, indexById, indexByRelPath);
         }
@@ -115,7 +141,7 @@ public sealed class VaultRegistry
         }
 
         merged.Sort((left, right) => string.Compare(left.RelPath, right.RelPath, StringComparison.OrdinalIgnoreCase));
-        return merged;
+        return (merged, syntheticRelocations);
     }
 
     private static int FindExistingIndex(
@@ -123,16 +149,17 @@ public sealed class VaultRegistry
         Dictionary<string, int> indexById,
         Dictionary<string, int> indexByRelPath)
     {
-        if (!string.IsNullOrWhiteSpace(entry.RelPath)
-            && indexByRelPath.TryGetValue(entry.RelPath, out int relIndex))
-        {
-            return relIndex;
-        }
-
+        // 稳定 ID 优先匹配：保证同一受管工程跨目录迁移后在双端合并时归并为一个条目而非分裂重复。
         if (!string.IsNullOrWhiteSpace(entry.Id)
             && indexById.TryGetValue(entry.Id, out int idIndex))
         {
             return idIndex;
+        }
+
+        if (!string.IsNullOrWhiteSpace(entry.RelPath)
+            && indexByRelPath.TryGetValue(entry.RelPath, out int relIndex))
+        {
+            return relIndex;
         }
 
         return -1;
@@ -178,27 +205,92 @@ public sealed class VaultRegistry
             Initialized = source.Initialized,
             CreatedAtUtc = source.CreatedAtUtc,
             Archived = source.Archived,
+            RelPathRevision = Math.Max(0, source.RelPathRevision),
+            RelPathUpdatedAtUtc = source.RelPathUpdatedAtUtc,
         };
     }
 
-    private static ManagedProjectEntry CombineEntries(ManagedProjectEntry preferred, ManagedProjectEntry incoming)
+    private static (ManagedProjectEntry Entry, ProjectRelocationRecord? SyntheticRelocation) CombineEntries(
+        ManagedProjectEntry preferred,
+        ManagedProjectEntry incoming)
     {
         // 若两份记录因手工编辑出现 ID 差异但指向同一相对路径，优先保留已初始化的条目，避免孤立已有 ctx/<id> 分支。
         bool preferIncomingIdentity = !preferred.Initialized && incoming.Initialized;
         ManagedProjectEntry identitySource = preferIncomingIdentity ? incoming : preferred;
         ManagedProjectEntry fallbackSource = preferIncomingIdentity ? preferred : incoming;
 
-        return new ManagedProjectEntry
+        bool incomingWinsPath = DoesIncomingWinPath(preferred, incoming);
+        ManagedProjectEntry pathWinner = incomingWinsPath ? incoming : preferred;
+        ManagedProjectEntry pathLoser = incomingWinsPath ? preferred : incoming;
+
+        string finalId = string.IsNullOrWhiteSpace(identitySource.Id) ? fallbackSource.Id : identitySource.Id;
+        string finalRelPath = string.IsNullOrWhiteSpace(pathWinner.RelPath) ? pathLoser.RelPath : pathWinner.RelPath;
+        string finalDisplayName = string.IsNullOrWhiteSpace(pathWinner.DisplayName)
+            ? pathLoser.DisplayName
+            : pathWinner.DisplayName;
+
+        ProjectRelocationRecord? syntheticRelocation = null;
+        if (!string.IsNullOrWhiteSpace(finalId)
+            && !string.IsNullOrWhiteSpace(pathLoser.RelPath)
+            && !string.IsNullOrWhiteSpace(finalRelPath)
+            && !string.Equals(pathLoser.RelPath, finalRelPath, StringComparison.OrdinalIgnoreCase))
         {
-            Id = string.IsNullOrWhiteSpace(identitySource.Id) ? fallbackSource.Id : identitySource.Id,
-            RelPath = string.IsNullOrWhiteSpace(identitySource.RelPath) ? fallbackSource.RelPath : identitySource.RelPath,
-            DisplayName = string.IsNullOrWhiteSpace(identitySource.DisplayName) ? fallbackSource.DisplayName : identitySource.DisplayName,
+            syntheticRelocation = new ProjectRelocationRecord
+            {
+                ProjectId = finalId,
+                FromRelPath = pathLoser.RelPath,
+                ToRelPath = finalRelPath,
+                Revision = Math.Max(pathWinner.RelPathRevision, Math.Max(pathLoser.RelPathRevision, 1)),
+                MovedAtUtc = pathWinner.RelPathUpdatedAtUtc ?? DateTimeOffset.UtcNow,
+            };
+        }
+
+        ManagedProjectEntry combined = new()
+        {
+            Id = finalId,
+            RelPath = finalRelPath,
+            DisplayName = finalDisplayName,
             RepoUrl = identitySource.RepoUrl ?? fallbackSource.RepoUrl,
             Branch = string.IsNullOrWhiteSpace(identitySource.Branch) ? fallbackSource.Branch : identitySource.Branch,
             Initialized = preferred.Initialized || incoming.Initialized,
             CreatedAtUtc = PickEarlierTimestamp(preferred.CreatedAtUtc, incoming.CreatedAtUtc),
             Archived = preferred.Archived && incoming.Archived,
+            RelPathRevision = Math.Max(pathWinner.RelPathRevision, pathLoser.RelPathRevision),
+            RelPathUpdatedAtUtc = pathWinner.RelPathUpdatedAtUtc ?? pathLoser.RelPathUpdatedAtUtc,
         };
+
+        return (combined, syntheticRelocation);
+    }
+
+    private static bool DoesIncomingWinPath(ManagedProjectEntry preferred, ManagedProjectEntry incoming)
+    {
+        if (string.IsNullOrWhiteSpace(incoming.RelPath))
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(preferred.RelPath))
+        {
+            return true;
+        }
+
+        if (string.Equals(preferred.RelPath, incoming.RelPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return incoming.RelPathRevision > preferred.RelPathRevision;
+        }
+
+        // LWW 裁决：优先比较路径更新时间戳（非空胜过空，较晚胜过较早），时间相同时比较修订号，再回退 preferred（远端）。
+        switch ((preferred.RelPathUpdatedAtUtc, incoming.RelPathUpdatedAtUtc))
+        {
+            case (DateTimeOffset prefTime, DateTimeOffset incTime) when incTime != prefTime:
+                return incTime > prefTime;
+            case (null, not null):
+                return true;
+            case (not null, null):
+                return false;
+            default:
+                return incoming.RelPathRevision > preferred.RelPathRevision;
+        }
     }
 
     private static DateTimeOffset PickEarlierTimestamp(DateTimeOffset left, DateTimeOffset right)
@@ -278,4 +370,30 @@ public sealed class ManagedProjectEntry
     /// 指示该工程是否已归档停用。
     /// </summary>
     public bool Archived { get; set; }
+
+    /// <summary>
+    /// 相对路径的递增修订号（每次跨目录迁移加 1）。
+    /// </summary>
+    public int RelPathRevision { get; set; }
+
+    /// <summary>
+    /// 最近一次相对路径变更的 UTC 时间（未发生过迁移时为 <c>null</c>）。
+    /// </summary>
+    public DateTimeOffset? RelPathUpdatedAtUtc { get; set; }
+}
+
+/// <summary>
+/// 工程注册表双向合并结果，附带因并发路径变更裁决而衍生的迁移轨迹记录。
+/// </summary>
+public sealed class VaultRegistryMergeResult
+{
+    /// <summary>
+    /// 合并去重后的工程注册表。
+    /// </summary>
+    public VaultRegistry Registry { get; init; } = new();
+
+    /// <summary>
+    /// 合并期间针对双端不同路径裁决生成的补充迁移轨迹（应并入 <c>relocations.json</c> 防止落败设备失联）。
+    /// </summary>
+    public IReadOnlyList<ProjectRelocationRecord> SyntheticRelocations { get; init; } = [];
 }

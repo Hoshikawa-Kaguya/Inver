@@ -472,6 +472,12 @@ public static class CodebaseInspector
         ILocalizationService loc)
     {
         List<string> reasons = [];
+        if (acc.SourceFileCount == 0 && acc.TotalLoc == 0)
+        {
+            reasons.Add(loc.GetString("inspect.reason.empty_repo"));
+            return (TokenRiskLevel.Low, InitMode.Full, reasons);
+        }
+
         bool exceedsHighVolume = acc.TotalLoc > limits.HighRiskMinLoc || acc.SourceFileCount > limits.HighRiskMinFiles;
         bool exceedsLowVolume = acc.TotalLoc >= limits.LowRiskMaxLoc || acc.SourceFileCount >= limits.LowRiskMaxFiles;
         bool lowClarity = clarityScore < LOW_CLARITY_SCORE_THRESHOLD

@@ -86,19 +86,24 @@ public sealed class RepoAnchor
     public bool IsDetached { get; set; }
 
     /// <summary>
-    /// 代码仓库 HEAD 的完整 40 位提交 SHA。
+    /// 指示捕获快照时代码仓库是否处于尚无任何提交的零提交初态（Unborn HEAD）。
+    /// </summary>
+    public bool IsUnborn { get; set; }
+
+    /// <summary>
+    /// 代码仓库 HEAD 的完整 40 位提交 SHA；零提交初态时为空字符串。
     /// </summary>
     public string CommitSha { get; set; } = string.Empty;
 
     /// <summary>
-    /// 便于展示的短提交 SHA。
+    /// 便于展示的短提交 SHA；零提交初态时为空字符串。
     /// </summary>
     public string ShortSha { get; set; } = string.Empty;
 
     /// <summary>
-    /// 对应提交的 Committer UTC 时间。
+    /// 对应提交的 Committer UTC 时间；零提交初态时为 <c>null</c>。
     /// </summary>
-    public DateTimeOffset CommitTimeUtc { get; set; }
+    public DateTimeOffset? CommitTimeUtc { get; set; }
 
     /// <summary>
     /// 写入该锚点的来源设备唯一标识。
