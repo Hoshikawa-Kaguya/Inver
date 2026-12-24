@@ -86,6 +86,7 @@ public sealed class LocalConfigAndLockTests : IDisposable
         Assert.Equal(AssistedRepoPushPolicy.Ask, loaded.Sync.AssistedRepoPush);
         Assert.Equal(DirtyWorktreePushPolicy.Ask, loaded.Sync.DirtyWorktreePush);
         Assert.Equal(StaleEvidencePolicy.Ask, loaded.Sync.StaleEvidence);
+        Assert.Equal(BranchSwitchPushPolicy.Ask, loaded.Sync.BranchSwitchPush);
         Assert.True(loaded.Sync.AutoPullCode);
         Assert.True(loaded.Sync.AutoSyncMetaOnStartup);
         Assert.Equal(TuiThemeMode.Dark, loaded.Tui.Theme);
@@ -103,6 +104,10 @@ public sealed class LocalConfigAndLockTests : IDisposable
 
         Assert.Equal("off", LocalConfigSettingCatalog.SetValue(config, "sync.dirtyWorktreePush", "off", loc));
         Assert.Equal("ignore", LocalConfigSettingCatalog.SetValue(config, "sync.staleEvidence", "ignore", loc));
+        Assert.Equal("auto", LocalConfigSettingCatalog.SetValue(config, "sync.branchSwitchPush", "auto", loc));
+        Assert.Equal(BranchSwitchPushPolicy.Auto, config.Sync.BranchSwitchPush);
+        Assert.Equal("ask", LocalConfigSettingCatalog.ResetValue(config, "sync.branchSwitchPush"));
+        Assert.Equal(BranchSwitchPushPolicy.Ask, config.Sync.BranchSwitchPush);
         Assert.Equal("false", LocalConfigSettingCatalog.SetValue(config, "sync.autoPullCode", "false", loc));
         Assert.Equal("false", LocalConfigSettingCatalog.SetValue(config, "sync.autoSyncMetaOnStartup", "false", loc));
         Assert.False(config.Sync.AutoSyncMetaOnStartup);

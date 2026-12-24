@@ -129,6 +129,18 @@ public static class LocalConfigSettingCatalog
         },
         new()
         {
+            Key = "sync.branchSwitchPush",
+            Section = ConfigSection.Sync,
+            LabelKey = "config.key.sync.branchSwitchPush.label",
+            DescriptionKey = "config.key.sync.branchSwitchPush.desc",
+            AllowedValues = ["ask", "auto", "off"],
+            DefaultValue = "ask",
+            Getter = cfg => FormatCamelEnum(cfg.Sync.BranchSwitchPush),
+            Setter = (cfg, raw, _) => cfg.Sync.BranchSwitchPush = ParseEnum<BranchSwitchPushPolicy>(raw, "sync.branchSwitchPush"),
+            Resetter = cfg => cfg.Sync.BranchSwitchPush = BranchSwitchPushPolicy.Ask,
+        },
+        new()
+        {
             Key = "sync.autoPullCode",
             Section = ConfigSection.Sync,
             LabelKey = "config.key.sync.autoPullCode.label",

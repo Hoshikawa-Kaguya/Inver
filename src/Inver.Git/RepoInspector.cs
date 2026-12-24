@@ -205,9 +205,13 @@ public sealed class RepoInspector
         string headSha = logParts[0];
         bool? anchorExistsLocally = null;
         bool? anchorExistsInRemote = null;
+        bool upstreamTracksDifferentBranch = !statusSnap.IsDetached
+            && statusSnap.HasUpstream
+            && !IsSameNameUpstream(statusSnap.Branch, statusSnap.UpstreamRef);
+        bool hasSameBranchUpstream = statusSnap.HasUpstream && !upstreamTracksDifferentBranch;
         bool hasUnpushedHeadWithoutUpstream = false;
 
-        if (!statusSnap.HasUpstream && !string.IsNullOrWhiteSpace(originUrl))
+        if (!hasSameBranchUpstream && !string.IsNullOrWhiteSpace(originUrl))
         {
             bool headExistsInRemote = await CommitExistsInAnyRemoteTrackingBranchAsync(repoPath, headSha, cancellationToken);
             hasUnpushedHeadWithoutUpstream = !headExistsInRemote;
@@ -222,9 +226,9 @@ public sealed class RepoInspector
 
             if (statusSnap.HasUpstream || originUrl is not null)
             {
-                anchorExistsInRemote = anchorIsHead && statusSnap.HasUpstream && statusSnap.AheadCount == 0
+                anchorExistsInRemote = anchorIsHead && hasSameBranchUpstream && statusSnap.AheadCount == 0
                     ? true
-                    : (anchorIsHead && !statusSnap.HasUpstream
+                    : (anchorIsHead && !hasSameBranchUpstream
                         ? !hasUnpushedHeadWithoutUpstream
                         : await CommitExistsInAnyRemoteTrackingBranchAsync(repoPath, anchorCommitSha, cancellationToken));
             }
@@ -242,10 +246,11 @@ public sealed class RepoInspector
             HeadCommitTimeUtc = DateTimeOffset.FromUnixTimeSeconds(unixSeconds),
             HeadSubject = logParts[3],
             OriginUrl = originUrl,
-            HasUpstream = statusSnap.HasUpstream,
+            HasUpstream = hasSameBranchUpstream,
             UpstreamRef = statusSnap.UpstreamRef,
-            AheadCount = statusSnap.AheadCount,
-            BehindCount = statusSnap.BehindCount,
+            UpstreamTracksDifferentBranch = upstreamTracksDifferentBranch,
+            AheadCount = hasSameBranchUpstream ? statusSnap.AheadCount : 0,
+            BehindCount = hasSameBranchUpstream ? statusSnap.BehindCount : 0,
             HasUnpushedHeadWithoutUpstream = hasUnpushedHeadWithoutUpstream,
             StagedCount = statusSnap.StagedCount,
             UnstagedCount = statusSnap.UnstagedCount,
@@ -431,6 +436,25 @@ public sealed class RepoInspector
             ["-C", repoPath, "merge-base", "--is-ancestor", commitSha.Trim(), remoteRef],
             cancellationToken: cancellationToken);
         return ancestorCheck.IsSuccess;
+    }
+
+    /// <summary>
+    /// 判定上游跟踪引用（如 <c>origin/main</c> 或 <c>origin/feat/foo</c>）指向的远端分支名是否与本地分支一致。
+    /// </summary>
+    internal static bool IsSameNameUpstream(string localBranch, string? upstreamRef)
+    {
+        if (string.IsNullOrWhiteSpace(localBranch) || string.IsNullOrWhiteSpace(upstreamRef))
+        {
+            return false;
+        }
+
+        int slashIndex = upstreamRef.IndexOf('/');
+        if (slashIndex <= 0 || slashIndex + 1 >= upstreamRef.Length)
+        {
+            return false;
+        }
+
+        return upstreamRef.AsSpan(slashIndex + 1).Equals(localBranch.AsSpan(), StringComparison.Ordinal);
     }
 
     private async Task<PorcelainV2Snapshot> InspectPorcelainV2StatusAsync(

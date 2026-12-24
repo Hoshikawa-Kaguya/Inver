@@ -1144,6 +1144,7 @@ public sealed class InverTuiHost
         {
             PushCodeRepo = _config.Sync.AssistedRepoPush == AssistedRepoPushPolicy.Auto,
             IgnoreStaleEvidence = _config.Sync.StaleEvidence == StaleEvidencePolicy.Ignore,
+            AllowBranchSwitch = _config.Sync.BranchSwitchPush == BranchSwitchPushPolicy.Auto,
         };
         PullOptions pullOptions = explicitPullOptions ?? new PullOptions
         {
@@ -1158,7 +1159,7 @@ public sealed class InverTuiHost
         {
             try
             {
-                SyncEngine engine = await CreateSyncEngineAsync();
+                (VaultRepository vault, SyncEngine engine) = await CreateVaultAndSyncEngineAsync();
                 SyncOperationResult result = mode switch
                 {
                     "pull" => await engine.PullProjectAsync(selected.Project.Id, pullOptions),
@@ -1172,8 +1173,12 @@ public sealed class InverTuiHost
                         }),
                 };
 
+                FourWayStatus effectiveStatus = result.IsSuccess
+                    ? selected
+                    : await vault.InspectFourWayStatusAsync(selected.Project, fetchRemotes: false);
+
                 EndBusy();
-                _app.Invoke(() => HandleSyncOperationResult(selected, mode, engine, result, pushOptions, pullOptions));
+                _app.Invoke(() => HandleSyncOperationResult(effectiveStatus, mode, engine, result, pushOptions, pullOptions));
             }
             catch (Exception ex) when (IsHandledOperationalException(ex))
             {
@@ -1260,8 +1265,71 @@ public sealed class InverTuiHost
             return;
         }
 
-        // 3. 代码仓已提交未推送阻断（含首次提交尚未建立上游跟踪分支）：若策略为 Ask，弹窗一键授权代码仓辅助推送（绝不自动 commit）。
+        // 2.5. 分支不一致阻断：push/sync 模式下按配置策略确认切换上下文锚点分支；pull 模式下提供仅拉取上下文选项。
         if (result.Outcome == SyncOutcome.Blocked
+            && result.Health == SyncHealth.BranchMismatch
+            && mode is "push" or "sync"
+            && !pushOptions.AllowBranchSwitch
+            && _config.Sync.BranchSwitchPush == BranchSwitchPushPolicy.Ask)
+        {
+            string anchorBranch = selected.Context.Manifest?.Anchor?.Branch ?? string.Empty;
+            int? confirm = MessageBox.Query(
+                _app,
+                _loc.GetString("tui.sync.prompt.branch_switch_title"),
+                _loc.Format(
+                    "tui.sync.prompt.branch_switch_body",
+                    selected.Project.RelPath,
+                    selected.LocalRepo.Branch,
+                    anchorBranch),
+                _loc.GetString("tui.dialog.cancel"),
+                _loc.GetString("tui.sync.prompt.branch_switch_proceed"));
+            if (confirm == 1)
+            {
+                pushOptions.AllowBranchSwitch = true;
+                TriggerSyncOperation(mode, pushOptions, pullOptions);
+                return;
+            }
+
+            TriggerRefresh(selected.Project.Id, fetchRemotes: false);
+            return;
+        }
+
+        if (result.Outcome == SyncOutcome.Blocked
+            && result.Health == SyncHealth.BranchMismatch
+            && mode == "pull"
+            && !(pullOptions.SkipCodePull && pullOptions.AllowBranchMismatch))
+        {
+            string anchorBranch = selected.Context.Manifest?.Anchor?.Branch ?? string.Empty;
+            int? confirm = MessageBox.Query(
+                _app,
+                _loc.GetString("tui.sync.prompt.pull_branch_mismatch_title"),
+                _loc.Format(
+                    "tui.sync.prompt.pull_branch_mismatch_body",
+                    selected.Project.RelPath,
+                    selected.LocalRepo.Branch,
+                    anchorBranch),
+                _loc.GetString("tui.dialog.cancel"),
+                _loc.GetString("tui.sync.prompt.pull_branch_mismatch_proceed"));
+            if (confirm == 1)
+            {
+                pullOptions.SkipCodePull = true;
+                pullOptions.AllowBranchMismatch = true;
+                TriggerSyncOperation(mode, pushOptions, pullOptions);
+                return;
+            }
+
+            TriggerRefresh(selected.Project.Id, fetchRemotes: false);
+            return;
+        }
+
+        bool isHigherPriorityHardBlock = result.Health is SyncHealth.BranchMismatch
+            or SyncHealth.RepoDiverged
+            or SyncHealth.MissingAnchor
+            or SyncHealth.AlertIntercepted;
+
+        // 3. 代码仓已提交未推送阻断（含首次提交尚未建立上游跟踪分支或上游指向异名主分支）：若策略为 Ask，弹窗一键授权代码仓辅助推送（绝不自动 commit）。
+        if (result.Outcome == SyncOutcome.Blocked
+            && !isHigherPriorityHardBlock
             && mode is "push" or "sync"
             && !pushOptions.PushCodeRepo
             && _config.Sync.AssistedRepoPush == AssistedRepoPushPolicy.Ask
@@ -1269,11 +1337,30 @@ public sealed class InverTuiHost
             && !selected.LocalRepo.IsDirty
             && (selected.LocalRepo.AheadCount > 0 || selected.LocalRepo.HasUnpushedHeadWithoutUpstream))
         {
-            int aheadDisplayCount = selected.LocalRepo.AheadCount > 0 ? selected.LocalRepo.AheadCount : 1;
+            string pushRepoBody;
+            if (selected.LocalRepo.HasUnpushedHeadWithoutUpstream)
+            {
+                pushRepoBody = selected.LocalRepo.UpstreamTracksDifferentBranch && !string.IsNullOrWhiteSpace(selected.LocalRepo.UpstreamRef)
+                    ? _loc.Format(
+                        "tui.sync.prompt.push_repo_different_upstream_body",
+                        selected.Project.RelPath,
+                        selected.LocalRepo.Branch,
+                        selected.LocalRepo.UpstreamRef)
+                    : _loc.Format(
+                        "tui.sync.prompt.push_repo_new_branch_body",
+                        selected.Project.RelPath,
+                        selected.LocalRepo.Branch);
+            }
+            else
+            {
+                int aheadDisplayCount = selected.LocalRepo.AheadCount > 0 ? selected.LocalRepo.AheadCount : 1;
+                pushRepoBody = _loc.Format("tui.sync.prompt.push_repo_body", selected.Project.RelPath, aheadDisplayCount);
+            }
+
             int? confirm = MessageBox.Query(
                 _app,
                 _loc.GetString("tui.sync.prompt.push_repo_title"),
-                _loc.Format("tui.sync.prompt.push_repo_body", selected.Project.RelPath, aheadDisplayCount),
+                pushRepoBody,
                 _loc.GetString("tui.dialog.cancel"),
                 _loc.GetString("tui.sync.prompt.push_repo_proceed"));
             if (confirm == 1)
@@ -1289,6 +1376,7 @@ public sealed class InverTuiHost
 
         // 4. 脏工作区阻断：若策略为 Ask，提供二次确认放行（零提交初态已豁免）。
         if (result.Outcome == SyncOutcome.Blocked
+            && !isHigherPriorityHardBlock
             && mode is "push" or "sync"
             && !pushOptions.AllowDirty
             && _config.Sync.DirtyWorktreePush == DirtyWorktreePushPolicy.Ask
@@ -1314,6 +1402,7 @@ public sealed class InverTuiHost
 
         // 5. 过期活跃证据阻断：若策略为 Ask，提供「一键降级至 scratch/」「本次临时忽略」「取消」。
         if (result.Outcome == SyncOutcome.Blocked
+            && !isHigherPriorityHardBlock
             && mode is "push" or "sync"
             && !pushOptions.IgnoreStaleEvidence
             && _config.Sync.StaleEvidence == StaleEvidencePolicy.Ask
@@ -1466,6 +1555,7 @@ public sealed class InverTuiHost
         {
             PushCodeRepo = _config.Sync.AssistedRepoPush == AssistedRepoPushPolicy.Auto,
             IgnoreStaleEvidence = _config.Sync.StaleEvidence == StaleEvidencePolicy.Ignore,
+            AllowBranchSwitch = _config.Sync.BranchSwitchPush == BranchSwitchPushPolicy.Auto,
         };
         PullOptions pullOptions = new()
         {
@@ -2501,11 +2591,18 @@ public sealed class InverTuiHost
 
     private async Task<SyncEngine> CreateSyncEngineAsync()
     {
+        (_, SyncEngine engine) = await CreateVaultAndSyncEngineAsync();
+        return engine;
+    }
+
+    private async Task<(VaultRepository Vault, SyncEngine Engine)> CreateVaultAndSyncEngineAsync()
+    {
         VaultRepository vault = new(_config, _git, _repoInspector, _loc);
         await vault.InitializeVaultAsync();
         CrossPlatformKeyStore keyStore = new(_config.VaultPath, localization: _loc);
         ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, _loc);
-        return new SyncEngine(_config, _git, vault, _repoInspector, new SecretLeakScanner(), secretHook, _loc);
+        SyncEngine engine = new(_config, _git, vault, _repoInspector, new SecretLeakScanner(), secretHook, _loc);
+        return (vault, engine);
     }
 
     private bool TryBeginBusy() => Interlocked.CompareExchange(ref _isBusy, 1, 0) == 0;

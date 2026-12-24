@@ -25,6 +25,11 @@ public sealed class PushOptions
     public bool IgnoreStaleEvidence { get; set; }
 
     /// <summary>
+    /// 当本机代码分支与上下文锚点分支不一致时，是否经开发者明确确认将锚点切换至当前分支并继续推送。
+    /// </summary>
+    public bool AllowBranchSwitch { get; set; }
+
+    /// <summary>
     /// 可选的自定义上下文提交说明。
     /// </summary>
     public string? CommitMessage { get; set; }
@@ -39,6 +44,11 @@ public sealed class PullOptions
     /// 是否跳过代码仓库的 <c>git pull --ff-only</c>，仅同步工程上下文。
     /// </summary>
     public bool SkipCodePull { get; set; }
+
+    /// <summary>
+    /// 当跳过代码仓库拉取（<see cref="SkipCodePull"/> 为 <c>true</c>）且本机分支与锚点分支不一致时，是否允许继续拉取工程上下文。
+    /// </summary>
+    public bool AllowBranchMismatch { get; set; }
 
     /// <summary>
     /// 若本次拉取触发本机目录迁移并在中止回滚时遇到原位同名新文件，用于决定覆盖或跳过的交互回调。

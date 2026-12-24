@@ -119,6 +119,11 @@ public sealed class SyncPolicyConfig
     public StaleEvidencePolicy StaleEvidence { get; set; } = StaleEvidencePolicy.Ask;
 
     /// <summary>
+    /// 本机代码分支与上下文锚点分支不一致时的推送切换策略。
+    /// </summary>
+    public BranchSwitchPushPolicy BranchSwitchPush { get; set; } = BranchSwitchPushPolicy.Ask;
+
+    /// <summary>
     /// 拉取工程上下文时是否默认协同执行代码仓库 <c>git pull --ff-only</c>。
     /// </summary>
     public bool AutoPullCode { get; set; } = true;
@@ -183,6 +188,27 @@ public enum StaleEvidencePolicy
 
     /// <summary>
     /// 严格阻断，要求先手动清理或降级过期证据。
+    /// </summary>
+    Off,
+}
+
+/// <summary>
+/// 本机代码分支与上下文锚点分支不一致时的推送切换策略。
+/// </summary>
+public enum BranchSwitchPushPolicy
+{
+    /// <summary>
+    /// 在 TUI 中弹窗请求开发者单次确认是否将上下文锚点切换至当前分支；CLI 需显式传参确认。
+    /// </summary>
+    Ask,
+
+    /// <summary>
+    /// 推送时自动允许将上下文锚点切换至当前分支（仍受未推代码、脏工作区、远端上下文领先与防泄漏护栏约束）。
+    /// </summary>
+    Auto,
+
+    /// <summary>
+    /// 严格阻断，不在 TUI 中提供分支切换确认。
     /// </summary>
     Off,
 }

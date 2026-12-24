@@ -139,6 +139,11 @@ public sealed class RepoGitState
     public string? UpstreamRef { get; set; }
 
     /// <summary>
+    /// 指示当前分支配置的上游跟踪分支指向异名远端分支（例如新分支跟踪 <c>origin/main</c>），不应视为当前分支自身的同名上游。
+    /// </summary>
+    public bool UpstreamTracksDifferentBranch { get; set; }
+
+    /// <summary>
     /// 本机代码领先上游跟踪分支的提交数（尚未 push）。
     /// </summary>
     public int AheadCount { get; set; }

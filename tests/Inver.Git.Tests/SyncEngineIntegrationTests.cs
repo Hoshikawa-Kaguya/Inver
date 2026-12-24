@@ -404,6 +404,163 @@ public sealed class SyncEngineIntegrationTests : IDisposable
         Assert.Equal("sankaku-creds", blockedAfterReenable.LeakFindings[0].SourceSecretName);
     }
 
+    [Fact]
+    public async Task BranchSwitchPush_AllowsControlledAnchorUpdate_And_SafelyPublishesBranchTrackingMain()
+    {
+        (VaultRepository vaultA, SyncEngine engineA, string repoA, string wtA,
+         VaultRepository vaultB, SyncEngine engineB, string repoB,
+         ManagedProjectEntry project, _, _) =
+            await CreateTwoDeviceSetupAsync("branch-switch");
+
+        // 1. 在设备 B 先切到新分支并显式跟踪 origin/main（模拟上游是主分支的场景），且主分支同时前进 1 个提交。
+        (await _git.RunAsync(["-C", repoB, "checkout", "-b", "feat/work", "--track", "origin/main"]))
+            .EnsureSuccess("基于 origin/main 创建跟踪分支");
+        await CommitAndPushCodeAsync(repoA, "main-only.txt", "main update\n", "chore: advance main");
+        await CommitCodeOnlyAsync(repoB, "feat.txt", "work in progress\n", "feat: branch commit");
+
+        // 先让设备 B 检出上下文工作树并完成同步基线。
+        SyncOperationResult pullBlocked = await engineB.PullProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Blocked, pullBlocked.Outcome);
+        Assert.Equal(SyncHealth.BranchMismatch, pullBlocked.Health);
+
+        // 仅拉取上下文（--skip-code --allow-branch-switch）：不动代码分支，成功挂载/拉取工作树。
+        SyncOperationResult contextOnlyPull = await engineB.PullProjectAsync(project.Id, new PullOptions
+        {
+            SkipCodePull = true,
+            AllowBranchMismatch = true,
+        });
+        Assert.True(contextOnlyPull.IsSuccess);
+        Assert.Equal(SyncHealth.BranchMismatch, contextOnlyPull.Health);
+
+        // 探测状态：异名上游不应误判为 RepoDiverged，且记录 UpstreamTracksDifferentBranch=true。
+        FourWayStatus statusB = await vaultB.InspectFourWayStatusAsync(project, fetchRemotes: true);
+        Assert.Equal(SyncHealth.BranchMismatch, statusB.Health);
+        Assert.True(statusB.LocalRepo.UpstreamTracksDifferentBranch);
+        Assert.False(statusB.LocalRepo.HasUpstream);
+        Assert.Equal("origin/main", statusB.LocalRepo.UpstreamRef);
+        Assert.True(statusB.LocalRepo.HasUnpushedHeadWithoutUpstream);
+
+        string wtB = vaultB.Paths.GetProjectWorktreePath(project.Id);
+        await File.WriteAllTextAsync(Path.Combine(wtB, ContextSpaceLayout.NOTES_DIR_NAME, "branch-note.md"), "# feat/work 进展\n", Utf8NoBom);
+
+        // 2. 默认推送被 BranchMismatch 阻断。
+        SyncOperationResult blockedDefault = await engineB.PushProjectAsync(project.Id);
+        Assert.Equal(SyncOutcome.Blocked, blockedDefault.Outcome);
+        Assert.Equal(SyncHealth.BranchMismatch, blockedDefault.Health);
+        Assert.Contains("--allow-branch-switch", blockedDefault.NextStepHint ?? string.Empty, StringComparison.Ordinal);
+
+        // 3. 仅放行分支切换、未授权推代码：必须停在未推代码护栏，且明确指出原上游为 origin/main。
+        SyncOperationResult blockedUnpushed = await engineB.PushProjectAsync(project.Id, new PushOptions
+        {
+            AllowBranchSwitch = true,
+        });
+        Assert.Equal(SyncOutcome.Blocked, blockedUnpushed.Outcome);
+        Assert.Equal(SyncHealth.NeedPush, blockedUnpushed.Health);
+        Assert.Contains("origin/main", blockedUnpushed.Message, StringComparison.Ordinal);
+
+        // 记录远端 origin/main 推送前 SHA，确保代推绝不会污染主分支。
+        string mainShaBefore = (await _git.RunAsync(["-C", repoB, "rev-parse", "refs/remotes/origin/main"]))
+            .StandardOutput.Trim();
+
+        // 4. 授权切换锚点 + 代推代码：应执行 git push -u origin feat/work，更新锚点至 feat/work 并对齐。
+        SyncOperationResult pushedB = await engineB.PushProjectAsync(project.Id, new PushOptions
+        {
+            AllowBranchSwitch = true,
+            PushCodeRepo = true,
+        });
+        Assert.Equal(SyncOutcome.Pushed, pushedB.Outcome);
+        Assert.Equal(SyncHealth.Aligned, pushedB.Health);
+
+        string mainShaAfter = (await _git.RunAsync(["-C", repoB, "rev-parse", "refs/remotes/origin/main"]))
+            .StandardOutput.Trim();
+        Assert.Equal(mainShaBefore, mainShaAfter);
+
+        FourWayStatus alignedB = await vaultB.InspectFourWayStatusAsync(project, fetchRemotes: true);
+        Assert.Equal(SyncHealth.Aligned, alignedB.Health);
+        Assert.Equal("feat/work", alignedB.Context.Manifest?.Anchor?.Branch);
+        Assert.True(alignedB.LocalRepo.HasUpstream);
+        Assert.Equal("origin/feat/work", alignedB.LocalRepo.UpstreamRef);
+        Assert.False(alignedB.LocalRepo.UpstreamTracksDifferentBranch);
+
+        // 5. 验证 SyncProjectAsync 在远端上下文领先 + 分支不一致时：先无冲突合并上下文再切锚点并推送。
+        await File.WriteAllTextAsync(Path.Combine(wtB, ContextSpaceLayout.NOTES_DIR_NAME, "from-b.md"), "# B 更新\n", Utf8NoBom);
+        Assert.Equal(SyncOutcome.Pushed, (await engineB.PushProjectAsync(project.Id)).Outcome);
+
+        // 设备 A 留在 main 并写入另一份独立笔记，执行 Sync(AllowBranchSwitch: true) 应自动先合并 B 的笔记再把锚点切回 main。
+        await File.WriteAllTextAsync(Path.Combine(wtA, ContextSpaceLayout.NOTES_DIR_NAME, "from-a.md"), "# A 更新\n", Utf8NoBom);
+        SyncOperationResult syncedA = await engineA.SyncProjectAsync(project.Id, new SyncOptions
+        {
+            Push = new PushOptions
+            {
+                AllowBranchSwitch = true,
+            },
+        });
+        Assert.Equal(SyncOutcome.Merged, syncedA.Outcome);
+        Assert.Equal(SyncHealth.Aligned, syncedA.Health);
+        Assert.True(File.Exists(Path.Combine(wtA, ContextSpaceLayout.NOTES_DIR_NAME, "from-b.md")));
+
+        FourWayStatus alignedA = await vaultA.InspectFourWayStatusAsync(project, fetchRemotes: true);
+        Assert.Equal(SyncHealth.Aligned, alignedA.Health);
+        Assert.Equal("main", alignedA.Context.Manifest?.Anchor?.Branch);
+    }
+
+    [Fact]
+    public async Task BranchSwitchPush_StillBlocksRealSameBranchDivergence_And_DirtyWorktree()
+    {
+        (_, SyncEngine engineA, string repoA, _,
+         _, SyncEngine engineB, string repoB,
+         ManagedProjectEntry project, _, _) =
+            await CreateTwoDeviceSetupAsync("branch-switch-guards");
+
+        // 两台设备都基于同一新分支 feat/shared 建立同名上游并制造真实分叉（+1 / -1）。
+        (await _git.RunAsync(["-C", repoA, "checkout", "-b", "feat/shared"])).EnsureSuccess("A 创建 feat/shared");
+        await CommitCodeOnlyAsync(repoA, "shared-base.txt", "base\n", "feat: base");
+        (await _git.RunAsync(["-C", repoA, "push", "-u", "origin", "feat/shared"])).EnsureSuccess("A 推送 feat/shared");
+
+        (await _git.RunAsync(["-C", repoB, "fetch", "origin"])).EnsureSuccess("B 拉取远端");
+        (await _git.RunAsync(["-C", repoB, "checkout", "-b", "feat/shared", "--track", "origin/feat/shared"]))
+            .EnsureSuccess("B 检出同名跟踪分支");
+
+        // A 推送 1 个新提交，B 本地也提交 1 个独立提交，此时锚点仍在 main。
+        await CommitAndPushCodeAsync(repoA, "shared-a.txt", "from a\n", "feat: a");
+        await CommitCodeOnlyAsync(repoB, "shared-b.txt", "from b\n", "feat: b");
+
+        // 先仅拉取上下文让 B 挂载工作树（锚点仍在 main）。
+        Assert.True((await engineB.PullProjectAsync(project.Id, new PullOptions
+        {
+            SkipCodePull = true,
+            AllowBranchMismatch = true,
+        })).IsSuccess);
+
+        // 即使允许切换锚点分支，也绝不能绕过真实同分支代码分叉（RepoDiverged）。
+        SyncOperationResult divergedBlocked = await engineB.PushProjectAsync(project.Id, new PushOptions
+        {
+            AllowBranchSwitch = true,
+            PushCodeRepo = true,
+        });
+        Assert.Equal(SyncOutcome.Blocked, divergedBlocked.Outcome);
+        Assert.Equal(SyncHealth.RepoDiverged, divergedBlocked.Health);
+
+        // 切到干净新分支后制造未提交改动：放行分支切换后仍须命中脏工作区护栏。
+        (await _git.RunAsync(["-C", repoB, "checkout", "-b", "feat/dirty", "origin/main"])).EnsureSuccess("切到干净新分支");
+        await File.WriteAllTextAsync(Path.Combine(repoB, "dirty.txt"), "uncommitted\n", Utf8NoBom);
+
+        SyncOperationResult dirtyBlocked = await engineB.PushProjectAsync(project.Id, new PushOptions
+        {
+            AllowBranchSwitch = true,
+        });
+        Assert.Equal(SyncOutcome.Blocked, dirtyBlocked.Outcome);
+        Assert.Equal(SyncHealth.NeedPush, dirtyBlocked.Health);
+
+        SyncOperationResult dirtyAllowed = await engineB.PushProjectAsync(project.Id, new PushOptions
+        {
+            AllowBranchSwitch = true,
+            AllowDirty = true,
+        });
+        Assert.Equal(SyncOutcome.Pushed, dirtyAllowed.Outcome);
+        Assert.Equal(SyncHealth.Aligned, dirtyAllowed.Health);
+    }
+
     public void Dispose()
     {
         ForceDeleteDirectory(_sandboxDir);

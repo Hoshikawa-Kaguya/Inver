@@ -432,6 +432,7 @@ public static class ConfigCenterDialog
             AssistedRepoPush = source.Sync.AssistedRepoPush,
             DirtyWorktreePush = source.Sync.DirtyWorktreePush,
             StaleEvidence = source.Sync.StaleEvidence,
+            BranchSwitchPush = source.Sync.BranchSwitchPush,
             AutoPullCode = source.Sync.AutoPullCode,
             AutoSyncMetaOnStartup = source.Sync.AutoSyncMetaOnStartup,
         },

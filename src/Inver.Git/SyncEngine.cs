@@ -93,12 +93,25 @@ public sealed class SyncEngine
             return Blocked(project, status.Health, status.Summary, status.RecommendedAction);
         }
 
+        if (status.Health == SyncHealth.BranchMismatch)
+        {
+            SyncOperationResult? branchBlocker = ValidateBranchSwitchForPush(project, status, effectiveOptions);
+            if (branchBlocker is not null)
+            {
+                return branchBlocker;
+            }
+        }
+
+        SyncHealth nonBranchBlockedHealth = status.Health == SyncHealth.BranchMismatch
+            ? SyncHealth.NeedPush
+            : status.Health;
+
         // 零提交初态下尚无提交历史，豁免常规脏工作区阻断，仅同步上下文文档（不同步未提交代码）。
         if (!status.LocalRepo.IsUnborn && status.LocalRepo.IsDirty && !effectiveOptions.AllowDirty)
         {
             return Blocked(
                 project,
-                status.Health,
+                nonBranchBlockedHealth,
                 _loc.GetString("sync.dirty_blocked"),
                 _loc.GetString("sync.dirty_hint"));
         }
@@ -142,7 +155,7 @@ public sealed class SyncEngine
         // 先执行过期证据与防泄漏校验，确保被拦时绝不提前修改或污染磁盘上的 manifest.json。
         SyncOperationResult? contentGuardBlocker = await ValidatePushContentGuardsAsync(
             project,
-            status.Health,
+            nonBranchBlockedHealth,
             worktreePath,
             localManifest,
             effectiveOptions,
@@ -309,6 +322,18 @@ public sealed class SyncEngine
             return Blocked(project, status.Health, status.Summary, status.RecommendedAction);
         }
 
+        if (status.Health == SyncHealth.BranchMismatch)
+        {
+            if (!effectiveOptions.SkipCodePull || !effectiveOptions.AllowBranchMismatch)
+            {
+                string anchorBranch = status.Context.Manifest?.Anchor?.Branch ?? string.Empty;
+                string hint = effectiveOptions.SkipCodePull
+                    ? _loc.Format("sync.pull_branch_mismatch_skip_code_hint", anchorBranch)
+                    : _loc.Format("sync.pull_branch_mismatch_hint", anchorBranch);
+                return Blocked(project, SyncHealth.BranchMismatch, status.Summary, hint);
+            }
+        }
+
         if (status.Health == SyncHealth.ContextConflict)
         {
             IReadOnlyList<ContextConflictFile> existingConflicts = await ReadConflictFilesDirectAsync(
@@ -372,7 +397,7 @@ public sealed class SyncEngine
         {
             Project = project,
             Outcome = contextStep.Merged ? SyncOutcome.Merged : SyncOutcome.Pulled,
-            Health = SyncHealth.Aligned,
+            Health = status.Health == SyncHealth.BranchMismatch ? SyncHealth.BranchMismatch : SyncHealth.Aligned,
             Message = pullMessage,
             SecretHookResult = secretHookResult,
             RelocationMoveResult = relocationMoveResult,
@@ -412,6 +437,7 @@ public sealed class SyncEngine
             SyncHealth.NeedPull => await PullProjectCoreAsync(project.Id, effectiveOptions.Pull, fetchRemotes: false, cancellationToken),
             SyncHealth.NeedPush or SyncHealth.AlertIntercepted => await PushProjectCoreAsync(project.Id, effectiveOptions.Push, fetchRemotes: false, cancellationToken),
             SyncHealth.BothChanged => await SyncBothChangedAsync(project, effectiveOptions, cancellationToken),
+            SyncHealth.BranchMismatch => await SyncBranchMismatchAsync(project, status, effectiveOptions, cancellationToken),
             _ => Blocked(project, status.Health, status.Summary, status.RecommendedAction),
         };
     }
@@ -963,6 +989,108 @@ public sealed class SyncEngine
             : pushResult;
     }
 
+    private async Task<SyncOperationResult> SyncBranchMismatchAsync(
+        ManagedProjectEntry project,
+        FourWayStatus status,
+        SyncOptions options,
+        CancellationToken cancellationToken)
+    {
+        if (!options.Push.AllowBranchSwitch)
+        {
+            if (options.Pull.SkipCodePull && options.Pull.AllowBranchMismatch)
+            {
+                return await PullProjectCoreAsync(project.Id, options.Pull, fetchRemotes: false, cancellationToken);
+            }
+
+            string anchorBranch = status.Context.Manifest?.Anchor?.Branch ?? string.Empty;
+            return Blocked(
+                project,
+                SyncHealth.BranchMismatch,
+                status.Summary,
+                _loc.Format("sync.branch_switch_hint", anchorBranch, status.LocalRepo.Branch));
+        }
+
+        SyncOperationResult? branchBlocker = ValidateBranchSwitchForPush(project, status, options.Push);
+        if (branchBlocker is not null)
+        {
+            return branchBlocker;
+        }
+
+        bool needContextPull = (!status.Context.WorktreeExists && status.Context.RemoteBranchExists)
+            || (!_vault.IsLocalOnlyMode && status.Context.BehindCount > 0);
+        if (!needContextPull)
+        {
+            return await PushProjectCoreAsync(project.Id, options.Push, fetchRemotes: false, cancellationToken);
+        }
+
+        // 远端上下文领先时，先仅同步/合并工程上下文而不触碰不同分支的代码仓，再推送并将锚点切换至当前分支。
+        PullOptions contextOnlyPull = new()
+        {
+            SkipCodePull = true,
+            AllowBranchMismatch = true,
+            ResolveRelocationRollbackConflictAsync = options.Pull.ResolveRelocationRollbackConflictAsync,
+        };
+        SyncOperationResult pullResult = await PullProjectCoreAsync(
+            project.Id,
+            contextOnlyPull,
+            fetchRemotes: false,
+            cancellationToken);
+        if (!pullResult.IsSuccess)
+        {
+            return pullResult;
+        }
+
+        SyncOperationResult pushResult = await PushProjectCoreAsync(
+            project.Id,
+            options.Push,
+            fetchRemotes: false,
+            cancellationToken);
+        if (pushResult.IsSuccess && pullResult.Outcome == SyncOutcome.Merged)
+        {
+            return new SyncOperationResult
+            {
+                Project = project,
+                Outcome = SyncOutcome.Merged,
+                Health = SyncHealth.Aligned,
+                Message = _loc.GetString("sync.merged_and_pushed"),
+                SecretHookResult = pullResult.SecretHookResult,
+            };
+        }
+
+        return pushResult;
+    }
+
+    private SyncOperationResult? ValidateBranchSwitchForPush(
+        ManagedProjectEntry project,
+        FourWayStatus status,
+        PushOptions options)
+    {
+        if (!options.AllowBranchSwitch)
+        {
+            string anchorBranch = status.Context.Manifest?.Anchor?.Branch ?? string.Empty;
+            return Blocked(
+                project,
+                SyncHealth.BranchMismatch,
+                status.Summary,
+                _loc.Format("sync.branch_switch_hint", anchorBranch, status.LocalRepo.Branch));
+        }
+
+        // BranchMismatch 优先级高于 RepoDiverged，放行分支切换后仍须校验当前分支自身是否与同名上游分叉。
+        if (!status.LocalRepo.IsUnborn
+            && status.LocalRepo.HasUpstream
+            && status.LocalRepo.AheadCount > 0
+            && status.LocalRepo.BehindCount > 0)
+        {
+            return Blocked(
+                project,
+                SyncHealth.RepoDiverged,
+                _loc.Format("status.repo_diverged.summary", status.LocalRepo.AheadCount, status.LocalRepo.BehindCount),
+                _loc.GetString("status.repo_diverged.action"));
+        }
+
+        return null;
+    }
+
     private async Task<(SyncOperationResult? Blocker, FourWayStatus UpdatedStatus)> TryEnsureCodeRepoPushedAsync(
         ManagedProjectEntry project,
         FourWayStatus status,
@@ -983,21 +1111,32 @@ public sealed class SyncEngine
 
         if (!options.PushCodeRepo)
         {
-            return hasUnpushedWithoutUpstream
-                ? (
-                    Blocked(
-                        project,
-                        SyncHealth.NeedPush,
-                        _loc.GetString("sync.unpushed_no_upstream_blocked"),
-                        _loc.Format("sync.unpushed_no_upstream_hint", status.LocalRepo.Branch)),
-                    status)
-                : (
-                    Blocked(
-                        project,
-                        SyncHealth.NeedPush,
-                        _loc.Format("sync.unpushed_blocked", status.LocalRepo.AheadCount),
-                        _loc.GetString("sync.unpushed_hint")),
-                    status);
+            if (hasUnpushedWithoutUpstream)
+            {
+                return status.LocalRepo.UpstreamTracksDifferentBranch && !string.IsNullOrWhiteSpace(status.LocalRepo.UpstreamRef)
+                    ? (
+                        Blocked(
+                            project,
+                            SyncHealth.NeedPush,
+                            _loc.Format("sync.unpushed_different_upstream_blocked", status.LocalRepo.Branch, status.LocalRepo.UpstreamRef),
+                            _loc.Format("sync.unpushed_different_upstream_hint", status.LocalRepo.Branch)),
+                        status)
+                    : (
+                        Blocked(
+                            project,
+                            SyncHealth.NeedPush,
+                            _loc.GetString("sync.unpushed_no_upstream_blocked"),
+                            _loc.Format("sync.unpushed_no_upstream_hint", status.LocalRepo.Branch)),
+                        status);
+            }
+
+            return (
+                Blocked(
+                    project,
+                    SyncHealth.NeedPush,
+                    _loc.Format("sync.unpushed_blocked", status.LocalRepo.AheadCount),
+                    _loc.GetString("sync.unpushed_hint")),
+                status);
         }
 
         if (status.LocalRepo.IsDirty)
@@ -1435,7 +1574,6 @@ public sealed class SyncEngine
         or SyncHealth.PendingInit
         or SyncHealth.ContextConflict
         or SyncHealth.RepoDiverged
-        or SyncHealth.BranchMismatch
         or SyncHealth.MissingAnchor;
 
     private static bool IsPullBlockedHealth(SyncHealth health) => health is
@@ -1445,7 +1583,6 @@ public sealed class SyncEngine
         or SyncHealth.PendingInit
         or SyncHealth.AlertIntercepted
         or SyncHealth.MissingAnchor
-        or SyncHealth.BranchMismatch
         or SyncHealth.DirtyConflict
         or SyncHealth.RepoDiverged;
 

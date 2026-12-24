@@ -496,6 +496,81 @@ public sealed class EndToEndCliWorkflowTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task CliBranchSwitch_PushPullSyncAndConfigAuto_WorkEndToEnd()
+    {
+        string devRoot = Path.Combine(_sandboxDir, "dev-branch-cli");
+        string repoPath = Path.Combine(devRoot, "Projects", "BranchApp");
+        string remoteRepoBare = Path.Combine(_sandboxDir, "remote-branch-repo.git");
+        string remoteVaultBare = Path.Combine(_sandboxDir, "remote-branch-vault.git");
+        string vaultPath = Path.Combine(_sandboxDir, "vault-branch-cli");
+        string configPath = Path.Combine(_sandboxDir, "config-branch-cli.json");
+
+        await InitBareRepoAsync(remoteRepoBare);
+        await InitBareRepoAsync(remoteVaultBare);
+        await CreatePushedRepoAsync(repoPath, remoteRepoBare);
+
+        string? prevConfigEnv = Environment.GetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR);
+        Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, configPath);
+
+        try
+        {
+            CliDispatcher cli = new(new LocalizationService(LocalizationService.EN_US));
+            Assert.Equal(0, await cli.ExecuteAsync(
+            [
+                "--lang", "en-US", "setup",
+                "--dev-root", devRoot,
+                "--vault-path", vaultPath,
+                "--remote", remoteVaultBare,
+                "--device-name", "Branch-Host",
+                "--lang", "en-US",
+            ]));
+            Assert.Equal(0, await cli.ExecuteAsync(["project", "add", "Projects/BranchApp"]));
+            Assert.Equal(0, await cli.ExecuteAsync(["project", "blank", "Projects/BranchApp"]));
+
+            // 切到跟踪 origin/main 的新分支并提交修改。
+            (await _git.RunAsync(["-C", repoPath, "checkout", "-b", "feat/cli-branch", "--track", "origin/main"]))
+                .EnsureSuccess("切换新分支");
+            await File.WriteAllTextAsync(Path.Combine(repoPath, "feature.txt"), "cli feature\n", Utf8NoBom);
+            (await _git.RunAsync(["-C", repoPath, "add", "feature.txt"])).EnsureSuccess("暂存");
+            (await _git.RunAsync([
+                "-C", repoPath,
+                "-c", "user.name=E2E",
+                "-c", "user.email=e2e@local",
+                "commit", "-m", "feat: cli branch work",
+            ])).EnsureSuccess("提交");
+
+            // 默认 push 阻断（返回非 0）。
+            Assert.NotEqual(0, await cli.ExecuteAsync(["push", "Projects/BranchApp"]));
+
+            // 显式 --allow-branch-switch --push-repo 推送新分支并更新锚点至 feat/cli-branch。
+            Assert.Equal(0, await cli.ExecuteAsync(["push", "Projects/BranchApp", "--allow-branch-switch", "--push-repo"]));
+
+            (int statusCode, string statusOut) = await CaptureStdoutAsync(() =>
+                cli.ExecuteAsync(["--lang", "en-US", "status", "Projects/BranchApp", "--json"]));
+            Assert.Equal(0, statusCode);
+            JsonArray arr = JsonNode.Parse(statusOut)!.AsArray();
+            Assert.Equal("aligned", arr[0]!["health"]!.GetValue<string>());
+            Assert.Equal("feat/cli-branch", arr[0]!["context"]!["manifest"]!["anchor"]!["branch"]!.GetValue<string>());
+
+            // 开启 sync.branchSwitchPush=auto 后，切回 main 可直接 `inver sync` 自动切回锚点。
+            Assert.Equal(0, await cli.ExecuteAsync(["config", "set", "sync.branchSwitchPush", "auto"]));
+            (await _git.RunAsync(["-C", repoPath, "checkout", "main"])).EnsureSuccess("切回 main");
+            Assert.Equal(0, await cli.ExecuteAsync(["sync", "Projects/BranchApp"]));
+
+            (int backCode, string backOut) = await CaptureStdoutAsync(() =>
+                cli.ExecuteAsync(["--lang", "en-US", "status", "Projects/BranchApp", "--json"]));
+            Assert.Equal(0, backCode);
+            JsonArray backArr = JsonNode.Parse(backOut)!.AsArray();
+            Assert.Equal("aligned", backArr[0]!["health"]!.GetValue<string>());
+            Assert.Equal("main", backArr[0]!["context"]!["manifest"]!["anchor"]!["branch"]!.GetValue<string>());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, prevConfigEnv);
+        }
+    }
+
     private static async Task<(int ExitCode, string Stdout)> CaptureStdoutAsync(Func<Task<int>> action)
     {
         TextWriter originalOut = Console.Out;

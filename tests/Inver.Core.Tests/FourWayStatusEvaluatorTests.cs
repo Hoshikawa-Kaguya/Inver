@@ -108,6 +108,21 @@ public sealed class FourWayStatusEvaluatorTests
         Assert.Equal(
             SyncHealth.NeedPull,
             EvaluateCase(modifyContext: c => c.BehindCount = 2).Health);
+
+        // 上游跟踪分支指向异名主分支且存在未推送提交时，摘要应清晰提示原上游与目标分支。
+        FourWayStatus differentUpstream = EvaluateCase(
+            modifyRepo: r =>
+            {
+                r.Branch = "feat/topic";
+                r.HasUpstream = false;
+                r.UpstreamRef = "origin/main";
+                r.UpstreamTracksDifferentBranch = true;
+                r.HasUnpushedHeadWithoutUpstream = true;
+            },
+            modifyContext: c => c.Manifest!.Anchor!.Branch = "feat/topic"); // SAFE: EvaluateCase 必构造 Manifest 与 Anchor。
+        Assert.Equal(SyncHealth.NeedPush, differentUpstream.Health);
+        Assert.Contains("origin/main", differentUpstream.Summary, StringComparison.Ordinal);
+        Assert.Contains("feat/topic", differentUpstream.Summary, StringComparison.Ordinal);
     }
 
     private static FourWayStatus EvaluateCase(

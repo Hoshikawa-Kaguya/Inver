@@ -312,13 +312,14 @@ inver status [project] [--fetch] [--json]
 拉取基准远端工程上下文与代码远端提交，并在本机已解锁主密钥时自动将跨设备加密凭据解密到本机受限目录；若其他设备已通过 `inver project move` 调整工程路径且本机存在旧目录，显式拉取时会安全搬迁本机目录至新路径（本机未克隆的工程在批量拉取中仅保留新路径显示并静默跳过，绝不主动克隆）。若远端工程已产生首次代码提交而本机仍为干净的零提交空仓，拉取时自动安全对齐并跟踪远端分支。
 
 ```text
-inver pull [project] [--skip-code] [--on-rollback-conflict skip|overwrite]
+inver pull [project] [--skip-code] [--allow-branch-switch] [--on-rollback-conflict skip|overwrite]
 ```
 
 | 选项 | 默认值 | 说明 |
 |---|---|---|
 | `[project]` | 省略表示批量拉取 | 省略时涵盖 `enabledProjects` 白名单内的全部已初始化或待迁移未归档工程，本机未克隆工程自动跳过且不返回非零退出码。 |
 | `--skip-code` | 关闭 | 仅拉取基准远端的工程上下文分支，跳过代码仓库的 `git pull --ff-only` 或零提交首次对齐。 |
+| `--allow-branch-switch` | 关闭 | 与 `--skip-code` 配合使用，当本机分支与上下文锚点分支不同时允许仅拉取并合并工程上下文（绝不修改或切换代码分支）。 |
 | `--on-rollback-conflict` | 交互提示（非交互默认 `skip`） | 目录迁移中止回滚遇原位同名新文件时的处理策略（`skip` / `overwrite`）。 |
 
 ### 5.3 `inver push`
@@ -326,10 +327,10 @@ inver pull [project] [--skip-code] [--on-rollback-conflict skip|overwrite]
 依次执行前置健康校验、过期活跃证据检查与明文密钥防泄漏扫描，然后刷新代码锚点、提交并推送工程上下文至基准远端（纯本地模式下为创建本地版本提交）。当源设备补推完漏推代码并满足安全条件时，自动消除指向本机的未决同步告警。
 
 - **零提交新建工程**：已 `git init` 但尚无提交的工程默认豁免脏工作区阻断，仅同步工程上下文（不同步未提交代码文件），并在锚点中记录 `isUnborn: true`。
-- **首次提交漏推防护**：远端同步模式下，新仓做出首次提交且已配置 `origin` 但尚未建立上游跟踪分支时，自动纳入未推代码护栏；授权 `--push-repo` 或 TUI 辅助推送时自动执行 `git push -u origin <branch>`。
+- **首次提交与新分支漏推防护**：远端同步模式下，新仓做出首次提交或新分支尚未建立同名上游（含上游仍指向异名主分支如 `origin/main`）且存在未推送提交时，自动纳入未推代码护栏；授权 `--push-repo` 或 TUI 辅助推送时自动执行 `git push -u origin <branch>`，不会误推至主分支。
 
 ```text
-inver push [project] [-m|--message <msg>] [--allow-dirty] [--push-repo] [--ignore-stale-evidence]
+inver push [project] [-m|--message <msg>] [--allow-dirty] [--push-repo] [--ignore-stale-evidence] [--allow-branch-switch]
 ```
 
 | 选项 | 默认值 | 说明 |
@@ -337,15 +338,16 @@ inver push [project] [-m|--message <msg>] [--allow-dirty] [--push-repo] [--ignor
 | `[project]` | 省略表示批量推送 | 可选目标受管工程。 |
 | `-m <msg>` / `--message <msg>` | 自动生成 | 自定义工程上下文提交说明。 |
 | `--allow-dirty` | 关闭 | 允许在代码仓库存在未提交改动时继续推送上下文（不将未提交改动记作有效锚点）。 |
-| `--push-repo` | 关闭 | 若本地代码仓库领先代码远端或首次提交尚未建立上游跟踪分支，推送上下文前先代执行代码推送（`git push` / `git push -u origin <branch>`）。 |
+| `--push-repo` | 关闭 | 若本地代码仓库领先代码远端或当前分支尚未建立同名上游跟踪分支，推送上下文前先代执行代码推送（`git push` / `git push -u origin <branch>`）。 |
 | `--ignore-stale-evidence` | 关闭 | 忽略已完结阶段遗留的过期活跃证据提醒并继续推送。 |
+| `--allow-branch-switch` | 跟随 `sync.branchSwitchPush` | 当本机分支与上下文锚点分支不一致时，确认将上下文锚点切换至当前分支并继续推送（仍校验同分支分叉、脏工作区、未推代码、远端上下文领先与防泄漏）。 |
 
 ### 5.4 `inver sync`
 
 根据四方同步状态机自动决策执行对齐（`Aligned`）、待迁移目录搬迁（`PendingRelocation`）、拉取（`NeedPull`）、推送（`NeedPush` / `AlertIntercepted`）或双向无冲突合并后推送（`BothChanged`）；批量同步时静默跳过本机未克隆工程而不主动克隆；遇冲突或硬阻断时停止并输出下一步建议。
 
 ```text
-inver sync [project] [--skip-code] [--allow-dirty] [--push-repo] [--ignore-stale-evidence] [--on-rollback-conflict skip|overwrite]
+inver sync [project] [--skip-code] [--allow-dirty] [--push-repo] [--ignore-stale-evidence] [--allow-branch-switch] [--on-rollback-conflict skip|overwrite]
 ```
 
 | 选项 | 默认值 | 说明 |
@@ -355,6 +357,7 @@ inver sync [project] [--skip-code] [--allow-dirty] [--push-repo] [--ignore-stale
 | `--allow-dirty` | 关闭 | 推送阶段允许代码仓库存在未提交改动。 |
 | `--push-repo` | 关闭 | 推送阶段联动推送本地代码仓库。 |
 | `--ignore-stale-evidence` | 关闭 | 推送阶段忽略过期活跃证据拦截。 |
+| `--allow-branch-switch` | 跟随 `sync.branchSwitchPush` | 遇到 `BranchMismatch` 时确认将上下文锚点切换至当前分支（若远端上下文领先则先仅合并上下文再推送，不触碰代码分支）。 |
 | `--on-rollback-conflict` | 交互提示（非交互默认 `skip`） | 目录迁移中止回滚遇原位同名新文件时的处理策略（`skip` / `overwrite`）。 |
 
 ### 5.5 `inver alert`
@@ -442,7 +445,7 @@ inver config reset <key>
 ```
 
 与 TUI 底部 `Co̲nfig` 配置中心共用全部键名与校验规则，覆盖：
-- **同步与权限授权**：`sync.assistedRepoPush`（`ask`/`auto`/`off`）、`sync.dirtyWorktreePush`（`ask`/`off`）、`sync.staleEvidence`（`ask`/`ignore`/`off`）、`sync.autoPullCode`（`true`/`false`）、`sync.autoSyncMetaOnStartup`（`true`/`false`）
+- **同步与权限授权**：`sync.assistedRepoPush`（`ask`/`auto`/`off`）、`sync.dirtyWorktreePush`（`ask`/`off`）、`sync.staleEvidence`（`ask`/`ignore`/`off`）、`sync.branchSwitchPush`（`ask`/`auto`/`off`）、`sync.autoPullCode`（`true`/`false`）、`sync.autoSyncMetaOnStartup`（`true`/`false`）
 - **运行与界面偏好**：`agent.default`、`tui.theme`（`dark`/`default`）、`tui.driver`（`auto`/`windows`/`ansi`）、`tui.autoLaunch`、`language`、`scan.maxDepth`
 - **护栏与体检阈值**：`limits.maxEvidenceFileBytes`、`limits.maxEvidenceTotalBytes`、`limits.maxStateLines`、`limits.lowRiskMaxLoc`、`limits.lowRiskMaxFiles`、`limits.highRiskMinLoc`、`limits.highRiskMinFiles`
 

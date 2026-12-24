@@ -289,7 +289,9 @@ public static class FourWayStatusEvaluator
         }
         else if (!localRepo.IsUnborn && localRepo.HasUnpushedHeadWithoutUpstream)
         {
-            parts.Add(loc.GetString("status.part.repo_unpushed_no_upstream"));
+            parts.Add(localRepo.UpstreamTracksDifferentBranch && !string.IsNullOrWhiteSpace(localRepo.UpstreamRef)
+                ? loc.Format("status.part.repo_unpushed_different_upstream", localRepo.UpstreamRef, localRepo.Branch)
+                : loc.GetString("status.part.repo_unpushed_no_upstream"));
         }
 
         string? contextPart = (context.HasLocalChanges, !isLocalOnlyMode && context.AheadCount > 0) switch

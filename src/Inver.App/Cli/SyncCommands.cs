@@ -52,6 +52,7 @@ public sealed class SyncCommands
     public async Task<int> RunPullAsync(LocalConfig config, string[] args, CancellationToken cancellationToken)
     {
         bool skipCodePull = !config.Sync.AutoPullCode;
+        bool allowBranchMismatch = false;
         RollbackConflictDecision? nonInteractiveConflictPolicy = null;
         string? target = null;
 
@@ -62,6 +63,9 @@ public sealed class SyncCommands
             {
                 case "--skip-code":
                     skipCodePull = true;
+                    break;
+                case "--allow-branch-switch":
+                    allowBranchMismatch = true;
                     break;
                 case "--on-rollback-conflict":
                     if (index + 1 >= args.Length)
@@ -92,6 +96,7 @@ public sealed class SyncCommands
         PullOptions options = new()
         {
             SkipCodePull = skipCodePull,
+            AllowBranchMismatch = allowBranchMismatch,
             ResolveRelocationRollbackConflictAsync = CreateCliRollbackConflictResolver(nonInteractiveConflictPolicy, _loc),
         };
 
@@ -156,6 +161,7 @@ public sealed class SyncCommands
         {
             PushCodeRepo = config.Sync.AssistedRepoPush == AssistedRepoPushPolicy.Auto,
             IgnoreStaleEvidence = config.Sync.StaleEvidence == StaleEvidencePolicy.Ignore,
+            AllowBranchSwitch = config.Sync.BranchSwitchPush == BranchSwitchPushPolicy.Auto,
         };
         string? target = null;
 
@@ -172,6 +178,9 @@ public sealed class SyncCommands
                     break;
                 case "--ignore-stale-evidence":
                     options.IgnoreStaleEvidence = true;
+                    break;
+                case "--allow-branch-switch":
+                    options.AllowBranchSwitch = true;
                     break;
                 case "-m":
                 case "--message":
@@ -237,6 +246,7 @@ public sealed class SyncCommands
             {
                 PushCodeRepo = config.Sync.AssistedRepoPush == AssistedRepoPushPolicy.Auto,
                 IgnoreStaleEvidence = config.Sync.StaleEvidence == StaleEvidencePolicy.Ignore,
+                AllowBranchSwitch = config.Sync.BranchSwitchPush == BranchSwitchPushPolicy.Auto,
             },
             Pull = new PullOptions
             {
@@ -258,6 +268,10 @@ public sealed class SyncCommands
                     break;
                 case "--ignore-stale-evidence":
                     options.Push.IgnoreStaleEvidence = true;
+                    break;
+                case "--allow-branch-switch":
+                    options.Push.AllowBranchSwitch = true;
+                    options.Pull.AllowBranchMismatch = true;
                     break;
                 case "--skip-code":
                     options.Pull.SkipCodePull = true;

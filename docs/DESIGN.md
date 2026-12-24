@@ -206,7 +206,7 @@ sequenceDiagram
 | `registry.json` | 基准库 `meta` 分支 | 跨设备同步 | `schemaVersion`、`projects[]`（`id`、`relPath`、`displayName`、`repoUrl`、`branch`、`initialized`、`createdAt`、`archived`、`relPathRevision`、`relPathUpdatedAtUtc`） |
 | `relocations.json` | 基准库 `meta` 分支 | 跨设备同步 | `schemaVersion`、`entries[]`（`projectId`、`fromRelPath`、`toRelPath`、`revision`、`movedAtUtc`、`deviceId`、`deviceName`），独立记录跨设备工程迁移轨迹 |
 | `vault.meta.json` | 基准库 `meta` 分支 | 跨设备同步 | `schemaVersion`、`vaultId`、`encryptionEnabled`、`kdfParams`（Argon2id 参数与盐）、`wrappedVdk`、`recoveryWrappedVdk` |
-| `config.json` | Windows `%APPDATA%\inver\config.json`<br>Linux/macOS `~/.config/inver/config.json` | 仅本机 | `deviceId`、`deviceName`、`language`、`devRoot`、`vaultPath`、`vaultRemote`、`mode`、`defaultAgent`、`autoLaunchTui`、`scanMaxDepth`、`enabledProjects`、`limits`、`sync`（**代码仓辅助推送** / 脏工作区 / 过期证据 / 拉取快进代码 / 启动同步注册表策略）、`tui`（深色主题与终端驱动偏好）、`update`（TUI 后台自动版本检查策略 `auto`/`on`/`off`） |
+| `config.json` | Windows `%APPDATA%\inver\config.json`<br>Linux/macOS `~/.config/inver/config.json` | 仅本机 | `deviceId`、`deviceName`、`language`、`devRoot`、`vaultPath`、`vaultRemote`、`mode`、`defaultAgent`、`autoLaunchTui`、`scanMaxDepth`、`enabledProjects`、`limits`、`sync`（**代码仓辅助推送** / 脏工作区 / 过期证据 / 分支切换更新锚点 / 拉取快进代码 / 启动同步注册表策略）、`tui`（深色主题与终端驱动偏好）、`update`（TUI 后台自动版本检查策略 `auto`/`on`/`off`） |
 | `update-state.json` | 与 `config.json` 同级目录 | 仅本机 | 最近一次版本检查时间戳、探测到的最新版本标签与发布摘要（24 小时冷却缓存，不污染 `config.json` 且不入基准库） |
 | `local-skips.json` | `<VaultPath>/local-skips.json` | 仅本机 | 各工程已登记的**本地跳过机密（Local-Only Skip）**台账，绝不上云 |
 
@@ -298,6 +298,7 @@ sequenceDiagram
 | 检查项 | 异常状态 | 默认行为 | 可选动作 / 逃生口 |
 |---|---|---|---|
 | 未消警 `Sync Alert` | 目标指向本机的告警未解决 | **阻断推送** | 引导先补推代码或处理分叉并消警 |
+| 本机分支与锚点分支不一致 | `localRepo.Branch != anchor.Branch` | **阻断推送** | CLI 可传 `--allow-branch-switch`（或配置 `sync.branchSwitchPush = auto`）；TUI 默认弹窗确认将锚点切换至当前分支（仍校验同分支分叉、脏工作区、未推代码、远端上下文领先与防泄漏）；新分支上游若仍指向异名主分支，代推时安全执行 `git push -u origin <当前分支>` |
 | 本机代码工作区 | 存在未 commit 修改 | **阻断推送** | 先 `git commit`；极端情况可经显式 `--allow-dirty` 或 TUI 二次确认放行，并在锚点记录 `dirty: true` |
 | 本机代码提交状态 | 领先 `origin`（已 commit 未 push） | **阻断推送** | CLI 提示用户自行 `git push`（可传 `--push-repo` 显式授权）；TUI 提供确认按钮“先执行 `git push` 再推上下文” |
 | 基准远端上下文更新 | 基准远端分支存在本机未拉取的新提交 | **阻断推送** | 先执行 Pull/合并流程再推送 |
@@ -310,7 +311,7 @@ sequenceDiagram
 | 四方状态组合 | 判定结果 | 默认行为 | 可选动作 / Agent 协助 |
 |---|---|---|---|
 | 锚点提交在 `origin` 中不存在（且本机也没有） | `MissingAnchor`（源机漏 push 或强推） | **阻断拉取**，标红源设备名与缺失提交 | 写入 **Sync Alert** 并选择“暂停”或“只读/规划继续” |
-| 本机代码与 `origin` 分支不一致 | `BranchMismatch` | **阻断拉取** | 展示双端分支与提交，指引切换分支后再同步 |
+| 本机代码与锚点分支不一致 | `BranchMismatch` | **阻断拉取** | 展示双端分支与提交，指引切换分支后再同步；若需留在当前分支仅拉取工程上下文，可传 `--skip-code --allow-branch-switch`（或在 TUI 确认仅拉取上下文） |
 | 本机代码工作区脏且 `origin` 有新提交 | `DirtyConflict` | **阻断拉取** | 提示先 `git commit` 或 `git stash` |
 | 本机代码与 `origin` 均有独立新提交 | `RepoDiverged`（代码分叉） | **阻断拉取** | 手动处理，或唤起**无头 Agent 只读诊断**输出冲突风险与建议步骤（不越权写代码仓） |
 | 锚点存在、工作区干净、本机代码严格落后于 `origin` | `FastForwardReady` | 自动执行 `git pull --ff-only` 并同步上下文 | 完成后自动静默解密本机凭据 |
@@ -478,7 +479,7 @@ Inver 通过统一驱动抽象封装本机已安装的三款主流 Agent CLI，�
 - 全局默认启用 `Dark` 深色主题（可在 `Co̲nfig` 中切换），主界面右侧详情与操作日志支持自动换行不截断；底部快捷栏统一采用词内单字母下划线展示（`Se̲cret` 静默兼容旧键 `K`，功能键保留 `F5 Refresh`）。
 - 远端同步模式下启动 TUI 先秒开加载本机状态，随后默认在后台以短超时单次双向同步**基准远端**的**工程注册表**（`meta`）与全部上下文远端引用（不阻塞快捷键操作，可在 `Co̲nfig` 的 `sync.autoSyncMetaOnStartup` 关闭；断网优雅降级并记录活动日志）。`Sc̲an`、`Al̲l` 批量同步、CLI `scan` / `pull` / `push` / `sync` 以及 MCP `inver_bootstrap` 未命中本地注册表时同样自动回源同步**工程注册表**。
 - 触发 **Init / Import 重构 / Conflict Agent 协助** 时弹出**无头 Agent 托管会话窗**：输出区基于 `Terminal.Gui` 原生 `Markdown` 控件与 `Markdig` `UseCjkFriendlyEmphasis()` 渲染（禁用横向滚动、中文精确折行、80ms 节流与智能滚底），工作期间展示动态 `SpinnerView` 图标与实时动作/耗时；下方提供 4 行可滚动多行输入区（`Enter` 发送，`Shift+Enter` / `Ctrl+Enter` / `Ctrl+J` 换行，支持 `/done`、`/exit`、`/quit` 或 `Esc` 结束）。
-- 独立 **`Co̲nfig`** 中心集中配置**代码仓辅助推送**策略（`ask`/`auto`/`off`）、脏工作区策略、过期证据策略、拉取快进代码开关、启动自动同步工程注册表开关、默认无头 Agent、主题、语言、自动拉起、TUI 自动版本检查（`update.autoCheck`）、扫描深度、终端驱动与 7 项阈值并即时生效，并可在顶部直达「版本与更新」弹窗；主窗口按 **`V`** 同样可随时打开「版本与更新」弹窗执行检查与原地升级。
+- 独立 **`Co̲nfig`** 中心集中配置**代码仓辅助推送**策略（`ask`/`auto`/`off`）、脏工作区策略、过期证据策略、分支切换更新锚点策略（`ask`/`auto`/`off`）、拉取快进代码开关、启动自动同步工程注册表开关、默认无头 Agent、主题、语言、自动拉起、TUI 自动版本检查（`update.autoCheck`）、扫描深度、终端驱动与 7 项阈值并即时生效，并可在顶部直达「版本与更新」弹窗；主窗口按 **`V`** 同样可随时打开「版本与更新」弹窗执行检查与原地升级。
 - TUI 启动后同步执行两项非阻塞辅助检测：纯本地检测已挂载 AI Agent 规则块是否过时（仅提醒 `RulesInstalled && !RulesUpToDate`），以及按 `update.autoCheck`（默认 `auto`，纯本地保密模式不外联）与 24 小时冷却缓存执行后台版本检查；顶部横幅严格遵守「未决跨机**同步告警** > 新版本 / 规则待更新」优先级，窗口标题栏保留紧凑徽标（`[↑vX.Y.Z]` / `[R↑]`），按 `R` 进入规则弹窗时自动标注并预勾选待升级的已挂载 Agent。
 - **`Se̲cret`** 窗口集成凭据初始化/解锁/换口令/物化/新建多行/添加现有文件（附整文件加密警示）/删除，以及**泄漏豁免**与**本地跳过机密**审阅撤销。
 - 左侧主列表仅展示已纳管的**受管工程**，按规范化相对路径与工程 ID 防重；扫描发现的未纳管仓库仅出现在 `Sc̲an` 勾选弹窗中（默认全不选，0 项勾选时禁用确认）。详情面板健康状态统一按 `[徽章] <单词> — <双语说明>` 展示，并在 `打开上下文目录 [F]` 旁并排提供 `移动工程 [T]` 按钮。状态徽章约定：`[✓]` 已对齐、`[→]` 远端已迁移待同步搬迁本机目录、`[↓]` 需拉取、`[↑]` 需推送、`[⚡]` 存在冲突、`[!]` 存在 Sync Alert 或阻断异常、`[○]` 已纳管待初始化、`[未克隆]` 本机缺少代码仓。
