@@ -1,0 +1,164 @@
+name: Release (macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach macOS assets (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-verify:
+    name: Verify & Build (macOS)
+    runs-on: macos-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && (startsWith(inputs.tag, 'v') && inputs.tag || format('v{0}', inputs.tag)) || github.ref }}
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          case "${TAG}" in
+            v*) ;;
+            *) TAG="v${TAG}" ;;
+          esac
+          VERSION="${TAG#v}"
+          PRERELEASE="false"
+          case "${VERSION}" in
+            *-*) PRERELEASE="true" ;;
+          esac
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${PRERELEASE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build & Test
+        run: |
+          dotnet build Inver.slnx --configuration Release -p:Version=${{ steps.meta.outputs.version }}
+          dotnet test Inver.slnx --configuration Release --no-build
+
+      - name: Publish single-file executables (osx-arm64 & osx-x64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ./release-assets
+          for RID in osx-arm64 osx-x64; do
+            dotnet publish src/Inver.App/Inver.App.csproj \
+              --configuration Release \
+              --runtime "${RID}" \
+              --self-contained true \
+              -p:PublishSingleFile=true \
+              -p:DebugType=none \
+              -p:DebugSymbols=false \
+              -p:Version=${{ steps.meta.outputs.version }} \
+              --output "./dist/${RID}"
+            cp "./dist/${RID}/inver" "./release-assets/inver-${RID}"
+            chmod +x "./release-assets/inver-${RID}"
+          done
+
+      - name: Smoke check (osx-arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(./release-assets/inver-osx-arm64 --version)"
+          echo "Smoke check: ${VER}"
+          case "${VER}" in
+            *"${{ steps.meta.outputs.version }}"*) ;;
+            *)
+              echo "Unexpected version output: ${VER}" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: asset-macos
+          path: ./release-assets/inver-osx-*
+          if-no-files-found: error
+
+  publish:
+    name: Attach macOS Assets to Release
+    needs:
+      - build-and-verify
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-publish-${{ needs.build-and-verify.outputs.tag }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build-and-verify.outputs.tag }}
+
+      - name: Download macOS assets
+        uses: actions/download-artifact@v8
+        with:
+          name: asset-macos
+          path: ./release-bundle
+
+      - name: Merge SHA256SUMS.txt & Publish macOS Assets
+        shell: bash
+        working-directory: ./release-bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build-and-verify.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.build-and-verify.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          chmod +x inver-osx-*
+          SUMS_DIR="${RUNNER_TEMP}/release-sums"
+          mkdir -p "${SUMS_DIR}"
+          LC_ALL=C sha256sum inver-* > "${SUMS_DIR}/new.sums"
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            if gh release download "${RELEASE_TAG}" --pattern "SHA256SUMS.txt" --dir "${SUMS_DIR}" --clobber >/dev/null 2>&1; then
+              awk '
+                NR == FNR { sub(/\r$/, ""); if (NF >= 2) updated[$2] = $0; next }
+                { sub(/\r$/, "") }
+                NF >= 2 && !($2 in updated) { print $0 }
+                END {
+                  for (name in updated) {
+                    print updated[name]
+                  }
+                }
+              ' "${SUMS_DIR}/new.sums" "${SUMS_DIR}/SHA256SUMS.txt" | LC_ALL=C sort -k2 > SHA256SUMS.txt
+            else
+              LC_ALL=C sort -k2 "${SUMS_DIR}/new.sums" > SHA256SUMS.txt
+            fi
+            cat SHA256SUMS.txt
+            gh release upload "${RELEASE_TAG}" inver-* SHA256SUMS.txt --clobber
+          else
+            LC_ALL=C sort -k2 "${SUMS_DIR}/new.sums" > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+            ARGS=(release create "${RELEASE_TAG}" inver-* SHA256SUMS.txt --title "Inver ${RELEASE_TAG}" --generate-notes)
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            gh "${ARGS[@]}"
+          fi
