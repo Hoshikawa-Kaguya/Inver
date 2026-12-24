@@ -1,6 +1,7 @@
 using System.Globalization;
 using Inver.Core.Domain;
 using Inver.Core.Inspection;
+using Inver.Core.Localization;
 using Inver.Core.Sync;
 
 namespace Inver.Git;
@@ -11,19 +12,23 @@ namespace Inver.Git;
 public sealed class RepoInspector
 {
     private const string DETACHED_BRANCH_LABEL = "(detached)";
+    private const string INITIAL_OID_LABEL = "(initial)";
     private const char FIELD_SEPARATOR = '\x1F';
     private const int LOG_FIELD_COUNT = 4;
 
     private readonly GitCommandRunner _git;
+    private readonly ILocalizationService _loc;
 
     /// <summary>
     /// 使用指定 Git 命令执行器初始化代码仓库探测器。
     /// </summary>
     /// <param name="git">Git 命令执行器。</param>
-    public RepoInspector(GitCommandRunner git)
+    /// <param name="localization">可选语言服务；未提供时使用 <see cref="LocalizationService.Default"/>。</param>
+    public RepoInspector(GitCommandRunner git, ILocalizationService? localization = null)
     {
         ArgumentNullException.ThrowIfNull(git);
         _git = git;
+        _loc = localization ?? LocalizationService.Default;
     }
 
     /// <summary>
@@ -84,7 +89,7 @@ public sealed class RepoInspector
             {
                 DirectoryExists = false,
                 IsValidGitRepo = false,
-                InvalidReason = "本机工程目录不存在",
+                InvalidReason = _loc.GetString("repo.invalid.missing_dir"),
             };
         }
 
@@ -95,7 +100,7 @@ public sealed class RepoInspector
             {
                 DirectoryExists = true,
                 IsValidGitRepo = false,
-                InvalidReason = "目录不是 Git 仓库（缺少 .git）",
+                InvalidReason = _loc.GetString("repo.invalid.not_git"),
             };
         }
 
@@ -105,17 +110,82 @@ public sealed class RepoInspector
             _ = await FetchAsync(repoPath, cancellationToken);
         }
 
+        // 先采集 origin 与 porcelain v2 状态，确保零提交仓库（Unborn HEAD）同样能获取分支名、脏文件计数与 origin URL。
+        GitCommandResult originResult = await _git.RunAsync(
+            ["-C", repoPath, "remote", "get-url", "origin"],
+            cancellationToken: cancellationToken);
+        string? originUrl = originResult.IsSuccess && !string.IsNullOrWhiteSpace(originResult.StandardOutput)
+            ? originResult.StandardOutput.Trim()
+            : null;
+
+        PorcelainV2Snapshot statusSnap = await InspectPorcelainV2StatusAsync(repoPath, cancellationToken);
+        if (!statusSnap.Succeeded)
+        {
+            return new RepoGitState
+            {
+                DirectoryExists = true,
+                IsValidGitRepo = false,
+                OriginUrl = originUrl,
+                InvalidReason = _loc.GetString("repo.invalid.unreadable_repo"),
+            };
+        }
+
         GitCommandResult logResult = await _git.RunAsync(
             ["-C", repoPath, "log", "-1", "--format=%H%x1f%h%x1f%ct%x1f%s", "HEAD"],
             cancellationToken: cancellationToken);
 
         if (!logResult.IsSuccess || string.IsNullOrWhiteSpace(logResult.StandardOutput))
         {
+            string? symbolicBranch = await TryReadSymbolicHeadBranchAsync(repoPath, cancellationToken);
+            bool isUnbornRepo = statusSnap.IsUnborn || !string.IsNullOrWhiteSpace(symbolicBranch);
+            if (!isUnbornRepo)
+            {
+                return new RepoGitState
+                {
+                    DirectoryExists = true,
+                    IsValidGitRepo = false,
+                    OriginUrl = originUrl,
+                    InvalidReason = _loc.GetString("repo.invalid.unreadable_head"),
+                };
+            }
+
+            string unbornBranch = !string.IsNullOrWhiteSpace(statusSnap.Branch)
+                && !string.Equals(statusSnap.Branch, DETACHED_BRANCH_LABEL, StringComparison.Ordinal)
+                ? statusSnap.Branch
+                : (symbolicBranch ?? "main");
+
+            bool? unbornAnchorLocal = string.IsNullOrWhiteSpace(anchorCommitSha) ? null : false;
+            bool? unbornAnchorRemote = null;
+            if (!string.IsNullOrWhiteSpace(anchorCommitSha) && originUrl is not null)
+            {
+                unbornAnchorRemote = await CommitExistsInAnyRemoteTrackingBranchAsync(
+                    repoPath,
+                    anchorCommitSha,
+                    cancellationToken);
+            }
+
             return new RepoGitState
             {
                 DirectoryExists = true,
-                IsValidGitRepo = false,
-                InvalidReason = "无法读取 Git HEAD（可能尚无提交或仓库异常）",
+                IsValidGitRepo = true,
+                IsUnborn = true,
+                Branch = unbornBranch,
+                IsDetached = false,
+                HeadSha = string.Empty,
+                ShortSha = string.Empty,
+                HeadCommitTimeUtc = null,
+                HeadSubject = string.Empty,
+                OriginUrl = originUrl,
+                HasUpstream = false,
+                UpstreamRef = null,
+                AheadCount = 0,
+                BehindCount = 0,
+                HasUnpushedHeadWithoutUpstream = false,
+                StagedCount = statusSnap.StagedCount,
+                UnstagedCount = statusSnap.UnstagedCount,
+                UntrackedCount = statusSnap.UntrackedCount,
+                AnchorExistsLocally = unbornAnchorLocal,
+                AnchorExistsInRemote = unbornAnchorRemote,
             };
         }
 
@@ -127,23 +197,21 @@ public sealed class RepoInspector
             {
                 DirectoryExists = true,
                 IsValidGitRepo = false,
-                InvalidReason = "解析 Git HEAD 提交信息失败",
+                OriginUrl = originUrl,
+                InvalidReason = _loc.GetString("repo.invalid.parse_head_failed"),
             };
         }
-
-        GitCommandResult originResult = await _git.RunAsync(
-            ["-C", repoPath, "remote", "get-url", "origin"],
-            cancellationToken: cancellationToken);
-        string? originUrl = originResult.IsSuccess && !string.IsNullOrWhiteSpace(originResult.StandardOutput)
-            ? originResult.StandardOutput.Trim()
-            : null;
-
-        // 单条 status --porcelain=v2 --branch 合并返回分支、上游、ahead/behind 与工作区脏计数，省去 3 次 git 子进程开销。
-        PorcelainV2Snapshot statusSnap = await InspectPorcelainV2StatusAsync(repoPath, cancellationToken);
 
         string headSha = logParts[0];
         bool? anchorExistsLocally = null;
         bool? anchorExistsInRemote = null;
+        bool hasUnpushedHeadWithoutUpstream = false;
+
+        if (!statusSnap.HasUpstream && !string.IsNullOrWhiteSpace(originUrl))
+        {
+            bool headExistsInRemote = await CommitExistsInAnyRemoteTrackingBranchAsync(repoPath, headSha, cancellationToken);
+            hasUnpushedHeadWithoutUpstream = !headExistsInRemote;
+        }
 
         if (!string.IsNullOrWhiteSpace(anchorCommitSha))
         {
@@ -156,7 +224,9 @@ public sealed class RepoInspector
             {
                 anchorExistsInRemote = anchorIsHead && statusSnap.HasUpstream && statusSnap.AheadCount == 0
                     ? true
-                    : await CommitExistsInAnyRemoteTrackingBranchAsync(repoPath, anchorCommitSha, cancellationToken);
+                    : (anchorIsHead && !statusSnap.HasUpstream
+                        ? !hasUnpushedHeadWithoutUpstream
+                        : await CommitExistsInAnyRemoteTrackingBranchAsync(repoPath, anchorCommitSha, cancellationToken));
             }
         }
 
@@ -164,6 +234,7 @@ public sealed class RepoInspector
         {
             DirectoryExists = true,
             IsValidGitRepo = true,
+            IsUnborn = false,
             Branch = statusSnap.Branch,
             IsDetached = statusSnap.IsDetached,
             HeadSha = headSha,
@@ -175,6 +246,7 @@ public sealed class RepoInspector
             UpstreamRef = statusSnap.UpstreamRef,
             AheadCount = statusSnap.AheadCount,
             BehindCount = statusSnap.BehindCount,
+            HasUnpushedHeadWithoutUpstream = hasUnpushedHeadWithoutUpstream,
             StagedCount = statusSnap.StagedCount,
             UnstagedCount = statusSnap.UnstagedCount,
             UntrackedCount = statusSnap.UntrackedCount,
@@ -295,10 +367,28 @@ public sealed class RepoInspector
             throw new InvalidOperationException($"无法为无效 Git 仓库构建代码锚点: {repoState.InvalidReason}");
         }
 
+        if (repoState.IsUnborn)
+        {
+            return new RepoAnchor
+            {
+                Branch = repoState.Branch,
+                IsDetached = false,
+                IsUnborn = true,
+                CommitSha = string.Empty,
+                ShortSha = string.Empty,
+                CommitTimeUtc = null,
+                DeviceId = deviceId,
+                DeviceName = deviceName,
+                CapturedAtUtc = DateTimeOffset.UtcNow,
+                Dirty = repoState.IsDirty,
+            };
+        }
+
         return new RepoAnchor
         {
             Branch = repoState.Branch,
             IsDetached = repoState.IsDetached,
+            IsUnborn = false,
             CommitSha = repoState.HeadSha,
             ShortSha = repoState.ShortSha,
             CommitTimeUtc = repoState.HeadCommitTimeUtc ?? DateTimeOffset.UtcNow,
@@ -309,6 +399,40 @@ public sealed class RepoInspector
         };
     }
 
+    /// <summary>
+    /// 校验代码远端指定跟踪分支（<c>refs/remotes/origin/&lt;branch&gt;</c>）是否存在且包含目标提交，用于零提交空仓首次安全对齐。
+    /// </summary>
+    /// <param name="repoPath">本机代码仓库绝对路径。</param>
+    /// <param name="branchName">目标分支名。</param>
+    /// <param name="commitSha">预期包含的提交 SHA。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>若远端跟踪分支存在且包含该提交则返回 <c>true</c>。</returns>
+    public async Task<bool> RemoteBranchContainsCommitAsync(
+        string repoPath,
+        string branchName,
+        string commitSha,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(branchName) || string.IsNullOrWhiteSpace(commitSha))
+        {
+            return false;
+        }
+
+        string remoteRef = $"refs/remotes/origin/{branchName.Trim()}";
+        GitCommandResult verifyRef = await _git.RunAsync(
+            ["-C", repoPath, "show-ref", "--verify", "--quiet", remoteRef],
+            cancellationToken: cancellationToken);
+        if (!verifyRef.IsSuccess)
+        {
+            return false;
+        }
+
+        GitCommandResult ancestorCheck = await _git.RunAsync(
+            ["-C", repoPath, "merge-base", "--is-ancestor", commitSha.Trim(), remoteRef],
+            cancellationToken: cancellationToken);
+        return ancestorCheck.IsSuccess;
+    }
+
     private async Task<PorcelainV2Snapshot> InspectPorcelainV2StatusAsync(
         string repoPath,
         CancellationToken cancellationToken)
@@ -317,7 +441,10 @@ public sealed class RepoInspector
             ["-C", repoPath, "status", "--porcelain=v2", "--branch"],
             cancellationToken: cancellationToken);
 
-        PorcelainV2Snapshot snap = new();
+        PorcelainV2Snapshot snap = new()
+        {
+            Succeeded = statusResult.IsSuccess,
+        };
         if (!statusResult.IsSuccess || string.IsNullOrEmpty(statusResult.StandardOutput))
         {
             return snap;
@@ -332,7 +459,12 @@ public sealed class RepoInspector
                 continue;
             }
 
-            if (line.StartsWith("# branch.head ", StringComparison.Ordinal))
+            if (line.StartsWith("# branch.oid ", StringComparison.Ordinal))
+            {
+                string oidVal = line["# branch.oid ".Length..].Trim();
+                snap.IsUnborn = string.Equals(oidVal, INITIAL_OID_LABEL, StringComparison.Ordinal);
+            }
+            else if (line.StartsWith("# branch.head ", StringComparison.Ordinal))
             {
                 string headVal = line["# branch.head ".Length..].Trim();
                 snap.IsDetached = string.Equals(headVal, DETACHED_BRANCH_LABEL, StringComparison.Ordinal);
@@ -387,6 +519,10 @@ public sealed class RepoInspector
 
     private sealed class PorcelainV2Snapshot
     {
+        public bool Succeeded { get; set; }
+
+        public bool IsUnborn { get; set; }
+
         public string Branch { get; set; } = DETACHED_BRANCH_LABEL;
 
         public bool IsDetached { get; set; } = true;
@@ -404,6 +540,18 @@ public sealed class RepoInspector
         public int UnstagedCount { get; set; }
 
         public int UntrackedCount { get; set; }
+    }
+
+    private async Task<string?> TryReadSymbolicHeadBranchAsync(
+        string repoPath,
+        CancellationToken cancellationToken)
+    {
+        GitCommandResult result = await _git.RunAsync(
+            ["-C", repoPath, "symbolic-ref", "--short", "HEAD"],
+            cancellationToken: cancellationToken);
+        return result.IsSuccess && !string.IsNullOrWhiteSpace(result.StandardOutput)
+            ? result.StandardOutput.Trim()
+            : null;
     }
 
     private async Task<bool> CommitExistsLocallyAsync(

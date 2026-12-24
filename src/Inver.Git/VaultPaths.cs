@@ -10,6 +10,7 @@ public sealed class VaultPaths
     private const string META_WORKTREE_DIR_NAME = "_meta";
     private const string PROJECTS_WORKTREE_DIR_NAME = "projects";
     private const string REGISTRY_FILE_NAME = "registry.json";
+    private const string RELOCATIONS_FILE_NAME = "relocations.json";
     private const string VAULT_META_FILE_NAME = "vault.meta.json";
 
     /// <summary>
@@ -29,6 +30,7 @@ public sealed class VaultPaths
         MetaWorktreePath = Path.Combine(WorktreesRoot, META_WORKTREE_DIR_NAME);
         ProjectsWorktreesRoot = Path.Combine(WorktreesRoot, PROJECTS_WORKTREE_DIR_NAME);
         RegistryFilePath = Path.Combine(MetaWorktreePath, REGISTRY_FILE_NAME);
+        RelocationsFilePath = Path.Combine(MetaWorktreePath, RELOCATIONS_FILE_NAME);
         VaultMetaFilePath = Path.Combine(MetaWorktreePath, VAULT_META_FILE_NAME);
     }
 
@@ -61,6 +63,11 @@ public sealed class VaultPaths
     /// 共享注册表文件路径（<c>worktrees/_meta/registry.json</c>）。
     /// </summary>
     public string RegistryFilePath { get; }
+
+    /// <summary>
+    /// 跨设备工程迁移历史文件路径（<c>worktrees/_meta/relocations.json</c>）。
+    /// </summary>
+    public string RelocationsFilePath { get; }
 
     /// <summary>
     /// 基准库元信息文件路径（<c>worktrees/_meta/vault.meta.json</c>）。

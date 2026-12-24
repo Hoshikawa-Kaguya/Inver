@@ -50,10 +50,10 @@ public sealed class SyncEngine
         _config = config;
         _git = git;
         _vault = vault;
-        _repoInspector = repoInspector ?? new RepoInspector(git);
+        _loc = localization ?? LocalizationService.Default;
+        _repoInspector = repoInspector ?? new RepoInspector(git, _loc);
         _leakScanner = leakScanner;
         _secretSyncHook = secretSyncHook;
-        _loc = localization ?? LocalizationService.Default;
     }
 
     /// <summary>
@@ -93,7 +93,8 @@ public sealed class SyncEngine
             return Blocked(project, status.Health, status.Summary, status.RecommendedAction);
         }
 
-        if (status.LocalRepo.IsDirty && !effectiveOptions.AllowDirty)
+        // 零提交初态下尚无提交历史，豁免常规脏工作区阻断，仅同步上下文文档（不同步未提交代码）。
+        if (!status.LocalRepo.IsUnborn && status.LocalRepo.IsDirty && !effectiveOptions.AllowDirty)
         {
             return Blocked(
                 project,
@@ -171,6 +172,7 @@ public sealed class SyncEngine
             };
         }
 
+        manifest.RelPath = project.RelPath;
         manifest.Anchor = RepoInspector.BuildAnchor(
             status.LocalRepo,
             _config.DeviceId,
@@ -178,8 +180,12 @@ public sealed class SyncEngine
             allowDirty: effectiveOptions.AllowDirty);
         await ContextSpaceLayout.SaveManifestAsync(worktreePath, manifest, cancellationToken);
 
+        string displaySha = status.LocalRepo.IsUnborn
+            ? _loc.GetString("health.unborn_sha")
+            : status.LocalRepo.ShortSha;
+        string commitShaLabel = status.LocalRepo.IsUnborn ? "unborn" : status.LocalRepo.ShortSha;
         string commitMessage = string.IsNullOrWhiteSpace(effectiveOptions.CommitMessage)
-            ? BuildDefaultPushCommitMessage(project.RelPath, status.LocalRepo.ShortSha, resolvedAlertIds.Count)
+            ? BuildDefaultPushCommitMessage(project.RelPath, commitShaLabel, resolvedAlertIds.Count)
             : effectiveOptions.CommitMessage.Trim();
 
         _ = await _vault.CommitWorktreeUnlockedAsync(worktreePath, commitMessage, cancellationToken);
@@ -190,8 +196,13 @@ public sealed class SyncEngine
         }
 
         string modeSummary = _vault.IsLocalOnlyMode
-            ? _loc.Format("sync.push_local_ok", status.LocalRepo.ShortSha)
-            : _loc.Format("sync.push_remote_ok", status.LocalRepo.ShortSha);
+            ? _loc.Format("sync.push_local_ok", displaySha)
+            : _loc.Format("sync.push_remote_ok", displaySha);
+        if (status.LocalRepo.IsUnborn)
+        {
+            modeSummary += _loc.GetString("sync.push_unborn_note");
+        }
+
         if (resolvedAlertIds.Count > 0)
         {
             modeSummary += _loc.Format("sync.push_alerts_resolved_suffix", resolvedAlertIds.Count);
@@ -239,6 +250,60 @@ public sealed class SyncEngine
             fetchRemotes: fetchRemotes,
             cancellationToken: cancellationToken);
 
+        string? relocatedFromRelPath = null;
+        DirectoryMoveResult? relocationMoveResult = null;
+
+        if (status.Health == SyncHealth.PendingRelocation)
+        {
+            if (status.Relocation.HasConflict)
+            {
+                return Blocked(project, status.Health, status.Summary, status.RecommendedAction);
+            }
+
+            string sourceRel = status.Relocation.SourceRelPath ?? string.Empty;
+            DirectoryMoveOptions moveOptions = new()
+            {
+                ResolveRollbackConflictAsync = effectiveOptions.ResolveRelocationRollbackConflictAsync,
+            };
+
+            relocationMoveResult = await _vault.ApplyPendingRelocationUnlockedAsync(
+                project,
+                status.Relocation,
+                moveOptions,
+                cancellationToken);
+            if (!relocationMoveResult.Succeeded)
+            {
+                return new SyncOperationResult
+                {
+                    Project = project,
+                    Outcome = relocationMoveResult.WasCancelled ? SyncOutcome.Blocked : SyncOutcome.Failed,
+                    Health = SyncHealth.PendingRelocation,
+                    Message = FormatRelocationFailureMessage(sourceRel, project.RelPath, relocationMoveResult),
+                    NextStepHint = _loc.GetString("relocate.retry_hint"),
+                    RelocationMoveResult = relocationMoveResult,
+                };
+            }
+
+            relocatedFromRelPath = sourceRel;
+            status = await _vault.InspectFourWayStatusAsync(
+                project,
+                fetchRemotes: false,
+                cancellationToken: cancellationToken);
+
+            // 未初始化的受管工程完成本机目录迁移即算成功，不因尚未初始化而报错阻断。
+            if (status.Health == SyncHealth.PendingInit)
+            {
+                return new SyncOperationResult
+                {
+                    Project = project,
+                    Outcome = SyncOutcome.Relocated,
+                    Health = status.Health,
+                    Message = _loc.Format("sync.relocated_ok", relocatedFromRelPath, project.RelPath),
+                    RelocationMoveResult = relocationMoveResult,
+                };
+            }
+        }
+
         if (IsPullBlockedHealth(status.Health))
         {
             return Blocked(project, status.Health, status.Summary, status.RecommendedAction);
@@ -274,6 +339,19 @@ public sealed class SyncEngine
 
         if (!codeFastForwarded && !contextStep.Updated)
         {
+            if (relocatedFromRelPath is not null)
+            {
+                return new SyncOperationResult
+                {
+                    Project = project,
+                    Outcome = SyncOutcome.Relocated,
+                    Health = status.Health,
+                    Message = _loc.Format("sync.relocated_ok", relocatedFromRelPath, project.RelPath),
+                    SecretHookResult = secretHookResult,
+                    RelocationMoveResult = relocationMoveResult,
+                };
+            }
+
             return new SyncOperationResult
             {
                 Project = project,
@@ -284,13 +362,20 @@ public sealed class SyncEngine
             };
         }
 
+        string pullMessage = BuildPullSummaryMessage(codeFastForwarded, contextStep, secretHookResult);
+        if (relocatedFromRelPath is not null)
+        {
+            pullMessage = $"{_loc.Format("sync.relocated_ok", relocatedFromRelPath, project.RelPath)}；{pullMessage}";
+        }
+
         return new SyncOperationResult
         {
             Project = project,
             Outcome = contextStep.Merged ? SyncOutcome.Merged : SyncOutcome.Pulled,
             Health = SyncHealth.Aligned,
-            Message = BuildPullSummaryMessage(codeFastForwarded, contextStep, secretHookResult),
+            Message = pullMessage,
             SecretHookResult = secretHookResult,
+            RelocationMoveResult = relocationMoveResult,
         };
     }
 
@@ -323,6 +408,7 @@ public sealed class SyncEngine
                 Health = SyncHealth.Aligned,
                 Message = _loc.GetString("sync.aligned_ok"),
             },
+            SyncHealth.PendingRelocation => await SyncPendingRelocationAsync(project, status, effectiveOptions, cancellationToken),
             SyncHealth.NeedPull => await PullProjectCoreAsync(project.Id, effectiveOptions.Pull, fetchRemotes: false, cancellationToken),
             SyncHealth.NeedPush or SyncHealth.AlertIntercepted => await PushProjectCoreAsync(project.Id, effectiveOptions.Push, fetchRemotes: false, cancellationToken),
             SyncHealth.BothChanged => await SyncBothChangedAsync(project, effectiveOptions, cancellationToken),
@@ -374,7 +460,9 @@ public sealed class SyncEngine
 
         string targetDeviceId = manifest.Anchor?.DeviceId ?? _config.DeviceId;
         string targetDeviceName = manifest.Anchor?.DeviceName ?? _config.DeviceName;
-        string shortSha = manifest.Anchor?.ShortSha ?? "unknown";
+        string shortSha = manifest.Anchor is { IsUnborn: true }
+            ? _loc.GetString("health.unborn_sha")
+            : (string.IsNullOrWhiteSpace(manifest.Anchor?.ShortSha) ? "unknown" : manifest.Anchor.ShortSha);
 
         string message = string.IsNullOrWhiteSpace(customMessage)
             ? $"代码远端缺失锚点提交 {shortSha}，请回到 {targetDeviceName} 先执行 git push 或处理分叉"
@@ -825,6 +913,32 @@ public sealed class SyncEngine
         return demoted;
     }
 
+    private async Task<SyncOperationResult> SyncPendingRelocationAsync(
+        ManagedProjectEntry project,
+        FourWayStatus initialStatus,
+        SyncOptions options,
+        CancellationToken cancellationToken)
+    {
+        if (initialStatus.Relocation.HasConflict)
+        {
+            return Blocked(project, initialStatus.Health, initialStatus.Summary, initialStatus.RecommendedAction);
+        }
+
+        SyncOperationResult pullResult = await PullProjectCoreAsync(project.Id, options.Pull, fetchRemotes: false, cancellationToken);
+        if (!pullResult.IsSuccess)
+        {
+            return pullResult;
+        }
+
+        FourWayStatus postStatus = await _vault.InspectFourWayStatusAsync(project, fetchRemotes: false, cancellationToken);
+        return postStatus.Health switch
+        {
+            SyncHealth.NeedPush or SyncHealth.AlertIntercepted => await PushProjectCoreAsync(project.Id, options.Push, fetchRemotes: false, cancellationToken),
+            SyncHealth.BothChanged => await SyncBothChangedAsync(project, options, cancellationToken),
+            _ => pullResult,
+        };
+    }
+
     private async Task<SyncOperationResult> SyncBothChangedAsync(
         ManagedProjectEntry project,
         SyncOptions options,
@@ -855,20 +969,35 @@ public sealed class SyncEngine
         PushOptions options,
         CancellationToken cancellationToken)
     {
-        if (_vault.IsLocalOnlyMode || !status.LocalRepo.HasUpstream || status.LocalRepo.AheadCount == 0)
+        if (_vault.IsLocalOnlyMode || status.LocalRepo.IsUnborn)
+        {
+            return (null, status);
+        }
+
+        bool hasUnpushedUpstream = status.LocalRepo.HasUpstream && status.LocalRepo.AheadCount > 0;
+        bool hasUnpushedWithoutUpstream = status.LocalRepo.HasUnpushedHeadWithoutUpstream;
+        if (!hasUnpushedUpstream && !hasUnpushedWithoutUpstream)
         {
             return (null, status);
         }
 
         if (!options.PushCodeRepo)
         {
-            return (
-                Blocked(
-                    project,
-                    SyncHealth.NeedPush,
-                    _loc.Format("sync.unpushed_blocked", status.LocalRepo.AheadCount),
-                    _loc.GetString("sync.unpushed_hint")),
-                status);
+            return hasUnpushedWithoutUpstream
+                ? (
+                    Blocked(
+                        project,
+                        SyncHealth.NeedPush,
+                        _loc.GetString("sync.unpushed_no_upstream_blocked"),
+                        _loc.Format("sync.unpushed_no_upstream_hint", status.LocalRepo.Branch)),
+                    status)
+                : (
+                    Blocked(
+                        project,
+                        SyncHealth.NeedPush,
+                        _loc.Format("sync.unpushed_blocked", status.LocalRepo.AheadCount),
+                        _loc.GetString("sync.unpushed_hint")),
+                    status);
         }
 
         if (status.LocalRepo.IsDirty)
@@ -882,8 +1011,11 @@ public sealed class SyncEngine
                 status);
         }
 
+        string[] pushArgs = hasUnpushedWithoutUpstream
+            ? ["-C", status.LocalRepoPath, "push", "-u", REMOTE_ORIGIN_NAME, status.LocalRepo.Branch]
+            : ["-C", status.LocalRepoPath, "push"];
         GitCommandResult codePushRes = await _git.RunAsync(
-            ["-C", status.LocalRepoPath, "push"],
+            pushArgs,
             timeout: TimeSpan.FromSeconds(GitCommandRunner.DEFAULT_NETWORK_TIMEOUT_SECONDS),
             cancellationToken: cancellationToken);
         if (!codePushRes.IsSuccess)
@@ -1037,11 +1169,39 @@ public sealed class SyncEngine
         PullOptions options,
         CancellationToken cancellationToken)
     {
-        bool shouldPullCode = !options.SkipCodePull
-            && status.LocalRepo.HasUpstream
+        if (options.SkipCodePull || status.LocalRepo.IsDirty)
+        {
+            return (null, false);
+        }
+
+        // 零提交空仓在远端出现首个提交锚点且工作区干净时，自动检出并跟踪远端分支以对齐首提交。
+        if (status.LocalRepo.IsUnborn
+            && status.Context.Manifest?.Anchor is { IsUnborn: false } anchor
+            && !string.IsNullOrWhiteSpace(anchor.Branch)
+            && !string.IsNullOrWhiteSpace(anchor.CommitSha)
+            && status.LocalRepo.AnchorExistsInRemote == true)
+        {
+            bool remoteHasCommit = await _repoInspector.RemoteBranchContainsCommitAsync(
+                status.LocalRepoPath,
+                anchor.Branch,
+                anchor.CommitSha,
+                cancellationToken);
+            if (!remoteHasCommit)
+            {
+                return (null, false);
+            }
+
+            GitCommandResult alignRes = await _git.RunAsync(
+                ["-C", status.LocalRepoPath, "checkout", "-B", anchor.Branch, "--track", $"{REMOTE_ORIGIN_NAME}/{anchor.Branch}"],
+                cancellationToken: cancellationToken);
+            return alignRes.IsSuccess
+                ? (null, true)
+                : (Failed(project, status.Health, $"零提交代码仓首次对齐分支 {anchor.Branch} 失败: {alignRes.StandardError.Trim()}"), false);
+        }
+
+        bool shouldPullCode = status.LocalRepo.HasUpstream
             && status.LocalRepo.BehindCount > 0
-            && status.LocalRepo.AheadCount == 0
-            && !status.LocalRepo.IsDirty;
+            && status.LocalRepo.AheadCount == 0;
 
         if (!shouldPullCode)
         {
@@ -1269,7 +1429,8 @@ public sealed class SyncEngine
         string.IsNullOrWhiteSpace(_config.DeviceName) ? "Inver" : _config.DeviceName.Trim();
 
     private static bool IsPushHardBlockedHealth(SyncHealth health) => health is
-        SyncHealth.MissingLocalRepo
+        SyncHealth.PendingRelocation
+        or SyncHealth.MissingLocalRepo
         or SyncHealth.InvalidRepo
         or SyncHealth.PendingInit
         or SyncHealth.ContextConflict
@@ -1278,7 +1439,8 @@ public sealed class SyncEngine
         or SyncHealth.MissingAnchor;
 
     private static bool IsPullBlockedHealth(SyncHealth health) => health is
-        SyncHealth.MissingLocalRepo
+        SyncHealth.PendingRelocation
+        or SyncHealth.MissingLocalRepo
         or SyncHealth.InvalidRepo
         or SyncHealth.PendingInit
         or SyncHealth.AlertIntercepted
@@ -1289,9 +1451,31 @@ public sealed class SyncEngine
 
     private static bool HasAnchorChanged(RepoAnchor? anchor, RepoGitState localRepo, bool allowDirty) =>
         anchor is null
-        || !string.Equals(anchor.CommitSha, localRepo.HeadSha, StringComparison.OrdinalIgnoreCase)
+        || anchor.IsUnborn != localRepo.IsUnborn
+        || (!localRepo.IsUnborn && !string.Equals(anchor.CommitSha, localRepo.HeadSha, StringComparison.OrdinalIgnoreCase))
         || !string.Equals(anchor.Branch, localRepo.Branch, StringComparison.Ordinal)
-        || anchor.Dirty != (allowDirty && localRepo.IsDirty);
+        || (!localRepo.IsUnborn && anchor.Dirty != (allowDirty && localRepo.IsDirty));
+
+    private string FormatRelocationFailureMessage(string sourceRelPath, string targetRelPath, DirectoryMoveResult moveResult)
+    {
+        string baseMsg = _loc.Format(
+            "relocate.error.apply_failed",
+            sourceRelPath,
+            targetRelPath,
+            moveResult.ErrorMessage ?? string.Empty);
+
+        if (!moveResult.RolledBack)
+        {
+            return baseMsg;
+        }
+
+        string rollbackSummary = _loc.Format(
+            "relocate.rollback.summary",
+            moveResult.RestoredFileCount,
+            moveResult.RollbackOverwrittenCount,
+            moveResult.RollbackSkippedFiles.Count);
+        return $"{baseMsg} {rollbackSummary}";
+    }
 
     private static string BuildPullSummaryMessage(
         bool codeFastForwarded,

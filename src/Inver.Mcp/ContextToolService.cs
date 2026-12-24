@@ -149,6 +149,15 @@ public sealed class ContextToolService
             syncHealth = status.Health.ToString(),
             syncSummary = isAligned ? null : status.Summary,
             recommendedAction = isAligned ? null : status.RecommendedAction,
+            pendingRelocation = status.Relocation.IsPending
+                ? new
+                {
+                    sourceRelPath = status.Relocation.SourceRelPath,
+                    targetRelPath = project.RelPath,
+                    hasConflict = status.Relocation.HasConflict,
+                }
+                : null,
+            isUnbornRepo = status.LocalRepo.IsUnborn ? (bool?)true : null,
             unresolvedAlerts = status.AllUnresolvedAlerts.Count > 0 ? status.AllUnresolvedAlerts : null,
             alertsForThisDeviceIds = deviceAlertIds.Count > 0 ? deviceAlertIds : null,
             anchor = manifest?.Anchor,
@@ -840,11 +849,20 @@ public sealed class ContextToolService
             localRepo = new
             {
                 status.LocalRepo.Branch,
+                status.LocalRepo.IsUnborn,
                 status.LocalRepo.ShortSha,
                 status.LocalRepo.IsDirty,
                 status.LocalRepo.AheadCount,
                 status.LocalRepo.BehindCount,
             },
+            relocation = status.Relocation.IsPending
+                ? new
+                {
+                    sourceRelPath = status.Relocation.SourceRelPath,
+                    targetRelPath = project.RelPath,
+                    hasConflict = status.Relocation.HasConflict,
+                }
+                : null,
             anchor = status.Context.Manifest?.Anchor,
             staleEvidenceCount = status.StaleEvidenceCount,
             unresolvedAlerts = status.AllUnresolvedAlerts,
@@ -874,13 +892,23 @@ public sealed class ContextToolService
         }
 
         VaultRegistry registry = await _vault.LoadRegistryAsync(cancellationToken);
-        return registry.Projects
+        ManagedProjectEntry? directMatch = registry.Projects
             .Where(entry => !entry.Archived)
             .Where(entry =>
                 RelativePathNormalizer.AreEquivalent(entry.RelPath, normalizedTarget)
                 || normalizedTarget.StartsWith(entry.RelPath + "/", StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(entry => entry.RelPath.Length)
             .FirstOrDefault();
+        if (directMatch is not null)
+        {
+            return directMatch;
+        }
+
+        // 若本机尚未执行显式同步搬迁、Agent 仍从旧目录启动，回退迁移历史 relocations.json 识别该工程以便输出待迁移门禁提示。
+        ProjectRelocationHistory history = await _vault.LoadRelocationHistoryAsync(cancellationToken);
+        (ManagedProjectEntry Project, string MatchedHistoricalRelPath)? historicalMatch =
+            history.FindActiveProjectByHistoricalPath(normalizedTarget, registry.Projects);
+        return historicalMatch?.Project;
     }
 
     private async Task<(ManagedProjectEntry Project, string WorktreePath)> ResolveContextSpaceAsync(

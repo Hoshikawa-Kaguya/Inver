@@ -312,6 +312,89 @@ public sealed class StdioMcpServerAndIpcTests : IDisposable
         ])).EnsureSuccess("提交");
     }
 
+    [Fact]
+    public async Task McpTools_SupportUnbornZeroCommitRepo_And_DetectLaggingOldPathAfterRemoteRelocation()
+    {
+        string remoteVaultBare = Path.Combine(_sandboxDir, "remote-vault-mcp.git");
+        Directory.CreateDirectory(remoteVaultBare);
+        (await _git.RunAsync(["init", "--bare", remoteVaultBare])).EnsureSuccess("init bare vault");
+
+        string devA = Path.Combine(_sandboxDir, "devMcpA");
+        string devB = Path.Combine(_sandboxDir, "devMcpB");
+        string repoA = Path.Combine(devA, "Projects", "FreshMcp");
+        string repoB = Path.Combine(devB, "Projects", "FreshMcp");
+        Directory.CreateDirectory(repoA);
+        Directory.CreateDirectory(repoB);
+        (await _git.RunAsync(["init", "-b", "main", repoA])).EnsureSuccess("init unborn A");
+        (await _git.RunAsync(["init", "-b", "main", repoB])).EnsureSuccess("init unborn B");
+
+        LocalConfig configA = new()
+        {
+            DeviceId = "dev-a",
+            DeviceName = "McpA",
+            DevRoot = devA,
+            VaultPath = Path.Combine(_sandboxDir, "vaultMcpA"),
+            VaultRemote = remoteVaultBare,
+            Mode = VaultMode.Synced,
+        };
+        LocalConfig configB = new()
+        {
+            DeviceId = "dev-b",
+            DeviceName = "McpB",
+            DevRoot = devB,
+            VaultPath = Path.Combine(_sandboxDir, "vaultMcpB"),
+            VaultRemote = remoteVaultBare,
+            Mode = VaultMode.Synced,
+        };
+
+        LocalizationService zhLoc = new(LocalizationService.ZH_CN);
+        VaultRepository vaultA = new(configA, _git, localization: zhLoc);
+        await vaultA.InitializeVaultAsync();
+        ManagedProjectEntry proj = await vaultA.RegisterProjectAsync("Projects/FreshMcp");
+        _ = await vaultA.InitializeProjectSpaceAsync(proj.Id);
+
+        CrossPlatformKeyStore ksA = new(configA.VaultPath, forceFileFallback: true, localization: zhLoc);
+        ContextToolService toolsA = new(
+            configA,
+            vaultA,
+            new SecretLeakScanner(),
+            new ProjectSecretManager(ct => vaultA.LoadVaultMetaAsync(ct), ksA, zhLoc),
+            localization: zhLoc);
+
+        // 1. 零提交仓库上 inver_bootstrap 与 inver_write 必须完全可用且返回 Aligned + isUnbornRepo=true。
+        McpToolResult unbornBoot = await toolsA.BootstrapAsync(repoA);
+        Assert.False(unbornBoot.IsError);
+        string unbornJson = JsonSerializer.Serialize(unbornBoot.Payload);
+        Assert.Contains("\"syncHealth\":\"Aligned\"", unbornJson, StringComparison.Ordinal);
+        Assert.Contains("\"isUnbornRepo\":true", unbornJson, StringComparison.Ordinal);
+
+        McpToolResult writeRes = await toolsA.WriteFileAsync(repoA, "notes/plan.md", "# Unborn Plan\n");
+        Assert.False(writeRes.IsError);
+
+        // 2. 设备 B 先同步上下文，随后设备 A 将工程迁移至 Archive/FreshMcp，设备 B 同步 meta 但尚未执行 pull 迁移本机目录。
+        VaultRepository vaultB = new(configB, _git, localization: zhLoc);
+        await vaultB.InitializeVaultAsync();
+        _ = await vaultB.EnsureProjectWorktreeAsync(proj);
+
+        Assert.True((await vaultA.MoveProjectAsync(proj.Id, "Archive/FreshMcp")).Succeeded);
+        await vaultB.FetchVaultAsync();
+
+        CrossPlatformKeyStore ksB = new(configB.VaultPath, forceFileFallback: true, localization: zhLoc);
+        ContextToolService toolsB = new(
+            configB,
+            vaultB,
+            new SecretLeakScanner(),
+            new ProjectSecretManager(ct => vaultB.LoadVaultMetaAsync(ct), ksB, zhLoc),
+            localization: zhLoc);
+
+        // AI Agent 仍在旧路径 Projects/FreshMcp 打开时，MCP 必须通过 relocations.json 命中工程并返回 PendingRelocation 门禁状态。
+        McpToolResult laggingBoot = await toolsB.BootstrapAsync(repoB);
+        Assert.False(laggingBoot.IsError);
+        string laggingJson = JsonSerializer.Serialize(laggingBoot.Payload);
+        Assert.Contains("\"syncHealth\":\"PendingRelocation\"", laggingJson, StringComparison.Ordinal);
+        Assert.Contains("Archive/FreshMcp", laggingJson, StringComparison.Ordinal);
+    }
+
     public void Dispose()
     {
         ForceDeleteDirectory(_sandboxDir);

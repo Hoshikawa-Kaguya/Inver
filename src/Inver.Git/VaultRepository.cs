@@ -30,7 +30,7 @@ public sealed class VaultRepository
         "# Inver Vault\n\n" +
         "This repository is an **Inver** Context Vault managed automatically by the `inver` CLI / TUI / MCP Server.\n\n" +
         "## Branch Topology\n\n" +
-        "- `meta` — Default metadata branch (`README.md`, `registry.json`, `vault.meta.json`).\n" +
+        "- `meta` — Default metadata branch (`README.md`, `registry.json`, `relocations.json`, `vault.meta.json`).\n" +
         "- `ctx/<project-id>` — Isolated orphan Context Space branch per Managed Project (`STATE.md`, `plans/`, `notes/`, `archive/`, `evidence/`, `secrets/*.invsec`).\n\n" +
         "## Notes\n\n" +
         "- Do not commit plaintext credentials into this repository; secrets under `secrets/*.invsec` are client-side E2EE encrypted (Argon2id + AES-256-GCM).\n" +
@@ -59,8 +59,8 @@ public sealed class VaultRepository
 
         _config = config;
         _git = git;
-        _repoInspector = repoInspector ?? new RepoInspector(git);
         _loc = localization ?? LocalizationService.Default;
+        _repoInspector = repoInspector ?? new RepoInspector(git, _loc);
         Paths = new VaultPaths(config.VaultPath);
     }
 
@@ -185,6 +185,26 @@ public sealed class VaultRepository
             ?? new VaultRegistry();
         _ = registry.Deduplicate();
         return registry;
+    }
+
+    /// <summary>
+    /// 读取基准库 <c>meta</c> 分支中的跨设备工程迁移历史（<c>relocations.json</c>）；文件不存在时返回空台账。
+    /// </summary>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>去重排序后的迁移历史对象。</returns>
+    public async Task<ProjectRelocationHistory> LoadRelocationHistoryAsync(CancellationToken cancellationToken = default)
+    {
+        if (!File.Exists(Paths.RelocationsFilePath))
+        {
+            return new ProjectRelocationHistory();
+        }
+
+        string json = await File.ReadAllTextAsync(Paths.RelocationsFilePath, InverFileStore.Utf8NoBom, cancellationToken);
+        ProjectRelocationHistory history = JsonSerializer.Deserialize<ProjectRelocationHistory>(json, InverJsonOptions.Default)
+            ?? new ProjectRelocationHistory();
+        history.Entries ??= [];
+        _ = history.Deduplicate();
+        return history;
     }
 
     /// <summary>
@@ -492,9 +512,10 @@ public sealed class VaultRepository
                 initialStateMarkdown,
                 cancellationToken);
 
+            string shaLabel = repoState.IsUnborn ? "unborn" : repoState.ShortSha;
             await CommitWorktreeIfChangedAsync(
                 worktreePath,
-                $"inver: 初始化工程上下文 {project.RelPath} ({repoState.ShortSha})",
+                $"inver: 初始化工程上下文 {project.RelPath} ({shaLabel})",
                 amendIfSingleRootCommit: true,
                 cancellationToken: cancellationToken);
 
@@ -529,6 +550,242 @@ public sealed class VaultRepository
 
             return (worktreePath, manifest);
         }
+    }
+
+    /// <summary>
+    /// 发起受管工程跨目录迁移：在本机移动工程目录后保持 <c>ProjectId</c> 与 <c>ctx/&lt;project-id&gt;</c> 不变，
+    /// 更新 <c>meta</c> 注册表与独立迁移历史 <c>relocations.json</c>，并同步刷新本机上下文清单路径。
+    /// </summary>
+    /// <param name="projectIdentifier">受管工程 ID、当前相对路径或绝对路径。</param>
+    /// <param name="targetPathInput">目标相对路径（或位于开发根目录内的绝对路径）。</param>
+    /// <param name="moveOptions">可选的目录迁移与中止回滚冲突回调选项。</param>
+    /// <param name="pushMetaIfSynced">远端模式下是否顺手推送 <c>meta</c>（及洁净上下文的 <c>manifest.json</c>）。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <returns>结构化迁移结果。</returns>
+    public async Task<ProjectMoveOperationResult> MoveProjectAsync(
+        string projectIdentifier,
+        string targetPathInput,
+        DirectoryMoveOptions? moveOptions = null,
+        bool pushMetaIfSynced = true,
+        CancellationToken cancellationToken = default)
+    {
+        string targetRelPath = RelativePathNormalizer.ToRelativePath(_config.DevRoot, targetPathInput);
+
+        if (pushMetaIfSynced && !IsLocalOnlyMode)
+        {
+            _ = await TrySyncMetaWithRemoteAsync(
+                networkTimeout: TimeSpan.FromSeconds(DEFAULT_AUTO_META_SYNC_TIMEOUT_SECONDS),
+                pushIfAhead: true,
+                cancellationToken: cancellationToken);
+        }
+
+        VaultRegistry preRegistry = await LoadRegistryAsync(cancellationToken);
+        ManagedProjectEntry project = ResolveProjectFromRegistryOrThrow(preRegistry, projectIdentifier);
+        string oldRelPath = RelativePathNormalizer.NormalizeRelativePath(project.RelPath);
+
+        if (RelativePathNormalizer.AreEquivalent(oldRelPath, targetRelPath))
+        {
+            return new ProjectMoveOperationResult
+            {
+                Succeeded = false,
+                Project = project,
+                OldRelPath = oldRelPath,
+                NewRelPath = targetRelPath,
+                ErrorMessage = _loc.GetString("relocate.error.same_path"),
+            };
+        }
+
+        if (RelativePathNormalizer.AreOverlappingOrNested(oldRelPath, targetRelPath))
+        {
+            return new ProjectMoveOperationResult
+            {
+                Succeeded = false,
+                Project = project,
+                OldRelPath = oldRelPath,
+                NewRelPath = targetRelPath,
+                ErrorMessage = _loc.GetString("relocate.error.nested_self"),
+            };
+        }
+
+        ManagedProjectEntry? conflictingProject = preRegistry.Projects.FirstOrDefault(other =>
+            !other.Archived
+            && !string.Equals(other.Id, project.Id, StringComparison.OrdinalIgnoreCase)
+            && RelativePathNormalizer.AreOverlappingOrNested(other.RelPath, targetRelPath));
+        if (conflictingProject is not null)
+        {
+            return new ProjectMoveOperationResult
+            {
+                Succeeded = false,
+                Project = project,
+                OldRelPath = oldRelPath,
+                NewRelPath = targetRelPath,
+                ErrorMessage = _loc.Format("relocate.error.overlap_project", targetRelPath, conflictingProject.RelPath),
+            };
+        }
+
+        string sourceLocalPath = RelativePathNormalizer.ResolveLocalPath(_config.DevRoot, oldRelPath);
+        string targetLocalPath = RelativePathNormalizer.ResolveLocalPath(_config.DevRoot, targetRelPath);
+
+        if (!Directory.Exists(sourceLocalPath))
+        {
+            return new ProjectMoveOperationResult
+            {
+                Succeeded = false,
+                Project = project,
+                OldRelPath = oldRelPath,
+                NewRelPath = targetRelPath,
+                ErrorMessage = _loc.Format("relocate.error.source_missing", oldRelPath),
+            };
+        }
+
+        if (Directory.Exists(targetLocalPath) || File.Exists(targetLocalPath))
+        {
+            return new ProjectMoveOperationResult
+            {
+                Succeeded = false,
+                Project = project,
+                OldRelPath = oldRelPath,
+                NewRelPath = targetRelPath,
+                ErrorMessage = _loc.Format("relocate.error.target_exists", targetRelPath),
+            };
+        }
+
+        await using ProjectLock projectLock = await ProjectLock.AcquireAsync(
+            Paths.VaultRoot,
+            project.Id,
+            cancellationToken: cancellationToken);
+
+        DirectoryMoveResult moveResult = await ProjectDirectoryMover.MoveAsync(
+            sourceLocalPath,
+            targetLocalPath,
+            moveOptions,
+            cancellationToken);
+        if (!moveResult.Succeeded)
+        {
+            return new ProjectMoveOperationResult
+            {
+                Succeeded = false,
+                Project = project,
+                OldRelPath = oldRelPath,
+                NewRelPath = targetRelPath,
+                MoveResult = moveResult,
+                ErrorMessage = moveResult.ErrorMessage ?? _loc.GetString("relocate.error.move_failed"),
+            };
+        }
+
+        ManagedProjectEntry updatedEntry;
+        await using (ProjectLock metaLock = await ProjectLock.AcquireAsync(
+            Paths.VaultRoot,
+            META_LOCK_KEY,
+            cancellationToken: cancellationToken))
+        {
+            await EnsureMetaWorktreeReadyAsync(cancellationToken);
+            if (pushMetaIfSynced && !IsLocalOnlyMode)
+            {
+                await TryFetchAndSyncMetaUnlockedAsync(networkTimeout: null, cancellationToken);
+            }
+
+            VaultRegistry registry = await LoadRegistryAsync(cancellationToken);
+            ProjectRelocationHistory history = await LoadRelocationHistoryAsync(cancellationToken);
+            ManagedProjectEntry target = registry.FindById(project.Id)
+                ?? throw new KeyNotFoundException($"注册表中未找到受管工程: {project.Id}");
+
+            string currentRecordedOld = RelativePathNormalizer.NormalizeRelativePath(target.RelPath);
+            string oldLeaf = currentRecordedOld.Split('/').Last();
+            string newLeaf = targetRelPath.Split('/').Last();
+            DateTimeOffset movedAtUtc = DateTimeOffset.UtcNow;
+
+            target.RelPath = targetRelPath;
+            if (!string.Equals(oldLeaf, newLeaf, StringComparison.Ordinal))
+            {
+                target.DisplayName = newLeaf;
+            }
+
+            target.RelPathRevision = Math.Max(0, target.RelPathRevision) + 1;
+            target.RelPathUpdatedAtUtc = movedAtUtc;
+
+            history.AddRecord(new ProjectRelocationRecord
+            {
+                ProjectId = target.Id,
+                FromRelPath = currentRecordedOld,
+                ToRelPath = targetRelPath,
+                Revision = target.RelPathRevision,
+                MovedAtUtc = movedAtUtc,
+                DeviceId = _config.DeviceId,
+                DeviceName = _config.DeviceName,
+            });
+
+            _ = registry.Deduplicate();
+            await InverFileStore.WriteJsonAtomicAsync(Paths.RegistryFilePath, registry, cancellationToken);
+            await InverFileStore.WriteJsonAtomicAsync(Paths.RelocationsFilePath, history, cancellationToken);
+            _ = await CommitWorktreeIfChangedAsync(
+                Paths.MetaWorktreePath,
+                $"inver: 迁移受管工程路径 {currentRecordedOld} -> {targetRelPath}",
+                amendIfSingleRootCommit: false,
+                cancellationToken: cancellationToken);
+
+            if (pushMetaIfSynced && !IsLocalOnlyMode)
+            {
+                await PushMetaWithRetryUnlockedAsync(cancellationToken);
+            }
+
+            updatedEntry = target;
+        }
+
+        await TryUpdateManifestRelPathUnlockedAsync(updatedEntry, oldRelPath, targetRelPath, pushMetaIfSynced, cancellationToken);
+
+        return new ProjectMoveOperationResult
+        {
+            Succeeded = true,
+            Project = updatedEntry,
+            OldRelPath = oldRelPath,
+            NewRelPath = targetRelPath,
+            MoveResult = moveResult,
+        };
+    }
+
+    /// <summary>
+    /// 在已持有工程锁的情况下，为远端同步检测到待迁移的受管工程落地本机磁盘目录移动。
+    /// </summary>
+    internal async Task<DirectoryMoveResult> ApplyPendingRelocationUnlockedAsync(
+        ManagedProjectEntry project,
+        RelocationState relocation,
+        DirectoryMoveOptions? moveOptions,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        ArgumentNullException.ThrowIfNull(relocation);
+
+        string targetLocalPath = RelativePathNormalizer.ResolveLocalPath(_config.DevRoot, project.RelPath);
+        if (!relocation.IsPending || string.IsNullOrWhiteSpace(relocation.SourceLocalPath))
+        {
+            return new DirectoryMoveResult
+            {
+                Succeeded = true,
+                UsedAtomicMove = false,
+            };
+        }
+
+        if (relocation.HasConflict)
+        {
+            return new DirectoryMoveResult
+            {
+                Succeeded = false,
+                ErrorMessage = _loc.Format("status.pending_relocation.conflict_summary", relocation.SourceRelPath ?? string.Empty, project.RelPath),
+            };
+        }
+
+        DirectoryMoveResult moveResult = await ProjectDirectoryMover.MoveAsync(
+            relocation.SourceLocalPath,
+            targetLocalPath,
+            moveOptions,
+            cancellationToken);
+        if (!moveResult.Succeeded)
+        {
+            return moveResult;
+        }
+
+        return moveResult;
     }
 
     /// <summary>
@@ -765,10 +1022,19 @@ public sealed class VaultRepository
         string localRepoPath = RelativePathNormalizer.ResolveLocalPath(_config.DevRoot, project.RelPath);
         string worktreePath = Paths.GetProjectWorktreePath(project.Id);
 
+        VaultRegistry registry = await LoadRegistryAsync(cancellationToken);
+        ProjectRelocationHistory history = await LoadRelocationHistoryAsync(cancellationToken);
+        RelocationState relocation = DetectRelocationState(project, localRepoPath, registry, history);
+
         ContextGitState contextState = await InspectContextStateAsync(project, worktreePath, cancellationToken);
-        string? anchorCommitSha = contextState.Manifest?.Anchor?.CommitSha;
+        string? anchorCommitSha = contextState.Manifest?.Anchor is { IsUnborn: false } anchor
+            ? anchor.CommitSha
+            : null;
+        string inspectRepoPath = relocation.IsPending && !relocation.HasConflict && !string.IsNullOrWhiteSpace(relocation.SourceLocalPath)
+            ? relocation.SourceLocalPath
+            : localRepoPath;
         RepoGitState repoState = await _repoInspector.InspectAsync(
-            localRepoPath,
+            inspectRepoPath,
             anchorCommitSha: anchorCommitSha,
             fetchRemote: fetchRemotes,
             cancellationToken: cancellationToken);
@@ -781,7 +1047,8 @@ public sealed class VaultRepository
             contextState,
             _config.DeviceId,
             IsLocalOnlyMode,
-            _loc);
+            _loc,
+            relocation);
     }
 
     /// <summary>
@@ -816,6 +1083,7 @@ public sealed class VaultRepository
         }
 
         VaultRegistry registry = await LoadRegistryAsync(cancellationToken);
+        ProjectRelocationHistory history = await LoadRelocationHistoryAsync(cancellationToken);
         HashSet<string>? enabledFilter = _config.EnabledProjects.Count > 0
             ? new HashSet<string>(_config.EnabledProjects, StringComparer.OrdinalIgnoreCase)
             : null;
@@ -843,11 +1111,17 @@ public sealed class VaultRepository
                 ManagedProjectEntry project = activeProjects[index];
                 string localRepoPath = RelativePathNormalizer.ResolveLocalPath(_config.DevRoot, project.RelPath);
                 string worktreePath = Paths.GetProjectWorktreePath(project.Id);
+                RelocationState relocation = DetectRelocationState(project, localRepoPath, registry, history);
 
                 ContextGitState contextState = await InspectContextStateAsync(project, worktreePath, ct);
-                string? anchorCommitSha = contextState.Manifest?.Anchor?.CommitSha;
+                string? anchorCommitSha = contextState.Manifest?.Anchor is { IsUnborn: false } anchor
+                    ? anchor.CommitSha
+                    : null;
+                string inspectRepoPath = relocation.IsPending && !relocation.HasConflict && !string.IsNullOrWhiteSpace(relocation.SourceLocalPath)
+                    ? relocation.SourceLocalPath
+                    : localRepoPath;
                 RepoGitState repoState = await _repoInspector.InspectAsync(
-                    localRepoPath,
+                    inspectRepoPath,
                     anchorCommitSha: anchorCommitSha,
                     fetchRemote: fetchCodeRemotes,
                     cancellationToken: ct);
@@ -860,10 +1134,147 @@ public sealed class VaultRepository
                     contextState,
                     _config.DeviceId,
                     IsLocalOnlyMode,
-                    _loc);
+                    _loc,
+                    relocation);
             });
 
         return results;
+    }
+
+    private ManagedProjectEntry ResolveProjectFromRegistryOrThrow(VaultRegistry registry, string projectIdentifier)
+    {
+        ManagedProjectEntry? byId = registry.FindById(projectIdentifier);
+        if (byId is not null)
+        {
+            return byId;
+        }
+
+        string relPath = RelativePathNormalizer.ToRelativePath(_config.DevRoot, projectIdentifier);
+        ManagedProjectEntry? byPath = registry.FindByRelativePath(relPath);
+        if (byPath is not null)
+        {
+            return byPath;
+        }
+
+        throw new KeyNotFoundException($"注册表中未找到受管工程: {projectIdentifier}");
+    }
+
+    private RelocationState DetectRelocationState(
+        ManagedProjectEntry project,
+        string currentLocalRepoPath,
+        VaultRegistry registry,
+        ProjectRelocationHistory history)
+    {
+        if (history.Entries.Count == 0)
+        {
+            return new RelocationState();
+        }
+
+        IEnumerable<string> occupiedPaths = registry.Projects
+            .Where(other => !other.Archived && !string.Equals(other.Id, project.Id, StringComparison.OrdinalIgnoreCase))
+            .Select(other => other.RelPath);
+
+        IReadOnlyList<string> candidates = history.GetCandidateSourcePaths(project.Id, project.RelPath, occupiedPaths);
+        if (candidates.Count == 0)
+        {
+            return new RelocationState();
+        }
+
+        string? foundRelPath = null;
+        string? foundFullPath = null;
+        foreach (string candidateRel in candidates)
+        {
+            string candidateFull = RelativePathNormalizer.ResolveLocalPath(_config.DevRoot, candidateRel);
+            if (Directory.Exists(candidateFull))
+            {
+                foundRelPath = candidateRel;
+                foundFullPath = candidateFull;
+                break;
+            }
+        }
+
+        if (foundRelPath is null || foundFullPath is null)
+        {
+            return new RelocationState();
+        }
+
+        bool currentExists = Directory.Exists(currentLocalRepoPath);
+        return new RelocationState
+        {
+            IsPending = true,
+            HasConflict = currentExists,
+            SourceRelPath = foundRelPath,
+            SourceLocalPath = foundFullPath,
+        };
+    }
+
+    private async Task TryUpdateManifestRelPathUnlockedAsync(
+        ManagedProjectEntry project,
+        string oldRelPath,
+        string newRelPath,
+        bool pushIfSynced,
+        CancellationToken cancellationToken)
+    {
+        string worktreePath = Paths.GetProjectWorktreePath(project.Id);
+        if (!Directory.Exists(worktreePath) || !File.Exists(Path.Combine(worktreePath, ".git")))
+        {
+            return;
+        }
+
+        ProjectManifest? manifest = await ContextSpaceLayout.LoadManifestAsync(worktreePath, cancellationToken);
+        if (manifest is null || string.Equals(manifest.RelPath, newRelPath, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        GitCommandResult preStatus = await _git.RunAsync(
+            ["-C", worktreePath, "status", "--porcelain=v1"],
+            cancellationToken: cancellationToken);
+        bool wasClean = preStatus.IsSuccess && string.IsNullOrWhiteSpace(preStatus.StandardOutput);
+
+        manifest.RelPath = newRelPath;
+        await ContextSpaceLayout.SaveManifestAsync(worktreePath, manifest, cancellationToken);
+
+        // 若上下文工作树原本干净，仅将 manifest.json 路径更新单独提交（并按需推送），确保迁移后本机与远端均保持 Aligned 而不夹带用户草稿。
+        if (!wasClean)
+        {
+            return;
+        }
+
+        GitCommandResult addManifest = await _git.RunAsync(
+            ["-C", worktreePath, "add", "--", ContextSpaceLayout.MANIFEST_FILE_NAME],
+            cancellationToken: cancellationToken);
+        if (!addManifest.IsSuccess)
+        {
+            return;
+        }
+
+        GitCommandResult commitManifest = await _git.RunAsync(
+            [
+                "-C", worktreePath,
+                "-c", $"user.name={GetCommitterName()}",
+                "-c", $"user.email={DEFAULT_COMMITTER_EMAIL}",
+                "commit", "-m", $"inver: 更新工程迁移路径 {oldRelPath} -> {newRelPath}",
+            ],
+            cancellationToken: cancellationToken);
+        if (!commitManifest.IsSuccess || !pushIfSynced || IsLocalOnlyMode)
+        {
+            return;
+        }
+
+        string localRef = $"refs/heads/{project.Branch}";
+        string remoteRef = $"refs/remotes/{REMOTE_ORIGIN_NAME}/{project.Branch}";
+        (string? localSha, string? remoteSha) = await ResolveTwoRefsAsync(localRef, remoteRef, cancellationToken);
+        (_, int behind) = await ComputeBranchDivergenceAsync(
+            localSha is not null,
+            remoteSha is not null,
+            localRef,
+            remoteRef,
+            cancellationToken);
+        if (behind == 0)
+        {
+            _ = await RunPushBranchAsync(project.Branch, networkTimeout: null, cancellationToken);
+        }
     }
 
     private async Task<ManagedProjectEntry> ResolveRegisteredProjectOrThrowAsync(
@@ -1617,8 +2028,9 @@ public sealed class VaultRepository
             return;
         }
 
-        // 多设备各自注册工程导致 meta 分叉时，先尝试普通三方合并，若 registry/vault.meta 冲突则按结构化语义自动自愈合并。
+        // 多设备各自注册或迁移工程导致 meta 分叉时，先尝试普通三方合并，若冲突则按结构化语义自动自愈合并。
         VaultRegistry localRegistry = await LoadRegistryAsync(cancellationToken);
+        ProjectRelocationHistory localRelocations = await LoadRelocationHistoryAsync(cancellationToken);
         VaultMeta localMeta = await LoadVaultMetaAsync(cancellationToken);
 
         GitCommandResult mergeResult = await _git.RunAsync(
@@ -1635,12 +2047,27 @@ public sealed class VaultRepository
         }
 
         VaultRegistry? remoteRegistry = await TryReadJsonFromRefAsync<VaultRegistry>(remoteMetaRef, "registry.json", cancellationToken);
+        ProjectRelocationHistory? remoteRelocations = await TryReadJsonFromRefAsync<ProjectRelocationHistory>(remoteMetaRef, "relocations.json", cancellationToken);
         VaultMeta? remoteMeta = await TryReadJsonFromRefAsync<VaultMeta>(remoteMetaRef, "vault.meta.json", cancellationToken);
 
+        IReadOnlyList<ProjectRelocationRecord> syntheticRelocations = [];
         if (remoteRegistry is not null)
         {
-            VaultRegistry mergedRegistry = VaultRegistry.Merge(localRegistry, remoteRegistry);
-            await InverFileStore.WriteJsonAtomicAsync(Paths.RegistryFilePath, mergedRegistry, cancellationToken);
+            VaultRegistryMergeResult mergedRegistry = VaultRegistry.MergeWithRelocations(localRegistry, remoteRegistry);
+            syntheticRelocations = mergedRegistry.SyntheticRelocations;
+            await InverFileStore.WriteJsonAtomicAsync(Paths.RegistryFilePath, mergedRegistry.Registry, cancellationToken);
+        }
+
+        if (remoteRelocations is not null
+            || localRelocations.Entries.Count > 0
+            || syntheticRelocations.Count > 0
+            || File.Exists(Paths.RelocationsFilePath))
+        {
+            ProjectRelocationHistory mergedRelocations = ProjectRelocationHistory.Merge(
+                localRelocations,
+                remoteRelocations ?? new ProjectRelocationHistory(),
+                syntheticRelocations);
+            await InverFileStore.WriteJsonAtomicAsync(Paths.RelocationsFilePath, mergedRelocations, cancellationToken);
         }
 
         if (remoteMeta is not null)
@@ -1810,4 +2237,40 @@ public sealed class VaultMetaSyncResult
     /// 补推失败时的警告摘要。
     /// </summary>
     public string? PushWarningMessage { get; init; }
+}
+
+/// <summary>
+/// 发起端执行受管工程跨目录迁移的结构化结果。
+/// </summary>
+public sealed class ProjectMoveOperationResult
+{
+    /// <summary>
+    /// 指示工程迁移及元数据更新是否完整成功。
+    /// </summary>
+    public bool Succeeded { get; init; }
+
+    /// <summary>
+    /// 目标受管工程条目（成功时包含更新后的相对路径与修订号）。
+    /// </summary>
+    public ManagedProjectEntry Project { get; init; } = new();
+
+    /// <summary>
+    /// 迁移前的规范化相对路径。
+    /// </summary>
+    public string OldRelPath { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 迁移后的规范化相对路径。
+    /// </summary>
+    public string NewRelPath { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 底层目录移动与回滚执行详情（在前置校验拦截时为 <c>null</c>）。
+    /// </summary>
+    public DirectoryMoveResult? MoveResult { get; init; }
+
+    /// <summary>
+    /// 失败或取消时的说明文本。
+    /// </summary>
+    public string? ErrorMessage { get; init; }
 }
