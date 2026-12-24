@@ -103,7 +103,13 @@ function Resolve-SourceBinary {
 
     Write-Host "[Inver] Fetching checksum manifest: $checksumUrl"
     $checksumResponse = Invoke-WebRequest -Uri $checksumUrl -UseBasicParsing
-    $expectedHash = Resolve-ExpectedSha256 -ManifestContent $checksumResponse.Content -AssetName $assetName
+    # GitHub Releases 对 SHA256SUMS.txt 返回 application/octet-stream，PowerShell 会将 Content 解析为 byte[]。
+    $manifestContent = if ($checksumResponse.Content -is [byte[]]) {
+        [System.Text.Encoding]::UTF8.GetString($checksumResponse.Content)
+    } else {
+        [string]$checksumResponse.Content
+    }
+    $expectedHash = Resolve-ExpectedSha256 -ManifestContent $manifestContent -AssetName $assetName
     if ([string]::IsNullOrWhiteSpace($expectedHash)) {
         throw "SHA256SUMS.txt does not contain an entry for '$assetName'. Installation aborted."
     }
