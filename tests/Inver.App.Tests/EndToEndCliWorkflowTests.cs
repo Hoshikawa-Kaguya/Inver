@@ -208,7 +208,7 @@ public sealed class EndToEndCliWorkflowTests : IDisposable
 
             // 3. 设备 B 直接执行 `inver scan`：应自动先同步 meta，将 FromA 正确标为 [已纳管]，仅 LocalOnlyB 为 [未纳管]。
             Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, configB);
-            (int scanCode, string scanOut) = await CaptureStdoutAsync(() => cliB.ExecuteAsync(["scan"]));
+            (int scanCode, string scanOut) = await CaptureStdoutAsync(() => cliB.ExecuteAsync(["--lang", "zh-CN", "scan"]));
             Assert.Equal(0, scanCode);
             Assert.Contains("[已纳管] Projects/FromA", scanOut, StringComparison.Ordinal);
             Assert.Contains("[未纳管] Projects/LocalOnlyB", scanOut, StringComparison.Ordinal);
@@ -232,7 +232,7 @@ public sealed class EndToEndCliWorkflowTests : IDisposable
 
             // 5. 模拟基准远端离线：设备 B 执行 `inver scan` 仍应返回 0 并在首行输出离线降级警告。
             ForceDeleteDirectory(remoteVaultBare);
-            (int offlineScanCode, string offlineScanOut) = await CaptureStdoutAsync(() => cliB.ExecuteAsync(["scan"]));
+            (int offlineScanCode, string offlineScanOut) = await CaptureStdoutAsync(() => cliB.ExecuteAsync(["--lang", "zh-CN", "scan"]));
             Assert.Equal(0, offlineScanCode);
             Assert.StartsWith("[警告] 未能连接基准远端", offlineScanOut, StringComparison.Ordinal);
             Assert.Contains("[已纳管] Projects/FromA2", offlineScanOut, StringComparison.Ordinal);

@@ -1,6 +1,7 @@
 using System.Text;
 using Inver.Core.Configuration;
 using Inver.Core.Domain;
+using Inver.Core.Localization;
 using Inver.Core.Security;
 using Inver.Core.Sync;
 using Inver.Git;
@@ -430,14 +431,23 @@ public sealed class SyncEngineIntegrationTests : IDisposable
             Mode = VaultMode.Synced,
         };
 
-        VaultRepository vault = new(config, _git);
+        LocalizationService loc = new(LocalizationService.ZH_CN);
+        RepoInspector inspector = new(_git, loc);
+        VaultRepository vault = new(config, _git, inspector, loc);
         await vault.InitializeVaultAsync();
         ManagedProjectEntry project = await vault.RegisterProjectAsync("Projects/Demo");
         (string wtPath, _) = await vault.InitializeProjectSpaceAsync(project.Id);
 
-        CrossPlatformKeyStore keyStore = new(config.VaultPath, forceFileFallback: true);
-        ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore);
-        SyncEngine engine = new(config, _git, vault, leakScanner: new SecretLeakScanner(), secretSyncHook: secretHook);
+        CrossPlatformKeyStore keyStore = new(config.VaultPath, forceFileFallback: true, localization: loc);
+        ProjectSecretManager secretHook = new(ct => vault.LoadVaultMetaAsync(ct), keyStore, loc);
+        SyncEngine engine = new(
+            config,
+            _git,
+            vault,
+            repoInspector: inspector,
+            leakScanner: new SecretLeakScanner(),
+            secretSyncHook: secretHook,
+            localization: loc);
 
         return (vault, engine, repoPath, project, wtPath);
     }
@@ -486,29 +496,36 @@ public sealed class SyncEngineIntegrationTests : IDisposable
             Mode = VaultMode.Synced,
         };
 
-        VaultRepository vaultA = new(configA, _git);
+        LocalizationService loc = new(LocalizationService.ZH_CN);
+        RepoInspector inspector = new(_git, loc);
+
+        VaultRepository vaultA = new(configA, _git, inspector, loc);
         await vaultA.InitializeVaultAsync();
         ManagedProjectEntry project = await vaultA.RegisterProjectAsync("Projects/Demo");
         (string wtA, _) = await vaultA.InitializeProjectSpaceAsync(project.Id);
 
-        VaultRepository vaultB = new(configB, _git);
+        VaultRepository vaultB = new(configB, _git, inspector, loc);
         await vaultB.InitializeVaultAsync();
 
-        CrossPlatformKeyStore keyStoreA = new(configA.VaultPath, forceFileFallback: true);
-        CrossPlatformKeyStore keyStoreB = new(configB.VaultPath, forceFileFallback: true);
+        CrossPlatformKeyStore keyStoreA = new(configA.VaultPath, forceFileFallback: true, localization: loc);
+        CrossPlatformKeyStore keyStoreB = new(configB.VaultPath, forceFileFallback: true, localization: loc);
 
         SyncEngine engineA = new(
             configA,
             _git,
             vaultA,
+            repoInspector: inspector,
             leakScanner: new SecretLeakScanner(),
-            secretSyncHook: new ProjectSecretManager(ct => vaultA.LoadVaultMetaAsync(ct), keyStoreA));
+            secretSyncHook: new ProjectSecretManager(ct => vaultA.LoadVaultMetaAsync(ct), keyStoreA, loc),
+            localization: loc);
         SyncEngine engineB = new(
             configB,
             _git,
             vaultB,
+            repoInspector: inspector,
             leakScanner: new SecretLeakScanner(),
-            secretSyncHook: new ProjectSecretManager(ct => vaultB.LoadVaultMetaAsync(ct), keyStoreB));
+            secretSyncHook: new ProjectSecretManager(ct => vaultB.LoadVaultMetaAsync(ct), keyStoreB, loc),
+            localization: loc);
 
         return (vaultA, engineA, repoA, wtA, vaultB, engineB, repoB, project, keyStoreA, keyStoreB);
     }

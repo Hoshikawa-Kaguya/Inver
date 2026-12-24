@@ -189,6 +189,16 @@ public sealed class StdioMcpServerAndIpcTests : IDisposable
             AutoLaunchTui = AutoLaunchTuiMode.Always,
         };
 
+        // 0. 无桌面终端环境时应安全跳过拉起，不调用终端启动器。
+        int headlessLaunchCount = 0;
+        TuiIpcCoordinator headlessCoordinator = new(
+            vaultDir,
+            (_, _) => headlessLaunchCount++,
+            desktopCapabilityProbe: () => false);
+        TuiEnsureOutcome headlessOutcome = await headlessCoordinator.EnsureTuiRunningAsync(config, "proj-0", false, "inver");
+        Assert.Equal(TuiEnsureOutcome.SkippedNoDesktopEnvironment, headlessOutcome);
+        Assert.Equal(0, headlessLaunchCount);
+
         int launchCount = 0;
         string? launchedFocusId = null;
         TuiIpcCoordinator coordinator = new(
@@ -197,7 +207,8 @@ public sealed class StdioMcpServerAndIpcTests : IDisposable
             {
                 launchCount++;
                 launchedFocusId = focusId;
-            });
+            },
+            desktopCapabilityProbe: () => true);
 
         // 1. TUI 未运行时，首次调用拉起一次；同会话第二次调用不再重复拉起。
         TuiEnsureOutcome first = await coordinator.EnsureTuiRunningAsync(config, "proj-1", false, "inver");
@@ -214,7 +225,10 @@ public sealed class StdioMcpServerAndIpcTests : IDisposable
         server.Start();
 
         int secondLaunchCount = 0;
-        TuiIpcCoordinator secondCoordinator = new(vaultDir, (_, _) => secondLaunchCount++);
+        TuiIpcCoordinator secondCoordinator = new(
+            vaultDir,
+            (_, _) => secondLaunchCount++,
+            desktopCapabilityProbe: () => true);
 
         TuiEnsureOutcome focused = await secondCoordinator.EnsureTuiRunningAsync(config, "proj-2", false, "inver");
         TuiIpcMessage received = await receivedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));

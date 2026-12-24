@@ -23,6 +23,7 @@ public sealed class TuiIpcCoordinator
 
     private readonly string _pipeName;
     private readonly Action<string, string?> _terminalLauncher;
+    private readonly Func<bool> _desktopCapabilityProbe;
     private int _hasAutoLaunchedOnce;
 
     /// <summary>
@@ -30,10 +31,15 @@ public sealed class TuiIpcCoordinator
     /// </summary>
     /// <param name="vaultPath">本机基准库路径，用于派生本机唯一管道名。</param>
     /// <param name="terminalLauncher">可选的自定义终端拉起委托（便于单元测试隔离，默认调用平台桌面终端）。</param>
-    public TuiIpcCoordinator(string vaultPath, Action<string, string?>? terminalLauncher = null)
+    /// <param name="desktopCapabilityProbe">可选的桌面终端能力探测委托（便于无头环境单元测试隔离，默认按当前平台与环境变量探测）。</param>
+    public TuiIpcCoordinator(
+        string vaultPath,
+        Action<string, string?>? terminalLauncher = null,
+        Func<bool>? desktopCapabilityProbe = null)
     {
         _pipeName = GetPipeName(vaultPath);
         _terminalLauncher = terminalLauncher ?? LaunchIndependentTerminalWindow;
+        _desktopCapabilityProbe = desktopCapabilityProbe ?? HasDesktopTerminalCapability;
     }
 
     /// <summary>
@@ -131,7 +137,7 @@ public sealed class TuiIpcCoordinator
             return TuiEnsureOutcome.SkippedNoAttentionNeeded;
         }
 
-        if (!HasDesktopTerminalCapability())
+        if (!_desktopCapabilityProbe())
         {
             return TuiEnsureOutcome.SkippedNoDesktopEnvironment;
         }

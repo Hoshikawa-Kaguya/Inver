@@ -108,6 +108,7 @@ public sealed class VaultRepository
         if (isNewBare || metaMissing || fetchRemote)
         {
             await ConfigureRemoteAsync(cancellationToken);
+            await ConfigureBareLineEndingPolicyAsync(cancellationToken);
         }
 
         try
@@ -146,6 +147,7 @@ public sealed class VaultRepository
             await DeleteOrQuarantineDirectoryAsync(Paths.BareRepoPath, cancellationToken);
             await CreateBareRepositoryAsync(cancellationToken);
             await ConfigureRemoteAsync(cancellationToken);
+            await ConfigureBareLineEndingPolicyAsync(cancellationToken);
             (await FetchBareOriginAsync(cancellationToken)).EnsureSuccess("重建后同步基准远端");
             await EnsureMetaWorktreeReadyAsync(cancellationToken);
         }
@@ -1341,6 +1343,15 @@ public sealed class VaultRepository
             ["--git-dir", Paths.BareRepoPath, "config", $"remote.{REMOTE_ORIGIN_NAME}.fetch", ORIGIN_FETCH_REFSPEC],
             cancellationToken: cancellationToken);
         refspecRes.EnsureSuccess("配置基准远端 fetch 映射");
+    }
+
+    private async Task ConfigureBareLineEndingPolicyAsync(CancellationToken cancellationToken)
+    {
+        // 基准库文档与 JSON 清单统一以 LF 持久化；关闭裸仓 autocrlf，避免 Windows 全局 core.autocrlf=true 在检出 worktree 时引入 CRLF 噪音。
+        GitCommandResult autocrlfRes = await _git.RunAsync(
+            ["--git-dir", Paths.BareRepoPath, "config", "core.autocrlf", "false"],
+            cancellationToken: cancellationToken);
+        autocrlfRes.EnsureSuccess("配置基准库行尾策略");
     }
 
     private Task<GitCommandResult> FetchBareOriginAsync(CancellationToken cancellationToken) =>
