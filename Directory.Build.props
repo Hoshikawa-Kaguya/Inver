@@ -11,7 +11,7 @@
     <!-- .NET SDK 内置 SourceLink 尚不兼容 Git SHA-256（64 位提交哈希），关闭自动 Git 源查询以保障构建与单文件发布。 -->
     <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
     <!-- 全局唯一版本号来源：统一派生所有程序集元数据、CLI、TUI 与 MCP Server 版本；支持构建或发布时通过 -p:Version=x.y.z 覆盖。 -->
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <Authors>Hoshikawa-Kaguya</Authors>
     <Product>Inver</Product>
     <Copyright>Copyright (c) 2026 Hoshikawa-Kaguya</Copyright>

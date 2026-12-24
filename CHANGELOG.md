@@ -2,6 +2,17 @@
 
 本文件遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本 2.0.0](https://semver.org/lang/zh-CN/) 规范记录 Inver 的重要版本变更。
 
+## [0.1.1] - 2026-12-25
+
+### Added
+
+- **受控切换上下文锚点分支**：新增 `sync.branchSwitchPush` 本机策略（`ask` / `auto` / `off`，默认 `ask`）与 `inver pull` / `inver push` / `inver sync` 的 `--allow-branch-switch` 选项；TUI 在遇到 `BranchMismatch` 时支持一键确认将上下文锚点切换至当前分支（`Push` / `Sync`）或仅拉取合并工程上下文（`Pull`），同时保持真实同分支分叉、脏工作区、未推代码、远端上下文领先与防泄漏护栏。
+
+### Fixed
+
+- **异名上游新分支安全探测与辅助推送**：识别跟踪异名主分支（如 `origin/main`）的新开发分支，避免因主分支前进误判 `RepoDiverged`，并在授权代码仓辅助推送时安全执行 `git push -u origin <当前分支>`，不会误推至主分支。
+- **安装脚本与跨平台发布修复**：修复 Windows 安装脚本解析 `SHA256SUMS.txt` 二进制流失败的问题，并拆分独立的 macOS 单实例发布流水线与跨平台 CI 兼容性修复。
+
 ## [0.1.0] - 2026-12-24
 
 首个公开发布版本。
