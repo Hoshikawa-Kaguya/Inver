@@ -231,6 +231,21 @@ public sealed class InverTuiHost
             Defer(TriggerOpenContextDirectory)();
         };
 
+        Button relocateProjectButton = new()
+        {
+            X = Pos.Right(openContextButton) + 2,
+            Y = Pos.AnchorEnd(ACTIVITY_LOG_HEIGHT + 2),
+            Text = _loc.GetString("tui.detail.btn.relocate"),
+            Enabled = false,
+            ShadowStyle = ShadowStyles.None,
+            HotKeySpecifier = (Rune)0xffff,
+        };
+        relocateProjectButton.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            Defer(TriggerRelocateProject)();
+        };
+
         TextView activityView = new()
         {
             X = 0,
@@ -244,7 +259,7 @@ public sealed class InverTuiHost
         };
 #pragma warning restore CS0618
 
-        detailFrame.Add(detailView, openContextButton, activityView);
+        detailFrame.Add(detailView, openContextButton, relocateProjectButton, activityView);
 
         StatusBar statusBar = BuildStatusBar(app, window);
 
@@ -266,6 +281,7 @@ public sealed class InverTuiHost
             [KeyCode.O] = Defer(TriggerConfig),
             [KeyCode.V] = Defer(TriggerUpdate),
             [KeyCode.F] = Defer(TriggerOpenContextDirectory),
+            [KeyCode.T] = Defer(TriggerRelocateProject),
             [KeyCode.F5] = Defer(() => TriggerRefresh(null, fetchRemotes: true)),
             [KeyCode.Q] = Defer(() => app.RequestStop(window)),
         };
@@ -282,6 +298,7 @@ public sealed class InverTuiHost
             ProjectListView = projectListView,
             DetailView = detailView,
             OpenContextButton = openContextButton,
+            RelocateProjectButton = relocateProjectButton,
             ActivityView = activityView,
             StatusBar = statusBar,
         };
@@ -687,6 +704,7 @@ public sealed class InverTuiHost
         int selected = _views.ProjectListView.SelectedItem ?? -1;
         string text;
         bool canOpenContext = false;
+        bool canRelocate = false;
         if (selected < 0 || selected >= _statuses.Count)
         {
             text = _loc.GetString("tui.detail.empty");
@@ -699,11 +717,162 @@ public sealed class InverTuiHost
             canOpenContext = status.Context.WorktreeExists
                 && !string.IsNullOrWhiteSpace(status.WorktreePath)
                 && Directory.Exists(status.WorktreePath);
+            canRelocate = status.LocalRepo.DirectoryExists
+                && status.Health != SyncHealth.MissingLocalRepo
+                && status.Health != SyncHealth.PendingRelocation;
         }
 
         _views.DetailView.Text = text;
         _views.DetailView.MoveHome();
         _views.OpenContextButton.Enabled = canOpenContext;
+        _views.RelocateProjectButton.Enabled = canRelocate;
+    }
+
+    private void TriggerRelocateProject()
+    {
+        if (_app is null)
+        {
+            return;
+        }
+
+        FourWayStatus? selected = GetSelectedManagedStatus();
+        if (selected is null)
+        {
+            ShowSelectProjectNotice();
+            return;
+        }
+
+        if (!selected.LocalRepo.DirectoryExists || selected.Health == SyncHealth.MissingLocalRepo)
+        {
+            _ = MessageBox.ErrorQuery(
+                _app,
+                _loc.GetString("tui.relocate.title"),
+                _loc.Format("tui.relocate.missing_local", selected.Project.RelPath),
+                _loc.GetString("tui.dialog.ok"));
+            return;
+        }
+
+        if (selected.Health == SyncHealth.PendingRelocation)
+        {
+            _ = MessageBox.Query(
+                _app,
+                _loc.GetString("tui.relocate.title"),
+                $"{selected.Summary}\n\n{selected.RecommendedAction}",
+                _loc.GetString("tui.dialog.ok"));
+            return;
+        }
+
+        string? targetRelPath = SyncBlockDialogs.ShowRelocateProjectDialog(_app, selected.Project, _loc);
+        if (string.IsNullOrWhiteSpace(targetRelPath))
+        {
+            return;
+        }
+
+        if (!TryBeginBusy())
+        {
+            AppendActivity(_loc.GetString("tui.status.busy_ignored"));
+            return;
+        }
+
+        AppendActivity(_loc.Format("tui.status.busy", $"move {selected.Project.RelPath} -> {targetRelPath}"));
+
+        _ = Task.Run(async () =>
+        {
+            bool busyReleased = false;
+            try
+            {
+                VaultRepository vault = new(_config, _git, _repoInspector, _loc);
+                DirectoryMoveOptions moveOptions = new()
+                {
+                    ResolveRollbackConflictAsync = CreateTuiRollbackConflictResolver(),
+                };
+
+                ProjectMoveOperationResult result = await vault.MoveProjectAsync(
+                    selected.Project.Id,
+                    targetRelPath,
+                    moveOptions,
+                    pushMetaIfSynced: true);
+
+                EndBusy();
+                busyReleased = true;
+
+                _app.Invoke(() =>
+                {
+                    if (result.Succeeded)
+                    {
+                        AppendActivity(_loc.Format("tui.relocate.done", result.OldRelPath, result.NewRelPath));
+                        TriggerRefresh(selected.Project.Id, fetchRemotes: false);
+                        return;
+                    }
+
+                    string errText = result.ErrorMessage ?? _loc.GetString("relocate.error.move_failed");
+                    if (result.MoveResult is { RolledBack: true } rollback)
+                    {
+                        errText += "\n" + _loc.Format(
+                            "relocate.rollback.summary",
+                            rollback.RestoredFileCount,
+                            rollback.RollbackOverwrittenCount,
+                            rollback.RollbackSkippedFiles.Count);
+                    }
+
+                    AppendActivity(_loc.Format("cli.error.prefix", errText));
+                    _ = MessageBox.ErrorQuery(
+                        _app,
+                        _loc.GetString("tui.relocate.title"),
+                        errText,
+                        _loc.GetString("tui.dialog.ok"));
+                    TriggerRefresh(selected.Project.Id, fetchRemotes: false);
+                });
+            }
+            catch (Exception ex) when (IsHandledOperationalException(ex))
+            {
+                AppendActivity(_loc.Format("cli.error.prefix", ex.Message));
+                EndBusy();
+                busyReleased = true;
+                _app.Invoke(() =>
+                {
+                    _ = MessageBox.ErrorQuery(
+                        _app,
+                        _loc.GetString("tui.relocate.title"),
+                        ex.Message,
+                        _loc.GetString("tui.dialog.ok"));
+                });
+            }
+            finally
+            {
+                if (!busyReleased)
+                {
+                    EndBusy();
+                }
+            }
+        });
+    }
+
+    private Func<RollbackConflictContext, CancellationToken, ValueTask<RollbackConflictDecision>> CreateTuiRollbackConflictResolver()
+    {
+        return async (context, _) =>
+        {
+            if (_app is null)
+            {
+                return RollbackConflictDecision.Skip;
+            }
+
+            TaskCompletionSource<RollbackConflictDecision> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _app.Invoke(() =>
+            {
+                try
+                {
+                    RollbackConflictDecision chosen = SyncBlockDialogs.ShowRollbackConflictDialog(_app, context, _loc);
+                    tcs.TrySetResult(chosen);
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            });
+
+            return await tcs.Task;
+        };
     }
 
     private void TriggerOpenContextDirectory()
@@ -979,7 +1148,9 @@ public sealed class InverTuiHost
         PullOptions pullOptions = explicitPullOptions ?? new PullOptions
         {
             SkipCodePull = !_config.Sync.AutoPullCode,
+            ResolveRelocationRollbackConflictAsync = CreateTuiRollbackConflictResolver(),
         };
+        pullOptions.ResolveRelocationRollbackConflictAsync ??= CreateTuiRollbackConflictResolver();
 
         AppendActivity(_loc.Format("tui.status.busy", $"{mode} {selected.Project.RelPath}"));
 
@@ -1089,18 +1260,20 @@ public sealed class InverTuiHost
             return;
         }
 
-        // 3. 代码仓已提交未推送阻断：若策略为 Ask，弹窗一键授权代码仓辅助推送（绝不自动 commit）。
+        // 3. 代码仓已提交未推送阻断（含首次提交尚未建立上游跟踪分支）：若策略为 Ask，弹窗一键授权代码仓辅助推送（绝不自动 commit）。
         if (result.Outcome == SyncOutcome.Blocked
             && mode is "push" or "sync"
             && !pushOptions.PushCodeRepo
             && _config.Sync.AssistedRepoPush == AssistedRepoPushPolicy.Ask
+            && !selected.LocalRepo.IsUnborn
             && !selected.LocalRepo.IsDirty
-            && selected.LocalRepo.AheadCount > 0)
+            && (selected.LocalRepo.AheadCount > 0 || selected.LocalRepo.HasUnpushedHeadWithoutUpstream))
         {
+            int aheadDisplayCount = selected.LocalRepo.AheadCount > 0 ? selected.LocalRepo.AheadCount : 1;
             int? confirm = MessageBox.Query(
                 _app,
                 _loc.GetString("tui.sync.prompt.push_repo_title"),
-                _loc.Format("tui.sync.prompt.push_repo_body", selected.Project.RelPath, selected.LocalRepo.AheadCount),
+                _loc.Format("tui.sync.prompt.push_repo_body", selected.Project.RelPath, aheadDisplayCount),
                 _loc.GetString("tui.dialog.cancel"),
                 _loc.GetString("tui.sync.prompt.push_repo_proceed"));
             if (confirm == 1)
@@ -1114,11 +1287,12 @@ public sealed class InverTuiHost
             return;
         }
 
-        // 4. 脏工作区阻断：若策略为 Ask，提供二次确认放行。
+        // 4. 脏工作区阻断：若策略为 Ask，提供二次确认放行（零提交初态已豁免）。
         if (result.Outcome == SyncOutcome.Blocked
             && mode is "push" or "sync"
             && !pushOptions.AllowDirty
             && _config.Sync.DirtyWorktreePush == DirtyWorktreePushPolicy.Ask
+            && !selected.LocalRepo.IsUnborn
             && selected.LocalRepo.IsDirty)
         {
             int? confirm = MessageBox.Query(
@@ -1252,8 +1426,8 @@ public sealed class InverTuiHost
         }
 
         List<FourWayStatus> snapshot = [.. _statuses];
-        List<FourWayStatus> targets = [.. snapshot.Where(s => s.Project.Initialized)];
-        if (targets.Count == 0)
+        List<FourWayStatus> eligible = [.. snapshot.Where(s => s.Project.Initialized || s.Health == SyncHealth.PendingRelocation)];
+        if (eligible.Count == 0)
         {
             _ = MessageBox.Query(
                 _app,
@@ -1269,6 +1443,9 @@ public sealed class InverTuiHost
             return;
         }
 
+        List<FourWayStatus> targets = mode == "push"
+            ? [.. snapshot.Where(s => s.Project.Initialized)]
+            : eligible;
         RunBatchSyncInBackground(mode, targets, snapshot.Count - targets.Count);
     }
 
@@ -1293,6 +1470,7 @@ public sealed class InverTuiHost
         PullOptions pullOptions = new()
         {
             SkipCodePull = !_config.Sync.AutoPullCode,
+            ResolveRelocationRollbackConflictAsync = CreateTuiRollbackConflictResolver(),
         };
 
         string modeLabel = mode.ToUpperInvariant();
@@ -1319,6 +1497,20 @@ public sealed class InverTuiHost
 
                     try
                     {
+                        if (item.Health == SyncHealth.MissingLocalRepo && mode is "pull" or "sync")
+                        {
+                            SyncOperationResult skippedResult = new()
+                            {
+                                Project = item.Project,
+                                Outcome = SyncOutcome.Skipped,
+                                Health = item.Health,
+                                Message = _loc.GetString("sync.batch_skipped_missing"),
+                            };
+                            summary.RecordResult(item, skippedResult);
+                            AppendActivity($"[{skippedResult.Outcome}] {item.Project.RelPath}: {skippedResult.Message}");
+                            continue;
+                        }
+
                         SyncOperationResult result = mode switch
                         {
                             "pull" => await engine.PullProjectAsync(item.Project.Id, pullOptions),
@@ -1430,7 +1622,10 @@ public sealed class InverTuiHost
             return;
         }
 
-        string shortSha = selected.Context.Manifest?.Anchor?.ShortSha ?? "unknown";
+        RepoAnchor? anchor = selected.Context.Manifest?.Anchor;
+        string shortSha = anchor is { IsUnborn: true }
+            ? _loc.GetString("health.unborn_sha")
+            : (string.IsNullOrWhiteSpace(anchor?.ShortSha) ? "unknown" : anchor.ShortSha);
         int? confirm = MessageBox.Query(
             _app,
             _loc.GetString("tui.sync.prompt.alert_title"),
@@ -2399,6 +2594,8 @@ public sealed class InverTuiHost
         public required TextView DetailView { get; init; }
 
         public required Button OpenContextButton { get; init; }
+
+        public required Button RelocateProjectButton { get; init; }
 
         public required TextView ActivityView { get; init; }
 #pragma warning restore CS0618

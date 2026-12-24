@@ -9,6 +9,7 @@ using Inver.Core.Domain;
 using Inver.Core.Import;
 using Inver.Core.Inspection;
 using Inver.Core.Localization;
+using Inver.Core.Paths;
 using Inver.Core.Security;
 using Inver.Core.Sync;
 using Inver.Git;
@@ -1545,21 +1546,22 @@ public static class SyncBlockDialogs
         ArgumentNullException.ThrowIfNull(loc);
 
         int total = statuses.Count;
-        int initialized = 0;
+        int eligible = 0;
         int needPull = 0;
         int needPush = 0;
         int aligned = 0;
         foreach (FourWayStatus status in statuses)
         {
-            if (!status.Project.Initialized)
+            if (!status.Project.Initialized && status.Health != SyncHealth.PendingRelocation)
             {
                 continue;
             }
 
-            initialized++;
+            eligible++;
             switch (status.Health)
             {
                 case SyncHealth.NeedPull:
+                case SyncHealth.PendingRelocation:
                     needPull++;
                     break;
                 case SyncHealth.NeedPush:
@@ -1571,8 +1573,8 @@ public static class SyncBlockDialogs
             }
         }
 
-        int uninitialized = total - initialized;
-        int attention = Math.Max(0, initialized - needPull - needPush - aligned);
+        int uninitialized = total - eligible;
+        int attention = Math.Max(0, eligible - needPull - needPush - aligned);
 
         using NonClosingModalDialog dialog = new()
         {
@@ -1593,7 +1595,7 @@ public static class SyncBlockDialogs
             Multiline = true,
             WordWrap = true,
             CanFocus = false,
-            Text = loc.Format("tui.batch.overview", initialized, total, uninitialized, needPull, needPush, aligned, attention),
+            Text = loc.Format("tui.batch.overview", eligible, total, uninitialized, needPull, needPush, aligned, attention),
         };
 
         string? selectedMode = null;
@@ -1732,6 +1734,255 @@ public static class SyncBlockDialogs
         app.Run(dialog);
     }
 
+    /// <summary>
+    /// 解析受管工程迁移输入框内容：支持完整目标相对路径，或以斜杠结尾表示目标父目录（自动保留原目录末段名称）。
+    /// </summary>
+    /// <param name="currentRelPath">受管工程当前相对路径。</param>
+    /// <param name="rawInput">用户输入的目标路径文本。</param>
+    /// <returns>规范化后的完整目标相对路径；格式无效时返回 <c>null</c>。</returns>
+    internal static string? TryResolveRelocateTargetInput(string currentRelPath, string rawInput)
+    {
+        if (string.IsNullOrWhiteSpace(rawInput))
+        {
+            return null;
+        }
+
+        string trimmed = rawInput.Trim();
+        try
+        {
+            bool endsWithSeparator = trimmed.EndsWith('/') || trimmed.EndsWith('\\');
+            if (endsWithSeparator)
+            {
+                string currentNormalized = RelativePathNormalizer.NormalizeRelativePath(currentRelPath);
+                string leafName = currentNormalized.Split('/').Last();
+                string parentPart = trimmed.TrimEnd('/', '\\');
+                string combined = string.IsNullOrWhiteSpace(parentPart)
+                    ? leafName
+                    : $"{parentPart}/{leafName}";
+                return RelativePathNormalizer.NormalizeRelativePath(combined);
+            }
+
+            return RelativePathNormalizer.NormalizeRelativePath(trimmed);
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 展示移动受管工程的目标相对路径输入与实时预览弹窗。
+    /// </summary>
+    /// <param name="app">当前 Terminal.Gui 应用实例。</param>
+    /// <param name="project">待移动的受管工程条目。</param>
+    /// <param name="loc">多语言服务。</param>
+    /// <returns>用户确认后的规范化目标相对路径；取消返回 <c>null</c>。</returns>
+    public static string? ShowRelocateProjectDialog(
+        IApplication app,
+        ManagedProjectEntry project,
+        ILocalizationService loc)
+    {
+        ArgumentNullException.ThrowIfNull(app);
+        ArgumentNullException.ThrowIfNull(project);
+        ArgumentNullException.ThrowIfNull(loc);
+
+        using NonClosingModalDialog dialog = new()
+        {
+            Title = loc.GetString("tui.relocate.title"),
+            Width = 82,
+            Height = 12,
+        };
+
+        Label currentLabel = new()
+        {
+            X = 1,
+            Y = 1,
+            Width = Dim.Fill(1),
+            Text = loc.Format("tui.relocate.current", project.RelPath),
+        };
+
+        Label inputPromptLabel = new()
+        {
+            X = 1,
+            Y = 3,
+            Width = Dim.Fill(1),
+            Text = loc.GetString("tui.relocate.label"),
+        };
+
+        TextField targetField = new()
+        {
+            X = 1,
+            Y = 4,
+            Width = Dim.Fill(1),
+            Text = project.RelPath,
+        };
+
+        Label previewLabel = new()
+        {
+            X = 1,
+            Y = 6,
+            Width = Dim.Fill(1),
+            Text = loc.Format("tui.relocate.preview", project.RelPath),
+        };
+
+        string? confirmedTarget = null;
+
+        Button moveBtn = new()
+        {
+            Text = loc.GetString("tui.relocate.btn.move"),
+            IsDefault = true,
+            Enabled = false,
+        };
+        Button cancelBtn = new()
+        {
+            Text = loc.GetString("tui.dialog.cancel"),
+        };
+
+        void RefreshPreview()
+        {
+            string? resolved = TryResolveRelocateTargetInput(project.RelPath, targetField.Text ?? string.Empty);
+            if (resolved is null)
+            {
+                previewLabel.Text = loc.GetString("tui.relocate.preview_invalid");
+                moveBtn.Enabled = false;
+                return;
+            }
+
+            previewLabel.Text = loc.Format("tui.relocate.preview", resolved);
+            moveBtn.Enabled = !RelativePathNormalizer.AreEquivalent(project.RelPath, resolved);
+        }
+
+        targetField.TextChanged += (_, _) => RefreshPreview();
+
+        moveBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            string? resolved = TryResolveRelocateTargetInput(project.RelPath, targetField.Text ?? string.Empty);
+            if (resolved is null || RelativePathNormalizer.AreEquivalent(project.RelPath, resolved))
+            {
+                return;
+            }
+
+            confirmedTarget = resolved;
+            app.RequestStop(dialog);
+        };
+        cancelBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            confirmedTarget = null;
+            app.RequestStop(dialog);
+        };
+
+        dialog.Add(currentLabel, inputPromptLabel, targetField, previewLabel);
+        dialog.AddButton(moveBtn);
+        dialog.AddButton(cancelBtn);
+        RefreshPreview();
+        targetField.SetFocus();
+        app.Run(dialog);
+
+        return confirmedTarget;
+    }
+
+    /// <summary>
+    /// 展示工程迁移中止回滚时遇到原位置同名新文件的冲突处理弹窗（覆盖 / 跳过 / 全部覆盖 / 全部跳过）。
+    /// </summary>
+    /// <param name="app">当前 Terminal.Gui 应用实例。</param>
+    /// <param name="context">冲突文件上下文。</param>
+    /// <param name="loc">多语言服务。</param>
+    /// <returns>用户选择的回滚冲突处理决策。</returns>
+    public static RollbackConflictDecision ShowRollbackConflictDialog(
+        IApplication app,
+        RollbackConflictContext context,
+        ILocalizationService loc)
+    {
+        ArgumentNullException.ThrowIfNull(app);
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(loc);
+
+        using NonClosingModalDialog dialog = new()
+        {
+            Title = loc.GetString("tui.rollback.title"),
+            Width = 82,
+            Height = 14,
+        };
+
+#pragma warning disable CS0618
+        TextView bodyView = new()
+#pragma warning restore CS0618
+        {
+            X = 1,
+            Y = 1,
+            Width = Dim.Fill(1),
+            Height = Dim.Fill(3),
+            ReadOnly = true,
+            Multiline = true,
+            WordWrap = true,
+            CanFocus = false,
+            Text = loc.Format(
+                "tui.rollback.body",
+                context.RelativePath,
+                context.ExistingSourceSizeBytes,
+                context.MovedFileSizeBytes),
+        };
+
+        RollbackConflictDecision chosen = RollbackConflictDecision.Skip;
+
+        void Pick(RollbackConflictDecision decision)
+        {
+            chosen = decision;
+            app.RequestStop(dialog);
+        }
+
+        Button skipBtn = new()
+        {
+            Text = loc.GetString("tui.rollback.btn.skip"),
+            IsDefault = true,
+        };
+        Button overwriteBtn = new()
+        {
+            Text = loc.GetString("tui.rollback.btn.overwrite"),
+        };
+        Button overwriteAllBtn = new()
+        {
+            Text = loc.GetString("tui.rollback.btn.overwrite_all"),
+        };
+        Button skipAllBtn = new()
+        {
+            Text = loc.GetString("tui.rollback.btn.skip_all"),
+        };
+
+        skipBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            Pick(RollbackConflictDecision.Skip);
+        };
+        overwriteBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            Pick(RollbackConflictDecision.Overwrite);
+        };
+        overwriteAllBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            Pick(RollbackConflictDecision.OverwriteAll);
+        };
+        skipAllBtn.Accepting += (_, args) =>
+        {
+            args.Handled = true;
+            Pick(RollbackConflictDecision.SkipAll);
+        };
+
+        dialog.Add(bodyView);
+        dialog.AddButton(skipBtn);
+        dialog.AddButton(overwriteBtn);
+        dialog.AddButton(overwriteAllBtn);
+        dialog.AddButton(skipAllBtn);
+        skipBtn.SetFocus();
+        app.Run(dialog);
+
+        return chosen;
+    }
+
     private static string FormatDisposition(ImportSecretDisposition disposition, ILocalizationService loc) => disposition switch
     {
         ImportSecretDisposition.ConvertToSealedSecret => loc.GetString("tui.import.disp.seal"),
@@ -1816,6 +2067,8 @@ internal sealed class BatchSyncRunSummary
 
     public int SkippedUninitialized { get; init; }
 
+    public int SkippedMissingLocal { get; private set; }
+
     public int UpdatedCount { get; private set; }
 
     public int UpToDateCount { get; private set; }
@@ -1828,6 +2081,12 @@ internal sealed class BatchSyncRunSummary
     {
         ArgumentNullException.ThrowIfNull(status);
         ArgumentNullException.ThrowIfNull(result);
+
+        if (result.Outcome == SyncOutcome.Skipped)
+        {
+            SkippedMissingLocal++;
+            return;
+        }
 
         if (result.Outcome == SyncOutcome.UpToDate)
         {
@@ -1878,6 +2137,11 @@ internal sealed class BatchSyncRunSummary
             UpToDateCount,
             Issues.Count,
             SkippedUninitialized));
+        if (SkippedMissingLocal > 0)
+        {
+            sb.AppendLine(loc.Format("tui.batch.skipped_missing_line", SkippedMissingLocal));
+        }
+
         sb.AppendLine();
 
         if (Issues.Count == 0)

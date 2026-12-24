@@ -424,6 +424,78 @@ public sealed class EndToEndCliWorkflowTests : IDisposable
         await Task.CompletedTask;
     }
 
+    [Fact]
+    public async Task CliRelocateAndUnbornWorkflow_BatchSyncSkipsMissingWithoutCloning()
+    {
+        string remoteVaultBare = Path.Combine(_sandboxDir, "remote-vault-reloc-cli.git");
+        await InitBareRepoAsync(remoteVaultBare);
+
+        string devA = Path.Combine(_sandboxDir, "devCliA");
+        string devB = Path.Combine(_sandboxDir, "devCliB");
+        string unbornRepoA = Path.Combine(devA, "Projects", "FreshCli");
+        string remoteOnlyRepoA = Path.Combine(devA, "Projects", "OnlyOnA");
+        Directory.CreateDirectory(unbornRepoA);
+        Directory.CreateDirectory(devB);
+        (await _git.RunAsync(["init", "-b", "main", unbornRepoA])).EnsureSuccess("init unborn A");
+
+        string remoteOnlyBare = Path.Combine(_sandboxDir, "only-on-a.git");
+        await InitBareRepoAsync(remoteOnlyBare);
+        await CreatePushedRepoAsync(remoteOnlyRepoA, remoteOnlyBare);
+
+        // 设备 B 只有 FreshCli（0 提交），完全没有 OnlyOnA。
+        string unbornRepoB = Path.Combine(devB, "Projects", "FreshCli");
+        Directory.CreateDirectory(unbornRepoB);
+        (await _git.RunAsync(["init", "-b", "master", unbornRepoB])).EnsureSuccess("init unborn B");
+
+        string cfgA = Path.Combine(_sandboxDir, "cfgA.json");
+        string cfgB = Path.Combine(_sandboxDir, "cfgB.json");
+        string? prevConfigEnv = Environment.GetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR);
+
+        try
+        {
+            // 设备 A：对零提交工程执行 add / blank / init --inspect-only / push，再移动两个工程。
+            Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, cfgA);
+            CliDispatcher cliA = new(new LocalizationService(LocalizationService.ZH_CN));
+            Assert.Equal(0, await cliA.ExecuteAsync(["setup", "--dev-root", devA, "--vault-path", Path.Combine(_sandboxDir, "vCliA"), "--remote", remoteVaultBare, "--device-name", "CliA", "--lang", "zh-CN"]));
+            Assert.Equal(0, await cliA.ExecuteAsync(["project", "add", "Projects/FreshCli"]));
+            Assert.Equal(0, await cliA.ExecuteAsync(["project", "blank", "Projects/FreshCli"]));
+            Assert.Equal(0, await cliA.ExecuteAsync(["init", "Projects/FreshCli", "--inspect-only"]));
+            await File.WriteAllTextAsync(Path.Combine(unbornRepoA, "untracked.txt"), "draft", Utf8NoBom);
+            Assert.Equal(0, await cliA.ExecuteAsync(["push", "Projects/FreshCli"]));
+
+            Assert.Equal(0, await cliA.ExecuteAsync(["project", "add", "Projects/OnlyOnA"]));
+            Assert.Equal(0, await cliA.ExecuteAsync(["project", "blank", "Projects/OnlyOnA"]));
+
+            // 使用末尾 `/` 父目录语法移动两个工程。
+            Assert.Equal(0, await cliA.ExecuteAsync(["project", "move", "Projects/FreshCli", "Workspace/"]));
+            Assert.Equal(0, await cliA.ExecuteAsync(["project", "move", "Projects/OnlyOnA", "Archive/"]));
+            Assert.True(Directory.Exists(Path.Combine(devA, "Workspace", "FreshCli")));
+            Assert.True(Directory.Exists(Path.Combine(devA, "Archive", "OnlyOnA")));
+
+            // 设备 B：配置同基准远端，先检查 status 显示新路径与「单词 — 文本说明」，再执行无参数批量 `inver sync`。
+            Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, cfgB);
+            CliDispatcher cliB = new(new LocalizationService(LocalizationService.ZH_CN));
+            Assert.Equal(0, await cliB.ExecuteAsync(["setup", "--dev-root", devB, "--vault-path", Path.Combine(_sandboxDir, "vCliB"), "--remote", remoteVaultBare, "--device-name", "CliB", "--lang", "zh-CN"]));
+
+            (int stCode, string stOut) = await CaptureStdoutAsync(() => cliB.ExecuteAsync(["status"]));
+            Assert.Equal(0, stCode);
+            Assert.Contains("Workspace/FreshCli", stOut, StringComparison.Ordinal);
+            Assert.Contains("Relocating — ", stOut, StringComparison.Ordinal);
+            Assert.Contains("Archive/OnlyOnA", stOut, StringComparison.Ordinal);
+            Assert.Contains("Missing — ", stOut, StringComparison.Ordinal);
+
+            // 批量同步必须返回 0：把本地存在的 FreshCli 迁至 Workspace/FreshCli，同时跳过缺失的 OnlyOnA 且绝不主动克隆。
+            Assert.Equal(0, await cliB.ExecuteAsync(["sync"]));
+            Assert.False(Directory.Exists(Path.Combine(devB, "Projects", "FreshCli")));
+            Assert.True(Directory.Exists(Path.Combine(devB, "Workspace", "FreshCli")));
+            Assert.False(Directory.Exists(Path.Combine(devB, "Archive", "OnlyOnA")));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(LocalConfigStore.CONFIG_PATH_ENV_VAR, prevConfigEnv);
+        }
+    }
+
     private static async Task<(int ExitCode, string Stdout)> CaptureStdoutAsync(Func<Task<int>> action)
     {
         TextWriter originalOut = Console.Out;

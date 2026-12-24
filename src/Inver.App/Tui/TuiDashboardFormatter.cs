@@ -76,11 +76,24 @@ public static class TuiDashboardFormatter
             SyncHealth.NeedPull => "[↓]",
             SyncHealth.NeedPush => "[↑]",
             SyncHealth.PendingInit => "[○]",
+            SyncHealth.PendingRelocation => "[→]",
             SyncHealth.MissingLocalRepo => loc.GetString("tui.badge.missing_repo"),
             SyncHealth.ContextConflict or SyncHealth.RepoDiverged or SyncHealth.BothChanged or SyncHealth.DirtyConflict => "[⚡]",
             SyncHealth.AlertIntercepted or SyncHealth.MissingAnchor or SyncHealth.BranchMismatch or SyncHealth.InvalidRepo => "[!]",
             _ => "[?]",
         };
+    }
+
+    /// <summary>
+    /// 返回「单词 — 文本说明」格式的统一多语言健康状态展示文本。
+    /// </summary>
+    /// <param name="health">同步健康度。</param>
+    /// <param name="loc">多语言服务。</param>
+    /// <returns>含单字标签与说明的健康状态文本。</returns>
+    public static string FormatHealthText(SyncHealth health, ILocalizationService loc)
+    {
+        ArgumentNullException.ThrowIfNull(loc);
+        return loc.GetString($"health.label.{health}");
     }
 
     /// <summary>
@@ -171,7 +184,10 @@ public static class TuiDashboardFormatter
             return (loc.GetString("tui.alert.none"), false);
         }
 
-        string shortSha = firstWithAlert.Context.Manifest?.Anchor?.ShortSha ?? "unknown";
+        RepoAnchor? firstAnchor = firstWithAlert.Context.Manifest?.Anchor;
+        string shortSha = firstAnchor is { IsUnborn: true }
+            ? loc.GetString("health.unborn_sha")
+            : (string.IsNullOrWhiteSpace(firstAnchor?.ShortSha) ? "unknown" : firstAnchor.ShortSha);
         string banner = loc.Format(
             "tui.alert.banner",
             totalAlerts,
@@ -201,8 +217,16 @@ public static class TuiDashboardFormatter
 
         StringBuilder sb = new();
         sb.AppendLine(loc.Format("tui.detail.header", status.Project.RelPath, status.Project.Id));
-        sb.AppendLine(loc.Format("tui.detail.health", GetHealthBadge(status.Health, loc), status.Health));
+        sb.AppendLine(loc.Format("tui.detail.health", GetHealthBadge(status.Health, loc), FormatHealthText(status.Health, loc)));
         sb.AppendLine(new string('─', 60));
+
+        if (status.Relocation.IsPending)
+        {
+            string relocationKey = status.Relocation.HasConflict
+                ? "tui.detail.relocation_conflict"
+                : "tui.detail.relocation_pending";
+            sb.AppendLine(loc.Format(relocationKey, status.Relocation.SourceRelPath ?? string.Empty, status.Project.RelPath));
+        }
 
         if (status.LocalRepo.DirectoryExists && status.LocalRepo.IsValidGitRepo)
         {
@@ -215,13 +239,31 @@ public static class TuiDashboardFormatter
                     : loc.GetString("tui.detail.worktree_modified"))
                 : loc.GetString("tui.detail.worktree_clean");
 
-            sb.AppendLine(loc.Format(
-                "tui.detail.local_repo",
-                status.LocalRepo.Branch,
-                status.LocalRepo.ShortSha,
-                status.LocalRepo.AheadCount,
-                status.LocalRepo.BehindCount,
-                repoWorktreeState));
+            if (status.LocalRepo.IsUnborn)
+            {
+                sb.AppendLine(loc.Format(
+                    "tui.detail.local_repo_unborn",
+                    status.LocalRepo.Branch,
+                    loc.GetString("health.unborn_sha"),
+                    repoWorktreeState));
+            }
+            else
+            {
+                sb.AppendLine(loc.Format(
+                    "tui.detail.local_repo",
+                    status.LocalRepo.Branch,
+                    status.LocalRepo.ShortSha,
+                    status.LocalRepo.AheadCount,
+                    status.LocalRepo.BehindCount,
+                    repoWorktreeState));
+            }
+        }
+        else if (status.LocalRepo.DirectoryExists)
+        {
+            string reason = string.IsNullOrWhiteSpace(status.LocalRepo.InvalidReason)
+                ? loc.GetString("status.invalid_repo.default_reason")
+                : status.LocalRepo.InvalidReason;
+            sb.AppendLine(loc.Format("tui.detail.local_repo_invalid", status.LocalRepoPath, reason));
         }
         else
         {
@@ -231,7 +273,10 @@ public static class TuiDashboardFormatter
         RepoAnchor? anchor = status.Context.Manifest?.Anchor;
         if (anchor is not null)
         {
-            sb.AppendLine(loc.Format("tui.detail.anchor", anchor.Branch, anchor.ShortSha, anchor.DeviceName));
+            string anchorSha = anchor.IsUnborn || string.IsNullOrWhiteSpace(anchor.ShortSha)
+                ? loc.GetString("health.unborn_sha")
+                : anchor.ShortSha;
+            sb.AppendLine(loc.Format("tui.detail.anchor", anchor.Branch, anchorSha, anchor.DeviceName));
         }
         else
         {

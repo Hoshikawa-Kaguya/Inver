@@ -53,7 +53,7 @@ public sealed class CliDispatcher
         _loc = localization ?? LocalizationService.Default;
         _bindingServiceOverride = bindingService;
         _git = new GitCommandRunner();
-        _repoInspector = new RepoInspector(_git);
+        _repoInspector = new RepoInspector(_git, _loc);
         _syncCommands = new SyncCommands(_git, _repoInspector, _loc);
         _secretCommands = new SecretCommands(_git, _repoInspector, _loc);
         _leakCommands = new LeakCommands(_git, _repoInspector, _loc);
@@ -249,6 +249,7 @@ public sealed class CliDispatcher
         Console.WriteLine(_loc.GetString("cli.usage.project.add"));
         Console.WriteLine(_loc.GetString("cli.usage.project.blank"));
         Console.WriteLine(_loc.GetString("cli.usage.project.clone"));
+        Console.WriteLine(_loc.GetString("cli.usage.project.move"));
         Console.WriteLine(_loc.GetString("cli.usage.init"));
         Console.WriteLine(_loc.GetString("cli.usage.import"));
         Console.WriteLine(_loc.GetString("cli.usage.status"));
@@ -549,7 +550,7 @@ public sealed class CliDispatcher
     {
         if (args.Length < 2)
         {
-            Console.Error.WriteLine("用法: inver project <add|blank|clone> <path-or-id>");
+            Console.Error.WriteLine("用法: inver project <add|blank|clone|move> <path-or-id> [target-rel-path]");
             return EXIT_USAGE;
         }
 
@@ -573,9 +574,12 @@ public sealed class CliDispatcher
                 (string worktreePath, ProjectManifest manifest) = await vault.InitializeProjectSpaceAsync(
                     target,
                     cancellationToken: cancellationToken);
+                string anchorSha = manifest.Anchor is { IsUnborn: true } || string.IsNullOrWhiteSpace(manifest.Anchor?.ShortSha)
+                    ? _loc.GetString("health.unborn_sha")
+                    : manifest.Anchor.ShortSha;
                 Console.WriteLine($"[Inver] 已创建工程上下文空白骨架: {manifest.RelPath}");
                 Console.WriteLine($"  工作树路径 : {worktreePath}");
-                Console.WriteLine($"  初始锚点   : [{manifest.Anchor?.Branch}] {manifest.Anchor?.ShortSha}");
+                Console.WriteLine($"  初始锚点   : [{manifest.Anchor?.Branch}] {anchorSha}");
                 return EXIT_OK;
             }
             case "clone":
@@ -595,6 +599,65 @@ public sealed class CliDispatcher
                 GitCommandResult cloneRes = await _repoInspector.CloneAsync(entry.RepoUrl, localPath, cancellationToken);
                 cloneRes.EnsureSuccess($"克隆工程 {entry.RelPath}");
                 Console.WriteLine($"[Inver] 已克隆至 {localPath}");
+                return EXIT_OK;
+            }
+            case "move":
+            {
+                if (args.Length < 3)
+                {
+                    Console.Error.WriteLine("用法: inver project move <path-or-id> <target-rel-path> [--on-rollback-conflict skip|overwrite]");
+                    return EXIT_USAGE;
+                }
+
+                string rawTargetRel = args[2];
+                RollbackConflictDecision? nonInteractiveConflictPolicy = null;
+                for (int index = 3; index < args.Length; index++)
+                {
+                    if (string.Equals(args[index], "--on-rollback-conflict", StringComparison.Ordinal))
+                    {
+                        string policyValue = ReadNextValue(args, ref index, args[index]);
+                        nonInteractiveConflictPolicy = SyncCommands.ParseRollbackConflictPolicy(policyValue);
+                    }
+                    else
+                    {
+                        throw new ArgumentException($"project move 不支持参数: {args[index]}");
+                    }
+                }
+
+                ManagedProjectEntry current = await vault.ResolveRegisteredProjectAsync(target, cancellationToken);
+                string resolvedTarget = SyncBlockDialogs.TryResolveRelocateTargetInput(current.RelPath, rawTargetRel)
+                    ?? rawTargetRel;
+
+                DirectoryMoveOptions moveOptions = new()
+                {
+                    ResolveRollbackConflictAsync = SyncCommands.CreateCliRollbackConflictResolver(
+                        nonInteractiveConflictPolicy,
+                        _loc),
+                };
+
+                ProjectMoveOperationResult moveResult = await vault.MoveProjectAsync(
+                    current.Id,
+                    resolvedTarget,
+                    moveOptions,
+                    pushMetaIfSynced: true,
+                    cancellationToken: cancellationToken);
+
+                if (!moveResult.Succeeded)
+                {
+                    await Console.Error.WriteLineAsync(_loc.Format("cli.error.prefix", moveResult.ErrorMessage ?? _loc.GetString("relocate.error.move_failed")));
+                    if (moveResult.MoveResult is { RolledBack: true } rollback)
+                    {
+                        await Console.Error.WriteLineAsync(_loc.Format(
+                            "relocate.rollback.summary",
+                            rollback.RestoredFileCount,
+                            rollback.RollbackOverwrittenCount,
+                            rollback.RollbackSkippedFiles.Count));
+                    }
+
+                    return EXIT_ERROR;
+                }
+
+                Console.WriteLine(_loc.Format("relocate.cli.done", moveResult.OldRelPath, moveResult.NewRelPath, moveResult.Project.Id));
                 return EXIT_OK;
             }
             default:
@@ -661,7 +724,8 @@ public sealed class CliDispatcher
         foreach (FourWayStatus status in statuses)
         {
             string badge = TuiDashboardFormatter.GetHealthBadge(status.Health, _loc);
-            Console.WriteLine($"{badge} {status.Project.RelPath} ({status.Health})");
+            string healthDisplay = TuiDashboardFormatter.FormatHealthText(status.Health, _loc);
+            Console.WriteLine($"{badge} {status.Project.RelPath} ({healthDisplay})");
             Console.WriteLine($"    摘要: {status.Summary}");
             Console.WriteLine($"    建议: {status.RecommendedAction}");
             if (status.StaleEvidenceCount > 0)

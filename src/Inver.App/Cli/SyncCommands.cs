@@ -52,14 +52,25 @@ public sealed class SyncCommands
     public async Task<int> RunPullAsync(LocalConfig config, string[] args, CancellationToken cancellationToken)
     {
         bool skipCodePull = !config.Sync.AutoPullCode;
+        RollbackConflictDecision? nonInteractiveConflictPolicy = null;
         string? target = null;
 
-        foreach (string arg in args)
+        for (int index = 0; index < args.Length; index++)
         {
+            string arg = args[index];
             switch (arg)
             {
                 case "--skip-code":
                     skipCodePull = true;
+                    break;
+                case "--on-rollback-conflict":
+                    if (index + 1 >= args.Length)
+                    {
+                        throw new ArgumentException($"参数 {arg} 缺少取值（skip|overwrite）。");
+                    }
+
+                    index++;
+                    nonInteractiveConflictPolicy = ParseRollbackConflictPolicy(args[index]);
                     break;
                 default:
                     if (arg.StartsWith('-'))
@@ -78,22 +89,50 @@ public sealed class SyncCommands
             await vault.FetchVaultAsync(cancellationToken);
         }
 
-        IReadOnlyList<string> targets = await ResolveTargetProjectIdsAsync(config, vault, target, cancellationToken);
-        if (targets.Count == 0)
+        PullOptions options = new()
+        {
+            SkipCodePull = skipCodePull,
+            ResolveRelocationRollbackConflictAsync = CreateCliRollbackConflictResolver(nonInteractiveConflictPolicy, _loc),
+        };
+
+        if (!string.IsNullOrWhiteSpace(target))
+        {
+            ManagedProjectEntry resolved = await vault.ResolveRegisteredProjectAsync(target, cancellationToken);
+            SyncOperationResult singleResult = await engine.PullProjectAsync(resolved.Id, options, cancellationToken);
+            PrintSyncResult(singleResult);
+            return singleResult.IsSuccess ? EXIT_OK : EXIT_ERROR;
+        }
+
+        IReadOnlyList<FourWayStatus> allStatuses = await vault.InspectAllStatusesAsync(
+            fetchVault: false,
+            fetchCodeRemotes: false,
+            cancellationToken: cancellationToken);
+        List<FourWayStatus> batchTargets =
+        [
+            .. allStatuses.Where(s => s.Project.Initialized || s.Health == SyncHealth.PendingRelocation),
+        ];
+        if (batchTargets.Count == 0)
         {
             Console.WriteLine("当前无可拉取的受管工程。");
             return EXIT_OK;
         }
 
-        PullOptions options = new()
-        {
-            SkipCodePull = skipCodePull,
-        };
-
         bool anyIssue = false;
-        foreach (string projectId in targets)
+        foreach (FourWayStatus item in batchTargets)
         {
-            SyncOperationResult result = await engine.PullProjectAsync(projectId, options, cancellationToken);
+            if (item.Health == SyncHealth.MissingLocalRepo)
+            {
+                PrintSyncResult(new SyncOperationResult
+                {
+                    Project = item.Project,
+                    Outcome = SyncOutcome.Skipped,
+                    Health = item.Health,
+                    Message = _loc.GetString("sync.batch_skipped_missing"),
+                });
+                continue;
+            }
+
+            SyncOperationResult result = await engine.PullProjectAsync(item.Project.Id, options, cancellationToken);
             PrintSyncResult(result);
             if (!result.IsSuccess)
             {
@@ -191,6 +230,7 @@ public sealed class SyncCommands
     /// <returns>退出码。</returns>
     public async Task<int> RunSyncAsync(LocalConfig config, string[] args, CancellationToken cancellationToken)
     {
+        RollbackConflictDecision? nonInteractiveConflictPolicy = null;
         SyncOptions options = new()
         {
             Push = new PushOptions
@@ -205,8 +245,9 @@ public sealed class SyncCommands
         };
         string? target = null;
 
-        foreach (string arg in args)
+        for (int index = 0; index < args.Length; index++)
         {
+            string arg = args[index];
             switch (arg)
             {
                 case "--allow-dirty":
@@ -221,6 +262,15 @@ public sealed class SyncCommands
                 case "--skip-code":
                     options.Pull.SkipCodePull = true;
                     break;
+                case "--on-rollback-conflict":
+                    if (index + 1 >= args.Length)
+                    {
+                        throw new ArgumentException($"参数 {arg} 缺少取值（skip|overwrite）。");
+                    }
+
+                    index++;
+                    nonInteractiveConflictPolicy = ParseRollbackConflictPolicy(args[index]);
+                    break;
                 default:
                     if (arg.StartsWith('-'))
                     {
@@ -232,23 +282,54 @@ public sealed class SyncCommands
             }
         }
 
+        options.Pull.ResolveRelocationRollbackConflictAsync = CreateCliRollbackConflictResolver(
+            nonInteractiveConflictPolicy,
+            _loc);
+
         (VaultRepository vault, SyncEngine engine) = await CreateEngineAsync(config, cancellationToken);
         if (!vault.IsLocalOnlyMode)
         {
             await vault.FetchVaultAsync(cancellationToken);
         }
 
-        IReadOnlyList<string> targets = await ResolveTargetProjectIdsAsync(config, vault, target, cancellationToken);
-        if (targets.Count == 0)
+        if (!string.IsNullOrWhiteSpace(target))
+        {
+            ManagedProjectEntry resolved = await vault.ResolveRegisteredProjectAsync(target, cancellationToken);
+            SyncOperationResult singleResult = await engine.SyncProjectAsync(resolved.Id, options, cancellationToken);
+            PrintSyncResult(singleResult);
+            return singleResult.IsSuccess ? EXIT_OK : EXIT_ERROR;
+        }
+
+        IReadOnlyList<FourWayStatus> allStatuses = await vault.InspectAllStatusesAsync(
+            fetchVault: false,
+            fetchCodeRemotes: false,
+            cancellationToken: cancellationToken);
+        List<FourWayStatus> batchTargets =
+        [
+            .. allStatuses.Where(s => s.Project.Initialized || s.Health == SyncHealth.PendingRelocation),
+        ];
+        if (batchTargets.Count == 0)
         {
             Console.WriteLine("当前无可同步的受管工程。");
             return EXIT_OK;
         }
 
         bool anyIssue = false;
-        foreach (string projectId in targets)
+        foreach (FourWayStatus item in batchTargets)
         {
-            SyncOperationResult result = await engine.SyncProjectAsync(projectId, options, cancellationToken);
+            if (item.Health == SyncHealth.MissingLocalRepo)
+            {
+                PrintSyncResult(new SyncOperationResult
+                {
+                    Project = item.Project,
+                    Outcome = SyncOutcome.Skipped,
+                    Health = item.Health,
+                    Message = _loc.GetString("sync.batch_skipped_missing"),
+                });
+                continue;
+            }
+
+            SyncOperationResult result = await engine.SyncProjectAsync(item.Project.Id, options, cancellationToken);
             PrintSyncResult(result);
             if (!result.IsSuccess)
             {
@@ -519,11 +600,55 @@ public sealed class SyncCommands
         ];
     }
 
+    internal static RollbackConflictDecision ParseRollbackConflictPolicy(string value)
+    {
+        return value.Trim().ToLowerInvariant() switch
+        {
+            "skip" => RollbackConflictDecision.SkipAll,
+            "overwrite" => RollbackConflictDecision.OverwriteAll,
+            _ => throw new ArgumentException($"无效的 --on-rollback-conflict 取值: {value}（仅支持 skip 或 overwrite）"),
+        };
+    }
+
+    internal static Func<RollbackConflictContext, CancellationToken, ValueTask<RollbackConflictDecision>>
+        CreateCliRollbackConflictResolver(RollbackConflictDecision? explicitPolicy, ILocalizationService loc)
+    {
+        return (context, _) =>
+        {
+            if (explicitPolicy is not null)
+            {
+                return ValueTask.FromResult(explicitPolicy.Value);
+            }
+
+            if (Console.IsInputRedirected)
+            {
+                return ValueTask.FromResult(RollbackConflictDecision.Skip);
+            }
+
+            Console.Write(loc.Format(
+                "relocate.cli.rollback_conflict_prompt",
+                context.RelativePath,
+                context.ExistingSourceSizeBytes,
+                context.MovedFileSizeBytes));
+            string answer = (Console.ReadLine() ?? string.Empty).Trim().ToLowerInvariant();
+            RollbackConflictDecision decision = answer switch
+            {
+                "o" or "overwrite" => RollbackConflictDecision.Overwrite,
+                "a" or "all" or "overwrite-all" => RollbackConflictDecision.OverwriteAll,
+                "k" or "skip-all" => RollbackConflictDecision.SkipAll,
+                _ => RollbackConflictDecision.Skip,
+            };
+            return ValueTask.FromResult(decision);
+        };
+    }
+
     private static void PrintSyncResult(SyncOperationResult result)
     {
         string badge = result.Outcome switch
         {
             SyncOutcome.UpToDate or SyncOutcome.Pulled or SyncOutcome.Pushed or SyncOutcome.Merged => "[✓]",
+            SyncOutcome.Relocated => "[→]",
+            SyncOutcome.Skipped => "[跳过]",
             SyncOutcome.AlertRecorded => "[!]",
             SyncOutcome.Conflict => "[⚡]",
             SyncOutcome.Blocked => "[阻断]",

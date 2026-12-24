@@ -8,6 +8,8 @@
 - [同仓客户端信封加密凭据与系统密钥链托管](./adr/0003-client-side-e2ee-secrets.md)
 - [Zero-LLM 核心与托管本机无头 Agent 初始化编排](./adr/0004-headless-agent-orchestration.md)
 - [敏感拦截三态模型与人工独占治理边界](./adr/0005-leak-exemption-and-local-skip.md)
+- [裸单文件发布契约、安全原地自更新与纯本地零外联边界](./adr/0006-self-update-and-release-distribution.md)
+- [工程迁移时的稳定身份不变性、独立迁移历史与延迟本机目录同步](./adr/0007-project-relocation-and-stable-identity.md)
 
 ---
 
@@ -185,7 +187,8 @@ sequenceDiagram
 └── worktrees/
     ├── _meta/                            # worktree -> 默认主分支 meta
     │   ├── README.md                     # 基准库说明首页
-    │   ├── registry.json                 # 跨设备共享的受管工程注册表（仅相对路径）
+    │   ├── registry.json                 # 跨设备共享的受管工程注册表（稳定 ID + 当前相对路径与修订号）
+    │   ├── relocations.json              # 独立的跨设备工程迁移历史轨迹（支持多跳追踪与 LWW 并集合并）
     │   └── vault.meta.json               # 基准库格式版本与 VDK 加密头
     └── projects/
         └── <project-id>/                 # worktree -> 孤儿分支 ctx/<project-id>
@@ -200,7 +203,8 @@ sequenceDiagram
 
 | 配置文件 | 存储位置 | 同步范围 | 核心字段 |
 |---|---|---|---|
-| `registry.json` | 基准库 `meta` 分支 | 跨设备同步 | `schemaVersion`、`projects[]`（`id`、`relPath`、`displayName`、`repoUrl`、`branch`、`initialized`、`createdAt`、`archived`） |
+| `registry.json` | 基准库 `meta` 分支 | 跨设备同步 | `schemaVersion`、`projects[]`（`id`、`relPath`、`displayName`、`repoUrl`、`branch`、`initialized`、`createdAt`、`archived`、`relPathRevision`、`relPathUpdatedAtUtc`） |
+| `relocations.json` | 基准库 `meta` 分支 | 跨设备同步 | `schemaVersion`、`entries[]`（`projectId`、`fromRelPath`、`toRelPath`、`revision`、`movedAtUtc`、`deviceId`、`deviceName`），独立记录跨设备工程迁移轨迹 |
 | `vault.meta.json` | 基准库 `meta` 分支 | 跨设备同步 | `schemaVersion`、`vaultId`、`encryptionEnabled`、`kdfParams`（Argon2id 参数与盐）、`wrappedVdk`、`recoveryWrappedVdk` |
 | `config.json` | Windows `%APPDATA%\inver\config.json`<br>Linux/macOS `~/.config/inver/config.json` | 仅本机 | `deviceId`、`deviceName`、`language`、`devRoot`、`vaultPath`、`vaultRemote`、`mode`、`defaultAgent`、`autoLaunchTui`、`scanMaxDepth`、`enabledProjects`、`limits`、`sync`（**代码仓辅助推送** / 脏工作区 / 过期证据 / 拉取快进代码 / 启动同步注册表策略）、`tui`（深色主题与终端驱动偏好）、`update`（TUI 后台自动版本检查策略 `auto`/`on`/`off`） |
 | `update-state.json` | 与 `config.json` 同级目录 | 仅本机 | 最近一次版本检查时间戳、探测到的最新版本标签与发布摘要（24 小时冷却缓存，不污染 `config.json` 且不入基准库） |
@@ -247,6 +251,7 @@ sequenceDiagram
   "relPath": "Projects/Tool/ProcMaid",
   "anchor": {
     "branch": "main",
+    "isUnborn": false,
     "commitSha": "9f8e7d6c5b4a3210...",
     "shortSha": "9f8e7d6",
     "commitTimeUtc": "2026-12-04T09:10:00Z",
@@ -476,7 +481,7 @@ Inver 通过统一驱动抽象封装本机已安装的三款主流 Agent CLI，�
 - 独立 **`Co̲nfig`** 中心集中配置**代码仓辅助推送**策略（`ask`/`auto`/`off`）、脏工作区策略、过期证据策略、拉取快进代码开关、启动自动同步工程注册表开关、默认无头 Agent、主题、语言、自动拉起、TUI 自动版本检查（`update.autoCheck`）、扫描深度、终端驱动与 7 项阈值并即时生效，并可在顶部直达「版本与更新」弹窗；主窗口按 **`V`** 同样可随时打开「版本与更新」弹窗执行检查与原地升级。
 - TUI 启动后同步执行两项非阻塞辅助检测：纯本地检测已挂载 AI Agent 规则块是否过时（仅提醒 `RulesInstalled && !RulesUpToDate`），以及按 `update.autoCheck`（默认 `auto`，纯本地保密模式不外联）与 24 小时冷却缓存执行后台版本检查；顶部横幅严格遵守「未决跨机**同步告警** > 新版本 / 规则待更新」优先级，窗口标题栏保留紧凑徽标（`[↑vX.Y.Z]` / `[R↑]`），按 `R` 进入规则弹窗时自动标注并预勾选待升级的已挂载 Agent。
 - **`Se̲cret`** 窗口集成凭据初始化/解锁/换口令/物化/新建多行/添加现有文件（附整文件加密警示）/删除，以及**泄漏豁免**与**本地跳过机密**审阅撤销。
-- 左侧主列表仅展示已纳管的**受管工程**，按规范化相对路径与工程 ID 防重；扫描发现的未纳管仓库仅出现在 `Sc̲an` 勾选弹窗中（默认全不选，0 项勾选时禁用确认）。状态徽章约定：`[✓]` 已对齐、`[↓]` 需拉取、`[↑]` 需推送、`[⚡]` 存在冲突、`[!]` 存在 Sync Alert 或阻断异常、`[○]` 已纳管待初始化、`[未克隆]` 本机缺少代码仓。
+- 左侧主列表仅展示已纳管的**受管工程**，按规范化相对路径与工程 ID 防重；扫描发现的未纳管仓库仅出现在 `Sc̲an` 勾选弹窗中（默认全不选，0 项勾选时禁用确认）。详情面板健康状态统一按 `[徽章] <单词> — <双语说明>` 展示，并在 `打开上下文目录 [F]` 旁并排提供 `移动工程 [T]` 按钮。状态徽章约定：`[✓]` 已对齐、`[→]` 远端已迁移待同步搬迁本机目录、`[↓]` 需拉取、`[↑]` 需推送、`[⚡]` 存在冲突、`[!]` 存在 Sync Alert 或阻断异常、`[○]` 已纳管待初始化、`[未克隆]` 本机缺少代码仓。
 
 ### 9.2 CLI 子命令总表
 
@@ -489,7 +494,7 @@ Inver 通过统一驱动抽象封装本机已安装的三款主流 Agent CLI，�
 | `inver config list\|get\|set\|reset` | 与 TUI `Co̲nfig` 共用键名与校验规则，管理同步授权策略、运行偏好与阈值 |
 | `inver doctor` | 检查 `git`、本机配置、密钥链/退路状态、已装 Agent CLI 及规则挂载健康度 |
 | `inver scan [--depth <n>]` | 扫描**开发根目录**下的 Git 仓库并标示已纳管与未纳管状态 |
-| `inver project add\|blank\|clone <path-or-id>` | 纳管新工程、为零 Token 新工程创建空白骨架，或按注册表 `repoUrl` 在新设备克隆缺失工程 |
+| `inver project add\|blank\|clone\|move <path-or-id> [target]` | 纳管新工程（含零提交仓库）、创建零 Token 空白骨架、按注册表 `repoUrl` 补克隆缺失工程，或跨目录迁移受管工程并同步轨迹 |
 | `inver init <target>` | 执行本地零 Token 静态体检、三级风险预警与托管无头 Agent 问答初始化 |
 | `inver import <target> --from <dir>` | 通用外部文档目录预分类、防泄漏安全快速导入（`--fast`）或无头 Agent 语义整理 |
 | `inver status [project] [--fetch] [--json]` | 输出全部或指定受管工程的四方状态汇总 |

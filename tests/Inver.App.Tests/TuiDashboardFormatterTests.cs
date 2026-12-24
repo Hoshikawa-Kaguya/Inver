@@ -929,6 +929,116 @@ public sealed class TuiDashboardFormatterTests
         Assert.Equal(AgentKind.Antigravity, selected[0]);
     }
 
+    [Fact]
+    public void HealthTextFormatting_InvalidAndUnbornDetails_And_RelocateTargetPreview()
+    {
+        LocalizationService zhLoc = new(LocalizationService.ZH_CN);
+        LocalizationService enLoc = new(LocalizationService.EN_US);
+
+        // 1. 全部 14 种 SyncHealth 均具备「单词 — 文本说明」格式的双语展示文本，且 PendingRelocation 使用 [→] 徽章。
+        Assert.Equal("[→]", TuiDashboardFormatter.GetHealthBadge(SyncHealth.PendingRelocation, zhLoc));
+        foreach (SyncHealth health in Enum.GetValues<SyncHealth>())
+        {
+            string zhText = TuiDashboardFormatter.FormatHealthText(health, zhLoc);
+            string enText = TuiDashboardFormatter.FormatHealthText(health, enLoc);
+            Assert.Contains(" — ", zhText, StringComparison.Ordinal);
+            Assert.Contains(" — ", enText, StringComparison.Ordinal);
+        }
+
+        KeyStoreStatus ks = new() { IsAvailable = true, BackendName = "Keyring" };
+
+        // 2. 目录存在但无效 Git 仓库（InvalidRepo）绝不能再误显示为「本机未克隆」。
+        FourWayStatus invalidStatus = new()
+        {
+            Project = new ManagedProjectEntry { Id = "inv-1", RelPath = "Projects/PlainDir", Branch = "ctx/inv-1" },
+            LocalRepoPath = @"D:\DEV\Projects\PlainDir",
+            LocalRepo = new RepoGitState
+            {
+                DirectoryExists = true,
+                IsValidGitRepo = false,
+                InvalidReason = zhLoc.GetString("repo.invalid.not_git"),
+            },
+            Health = SyncHealth.InvalidRepo,
+            Summary = zhLoc.GetString("repo.invalid.not_git"),
+            RecommendedAction = zhLoc.GetString("status.invalid_repo.action"),
+        };
+        string invalidDetail = TuiDashboardFormatter.BuildProjectDetailText(invalidStatus, ks, 0, zhLoc);
+        Assert.DoesNotContain("本机未克隆", invalidDetail, StringComparison.Ordinal);
+        Assert.Contains("无效仓库", invalidDetail, StringComparison.Ordinal);
+        Assert.Contains("Invalid — ", invalidDetail, StringComparison.Ordinal);
+
+        // 3. 零提交仓库与待迁移工程详情展示清晰占位与旧/新路径。
+        FourWayStatus unbornPendingMove = new()
+        {
+            Project = new ManagedProjectEntry { Id = "new-1", RelPath = "Archive/NewProj", Branch = "ctx/new-1", Initialized = true },
+            LocalRepoPath = @"D:\DEV\Archive\NewProj",
+            WorktreePath = @"C:\vault\new-1",
+            LocalRepo = new RepoGitState
+            {
+                DirectoryExists = true,
+                IsValidGitRepo = true,
+                IsUnborn = true,
+                Branch = "main",
+            },
+            Context = new ContextGitState
+            {
+                WorktreeExists = true,
+                BranchExists = true,
+                Manifest = new ProjectManifest
+                {
+                    ProjectId = "new-1",
+                    RelPath = "Archive/NewProj",
+                    Anchor = new RepoAnchor
+                    {
+                        Branch = "main",
+                        IsUnborn = true,
+                        DeviceName = "PC-A",
+                    },
+                },
+            },
+            Relocation = new RelocationState
+            {
+                IsPending = true,
+                HasConflict = false,
+                SourceRelPath = "Projects/NewProj",
+                SourceLocalPath = @"D:\DEV\Projects\NewProj",
+            },
+            Health = SyncHealth.PendingRelocation,
+        };
+        string zhUnbornDetail = TuiDashboardFormatter.BuildProjectDetailText(unbornPendingMove, ks, 0, zhLoc);
+        string enUnbornDetail = TuiDashboardFormatter.BuildProjectDetailText(unbornPendingMove, ks, 0, enLoc);
+        Assert.Contains("(未提交)", zhUnbornDetail, StringComparison.Ordinal);
+        Assert.Contains("Relocating — ", zhUnbornDetail, StringComparison.Ordinal);
+        Assert.Contains("Projects/NewProj -> 目标 Archive/NewProj", zhUnbornDetail, StringComparison.Ordinal);
+        Assert.Contains("(unborn)", enUnbornDetail, StringComparison.Ordinal);
+        Assert.Contains("Relocating — ", enUnbornDetail, StringComparison.Ordinal);
+
+        // 4. 移动弹窗输入框解析：支持 `/` 结尾按目标父目录自动保留原目录名、直接完整重命名与非法输入拦截。
+        Assert.Equal("Archive/Inver", SyncBlockDialogs.TryResolveRelocateTargetInput("Projects/Agent/Inver", "Archive/"));
+        Assert.Equal("Inver", SyncBlockDialogs.TryResolveRelocateTargetInput("Projects/Agent/Inver", "/"));
+        Assert.Equal("Archive/InverV2", SyncBlockDialogs.TryResolveRelocateTargetInput("Projects/Agent/Inver", "Archive/InverV2"));
+        Assert.Null(SyncBlockDialogs.TryResolveRelocateTargetInput("Projects/Agent/Inver", "../Escape"));
+        Assert.Null(SyncBlockDialogs.TryResolveRelocateTargetInput("Projects/Agent/Inver", "   "));
+
+        // 5. 批量同步汇总：MissingLocalRepo 记录为 Skipped 不计入阻断异常。
+        BatchSyncRunSummary skipSummary = new() { Mode = "sync", TotalTargets = 1, SkippedUninitialized = 0 };
+        FourWayStatus missingProj = new()
+        {
+            Project = new ManagedProjectEntry { Id = "m1", RelPath = "Archive/RemoteOnly", Initialized = true },
+            Health = SyncHealth.MissingLocalRepo,
+        };
+        skipSummary.RecordResult(missingProj, new SyncOperationResult
+        {
+            Project = missingProj.Project,
+            Outcome = SyncOutcome.Skipped,
+            Health = SyncHealth.MissingLocalRepo,
+            Message = zhLoc.GetString("sync.batch_skipped_missing"),
+        });
+        Assert.Equal(1, skipSummary.SkippedMissingLocal);
+        Assert.Empty(skipSummary.Issues);
+        Assert.Contains("跳过未克隆 : 1", skipSummary.FormatReport(zhLoc), StringComparison.Ordinal);
+    }
+
     private static List<DiscoveredRepo> RunScanDialogScenario(
         IApplication app,
         IReadOnlyList<DiscoveredRepo> discovered,

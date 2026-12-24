@@ -59,7 +59,7 @@ inver [全局前置选项] <command> [子命令] [参数与选项]
 | `inver config <list\|get\|set\|reset>` | 查看或修改本机同步授权策略、运行偏好、主题驱动与护栏阈值 |
 | `inver doctor` | 检查 `git`、本机配置、基准库、系统密钥链与各 AI Agent 挂载状态 |
 | `inver scan` | 扫描开发根目录发现 Git 仓库并标注纳管状态 |
-| `inver project <add\|blank\|clone>` | 纳管新工程、创建零 Token 空白上下文骨架或在新机克隆受管工程 |
+| `inver project <add\|blank\|clone\|move>` | 纳管新工程、创建零 Token 空白上下文骨架、在新机克隆缺失工程或跨目录迁移受管工程 |
 | `inver init <target>` | 零 Token 静态体检、风险评估与无头 AI Agent 问答初始化 |
 | `inver import <target> --from <dir>` | 从外部旧文档目录安全预分类并导入至工程上下文 |
 | `inver status [project]` | 查看全部或单个受管工程的四方同步健康状态与建议操作 |
@@ -205,19 +205,21 @@ inver scan --depth 3
 
 ### 4.2 `inver project`
 
-管理受管工程的注册、空白骨架初始化与新机克隆。
+管理受管工程的注册、空白骨架初始化、新机克隆与跨目录迁移（支持已 `git init` 但尚无提交的零提交新建工程）。
 
 ```text
 inver project add <path>
 inver project blank <path-or-id>
 inver project clone <path-or-id>
+inver project move <path-or-id> <target-rel-path> [--on-rollback-conflict skip|overwrite]
 ```
 
 | 子命令 | 参数 | 说明 |
 |---|---|---|
-| `add` | `<path>` | 将开发根目录下的代码仓库登记至 `meta` 分支的 `registry.json`（自动生成稳定短 ID `<slug>-<hash6>` 并记录 `repoUrl`）。 |
-| `blank` | `<path-or-id>` | 零 Token 为受管工程创建孤儿分支 `ctx/<project-id>` 与标准空白上下文骨架（`STATE.md`、`manifest.json`、目录结构及初始代码锚点）。 |
+| `add` | `<path>` | 将开发根目录下的代码仓库（含已 `git init` 的零提交仓库）登记至 `meta` 分支的 `registry.json`（自动生成稳定短 ID `<slug>-<hash6>` 并记录 `repoUrl`）。 |
+| `blank` | `<path-or-id>` | 零 Token 为受管工程创建孤儿分支 `ctx/<project-id>` 与标准空白上下文骨架（`STATE.md`、`manifest.json`、目录结构及初始代码锚点；零提交工程自动写入 `isUnborn: true` 零提交初态锚点）。 |
 | `clone` | `<path-or-id>` | 在新设备上根据 `registry.json` 记录的 `repoUrl`，将缺失的代码仓库克隆到本机开发根目录对应的相对路径（目标目录已存在时安全取消）。 |
+| `move` | `<path-or-id> <target-rel-path>`<br>`[--on-rollback-conflict skip\|overwrite]` | 在保持稳定 `ProjectId`、孤儿分支 `ctx/<project-id>` 与加密凭据不变的前提下，将本机受管工程目录移动至新的相对路径（支持以 `/` 结尾指定目标父目录自动保留原文件夹名），并更新 `meta` 分支的 `registry.json` 与独立迁移历史 `relocations.json`；不删除原路径遗留的空父目录。跨卷或中途终止回滚遇原位同名新文件时交互询问覆盖/跳过（非交互模式默认 `skip`，可用 `--on-rollback-conflict` 指定）。 |
 
 示例：
 
@@ -225,6 +227,8 @@ inver project clone <path-or-id>
 inver project add Projects/MyApp
 inver project blank Projects/MyApp
 inver project clone Projects/MyApp
+inver project move Projects/MyApp Archive/
+inver project move Projects/MyApp Archive/MyAppV2
 ```
 
 ### 4.3 `inver init`
@@ -301,24 +305,28 @@ inver status [project] [--fetch] [--json]
 | `--fetch` | 关闭 | 探测前先对基准远端与代码远端执行只读 `git fetch`。 |
 | `--json` | 关闭 | 以标准 JSON 数组格式输出完整状态对象，便于脚本集成。 |
 
-常见状态徽章含义：`[✓]` 已对齐、`[↓]` 需拉取、`[↑]` 需推送、`[⚡]` 存在冲突或分叉、`[!]` 同步告警拦截或异常、`[○]` 待初始化、`[未克隆]` 本机缺少代码仓库。
+常见状态徽章与健康状态标签（统一以 `[徽章] <单词> — <文本说明>` 呈现）：`[✓] Aligned` 已对齐、`[→] Relocating` 远端已迁移路径待同步搬迁本机目录、`[↓] Outdated` 待拉取、`[↑] Ahead` 待推送、`[⚡] Conflict / Diverged / Dirty / Concurrent` 存在冲突或分叉、`[!] Alert / Unanchored / Mismatched / Invalid` 同步告警拦截或仓库异常、`[○] Pending` 待初始化、`[未克隆] Missing` 本机缺少代码仓库。
 
 ### 5.2 `inver pull`
 
-拉取基准远端工程上下文与代码远端提交，并在本机已解锁主密钥时自动将跨设备加密凭据解密到本机受限目录。
+拉取基准远端工程上下文与代码远端提交，并在本机已解锁主密钥时自动将跨设备加密凭据解密到本机受限目录；若其他设备已通过 `inver project move` 调整工程路径且本机存在旧目录，显式拉取时会安全搬迁本机目录至新路径（本机未克隆的工程在批量拉取中仅保留新路径显示并静默跳过，绝不主动克隆）。若远端工程已产生首次代码提交而本机仍为干净的零提交空仓，拉取时自动安全对齐并跟踪远端分支。
 
 ```text
-inver pull [project] [--skip-code]
+inver pull [project] [--skip-code] [--on-rollback-conflict skip|overwrite]
 ```
 
 | 选项 | 默认值 | 说明 |
 |---|---|---|
-| `[project]` | 省略表示批量拉取 | 省略时拉取 `enabledProjects` 白名单（为空则取全部已初始化且未归档工程）。 |
-| `--skip-code` | 关闭 | 仅拉取基准远端的工程上下文分支，跳过代码仓库的 `git pull --ff-only`。 |
+| `[project]` | 省略表示批量拉取 | 省略时涵盖 `enabledProjects` 白名单内的全部已初始化或待迁移未归档工程，本机未克隆工程自动跳过且不返回非零退出码。 |
+| `--skip-code` | 关闭 | 仅拉取基准远端的工程上下文分支，跳过代码仓库的 `git pull --ff-only` 或零提交首次对齐。 |
+| `--on-rollback-conflict` | 交互提示（非交互默认 `skip`） | 目录迁移中止回滚遇原位同名新文件时的处理策略（`skip` / `overwrite`）。 |
 
 ### 5.3 `inver push`
 
 依次执行前置健康校验、过期活跃证据检查与明文密钥防泄漏扫描，然后刷新代码锚点、提交并推送工程上下文至基准远端（纯本地模式下为创建本地版本提交）。当源设备补推完漏推代码并满足安全条件时，自动消除指向本机的未决同步告警。
+
+- **零提交新建工程**：已 `git init` 但尚无提交的工程默认豁免脏工作区阻断，仅同步工程上下文（不同步未提交代码文件），并在锚点中记录 `isUnborn: true`。
+- **首次提交漏推防护**：远端同步模式下，新仓做出首次提交且已配置 `origin` 但尚未建立上游跟踪分支时，自动纳入未推代码护栏；授权 `--push-repo` 或 TUI 辅助推送时自动执行 `git push -u origin <branch>`。
 
 ```text
 inver push [project] [-m|--message <msg>] [--allow-dirty] [--push-repo] [--ignore-stale-evidence]
@@ -329,15 +337,15 @@ inver push [project] [-m|--message <msg>] [--allow-dirty] [--push-repo] [--ignor
 | `[project]` | 省略表示批量推送 | 可选目标受管工程。 |
 | `-m <msg>` / `--message <msg>` | 自动生成 | 自定义工程上下文提交说明。 |
 | `--allow-dirty` | 关闭 | 允许在代码仓库存在未提交改动时继续推送上下文（不将未提交改动记作有效锚点）。 |
-| `--push-repo` | 关闭 | 若本地代码仓库领先代码远端，推送上下文前先尝试推送本地代码仓库。 |
+| `--push-repo` | 关闭 | 若本地代码仓库领先代码远端或首次提交尚未建立上游跟踪分支，推送上下文前先代执行代码推送（`git push` / `git push -u origin <branch>`）。 |
 | `--ignore-stale-evidence` | 关闭 | 忽略已完结阶段遗留的过期活跃证据提醒并继续推送。 |
 
 ### 5.4 `inver sync`
 
-根据四方同步状态机自动决策执行对齐（`Aligned`）、拉取（`NeedPull`）、推送（`NeedPush` / `AlertIntercepted`）或双向无冲突合并后推送（`BothChanged`）；遇冲突或硬阻断时停止并输出下一步建议。
+根据四方同步状态机自动决策执行对齐（`Aligned`）、待迁移目录搬迁（`PendingRelocation`）、拉取（`NeedPull`）、推送（`NeedPush` / `AlertIntercepted`）或双向无冲突合并后推送（`BothChanged`）；批量同步时静默跳过本机未克隆工程而不主动克隆；遇冲突或硬阻断时停止并输出下一步建议。
 
 ```text
-inver sync [project] [--skip-code] [--allow-dirty] [--push-repo] [--ignore-stale-evidence]
+inver sync [project] [--skip-code] [--allow-dirty] [--push-repo] [--ignore-stale-evidence] [--on-rollback-conflict skip|overwrite]
 ```
 
 | 选项 | 默认值 | 说明 |
@@ -347,6 +355,7 @@ inver sync [project] [--skip-code] [--allow-dirty] [--push-repo] [--ignore-stale
 | `--allow-dirty` | 关闭 | 推送阶段允许代码仓库存在未提交改动。 |
 | `--push-repo` | 关闭 | 推送阶段联动推送本地代码仓库。 |
 | `--ignore-stale-evidence` | 关闭 | 推送阶段忽略过期活跃证据拦截。 |
+| `--on-rollback-conflict` | 交互提示（非交互默认 `skip`） | 目录迁移中止回滚遇原位同名新文件时的处理策略（`skip` / `overwrite`）。 |
 
 ### 5.5 `inver alert`
 
@@ -547,6 +556,7 @@ inver [--lang <code>] mcp
 | `Co̲nfig` | `O` | 打开独立配置中心（同步授权策略、运行与主题语言偏好、自动更新策略、7 项护栏阈值，保存即生效；顶部直达「版本与更新」） |
 | 窗口快捷键 / Config 入口 | `V` | 打开独立「版本检查与原地更新」弹窗：手动检查最新版本、查看 Release 说明摘要与一键校验替换；有新版本或过时规则时在窗口标题栏（`[↑vX.Y.Z]` / `[R↑]`）及无同步告警的顶部横幅提示 |
 | 详情栏按钮 | `F` | 在系统文件管理器中打开当前工程上下文存放目录（Windows `explorer.exe` / macOS `open` / Linux `xdg-open`） |
+| 详情栏按钮 | `T` | 打开「移动受管工程」弹窗，将当前本机存在的受管工程迁移至新的相对路径（支持末尾 `/` 指定目标父目录并实时预览最终路径），同时跨设备同步迁移历史 |
 | `F5 Refresh` | `F5` | 主动双向同步基准远端工程注册表并联网刷新全部受管工程状态（基准远端不可达时记日志并继续刷新本机状态） |
 | `Q̲uit` | `Q` | 退出 TUI 主控制台 |
 
